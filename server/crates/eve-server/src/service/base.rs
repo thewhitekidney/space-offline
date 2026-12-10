@@ -784,6 +784,7 @@ fn create_character_with_doll(
             crate::outln!(
                 "[start] user {user_id} created {name:?}: character {id}, school {school_id}"
             );
+            crate::air_npe::on_character_created(reg, id);
             Ok(PyValue::Int(id))
         }
         Err(e) => {
