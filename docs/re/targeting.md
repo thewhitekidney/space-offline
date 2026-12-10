@@ -233,42 +233,41 @@ Three independent checks, all **[V]**:
 So **`Park::encode` does not change**, and a lock is invisible to observers in
 the park unless we tell them (§8). See §7.
 
-### 3.3 `OnTargets` is not a server push — do not send it
+### 3.3 A live server sends `OnTarget` in godma's batch, not bare
 
-This is the trap. `OnTargets` is registered in `targetMgr.__notifyevents__`
-(`targetMgr.py:56`), so it *looks* sendable, but the only thing that produces
-it is the client itself, inside godma's batcher:
-
+`OnTargets` is registered in `targetMgr.__notifyevents__` (`targetMgr.py:56`),
+but nothing sends it by that name: godma produces it from a batch.
 `Godma.OnMultiEvent_` (`godma.py:274`) sorts the batched events into a state
 dict with an `OnTarget` bucket; after the loop, when the bucket is not empty, it
 removes duplicates and scatters `OnTargets` with the reduced list. `[V]`
 
-**[V]** `OnMultiEvent` (`godma.py:268`) is the real-server batch push; it
-groups `events` by `itemgetter(-1)` and hands `e[0]` of each to
-`OnMultiEvent_`, so its wire shape is a list of `(eventTuple, groupingKey)`
-pairs. Each `eventTuple` is `('OnTarget', what, tid, reason)` — element 0 is
-the event *name*, which is why `targetMgr.OnTargets` does
-`self.OnTarget(*each[1:])` (`targetMgr.py:655`).
+**[V]** `OnMultiEvent` (`godma.py:268`) groups `events` by `itemgetter(-1)` and
+hands `e[0]` of each to `OnMultiEvent_`, so a batch entry is an
+`(eventTuple, groupingKey)` pair. Each `eventTuple` is
+`('OnTarget', what, tid, reason)`; element 0 is the event *name*, which is why
+`targetMgr.OnTargets` does `self.OnTarget(*each[1:])` (`targetMgr.py:655`).
 
-The shape is confirmed a second time, independently, by a **second
-subscriber** to `OnTargets` that indexes the tuple by hand — and its existence
-is itself a reason to prefer `OnTarget`: `OnTarget` has exactly one subscriber
-in the build, `OnTargets` has two
-(`findings/push-events.tsv:2816,2821-2822`) **[V]**.
+**[V-TQ]** A live server sent **every** lock change that way, none bare: in a
+new character's session recorded on client build 3707965 on Tranquility,
+2026-11-17, all 808 `OnTarget`s, of all six kinds, arrived as
+`(('OnTarget', what, tid, reason), key)` entries of a godma batch: 418 in an
+`OnMultiEvent` of their own, 390 in the `dogmaMessages` of a
+`DoDestinyUpdate` (for example `(('OnTarget', 'add', <tid>), <key>)` beside an
+`OnDamageStateChange` in the same update). The key is a blue time (§9 of
+[damage-death.md](damage-death.md), question 1).
 
-In `nodegraph/client/events/target.py`, class `TargetExploded` has an `OnTargets`
+That matters because of a **second subscriber** to `OnTargets`. In
+`nodegraph/client/events/target.py`, class `TargetExploded` has an `OnTargets`
 handler. For each target tuple it reads the event from element 1, the target id
 from element 2 and the reason from element 3 (each empty when the tuple is too
 short), and invokes its node with `item_id` when the event is `lost` and the
-reason is `Exploding`. `[V]`
-
-**[V]** So: **send `OnTarget` directly.** `targetMgr` is the only subscriber to
-it in the whole build (`findings/push-events.tsv:2816`), its prefix is `On`
-so `ScatterEventWithoutTheStars` dispatches it on a worker tasklet that is
-allowed to block (`docs/reference/push-path.md` §2.3), and `godma` does **not** subscribe
-to `OnTarget` (`godma.py:111-136` lists its 22 notify names and `OnTarget` is
-not among them) so there is no double delivery. Sending `OnMultiEvent` would
-work too and would cost us a nested pickle shape for nothing.
+reason is `Exploding` `[V]` (`findings/push-events.tsv:2816,2821-2822`). A bare
+`OnTarget` reaches `targetMgr` only, so the target bar works and `Target
+Exploded` never fires: the AIR tutorial's task 2.1.02 waited for ever on it.
+This server therefore sends each lock change as
+`OnMultiEvent([(('OnTarget', *args), blue time now)])` (`notify::TargetChange`,
+`to_wire`). godma does not subscribe to `OnTarget` itself (`godma.py:111-136`),
+so `targetMgr` hears each change once, through `OnTargets`.
 
 ### 3.4 `OnTarget`, the one push this feature needs
 
@@ -662,7 +661,11 @@ it from `Park::encode`.** [V] Three independent checks:
    the ball-lifecycle `Do*` events it shares with every other service.
 
 **So `Park::encode` does not change, `BallsAdded`/`BallsRemoved` do not change,
-and nothing in `destiny.rs` is touched by this feature.** The one interaction
+and nothing in `destiny.rs` is touched by this feature.** The lock is not ball
+state, but its *notice* sometimes travels with destiny on a live server: of
+the recorded `OnTarget`s, 390 went out in a `DoDestinyUpdate`'s
+`dogmaMessages` and 418 in an `OnMultiEvent` of their own **[V-TQ]** (§3.3).
+This server sends every one the second way, which godma handles the same. The one interaction
 is the *reverse* direction: ball removal already clears the locker's target box
 (§5.1), which is a property of code that already shipped.
 

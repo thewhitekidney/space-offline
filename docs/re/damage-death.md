@@ -1023,13 +1023,13 @@ a silent failure with a loud log.
 
 ## 9. Open questions, ranked by what they cost if wrong
 
-1. **Is `OnMultiEvent`'s grouping key a destiny stamp, a sequence number, or
-   something else?** `[I]` The shape is `(eventTuple, key)` and the key is
-   only used to group and order (`godma.py:269`) — nothing reads its value.
-   `[A]` Send the batch's destiny stamp. Cost if wrong: low, because the
-   client only groups by it; but a key that compares unstably across types
-   (e.g. mixing `None` and ints) would make `sorted()` raise in Python 2 in a
-   way that is cheap to avoid and expensive to diagnose.
+1. ~~Is `OnMultiEvent`'s grouping key a destiny stamp, a sequence number, or
+   something else?~~ **Closed: a blue time.** In a session recorded on client
+   build 3707965 on Tranquility, 2026-11-17, each godma batch entry's key was
+   a blue time (a FILETIME in 100 ns units); in a `DoDestinyUpdate` it was
+   the same value as the `OnDamageStateChange` time beside it **[V-TQ]**. The
+   client only groups and orders by it (`godma.py:269`). This server sends
+   the blue time now (`notify::TargetChange::to_wire`).
 2. **Does our `invMgr` bind answer for a wreck's itemID?** `[I]` §6 says a
    wreck is just a location under `session.locationid`. If it does not, the
    wreck opens an empty window, which reads as "loot is broken". This is the
