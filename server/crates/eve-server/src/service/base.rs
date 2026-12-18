@@ -791,6 +791,7 @@ fn create_character_with_doll(
             {
                 crate::errln!("[paperdoll] character {id}: the creator's doll refused: {why}");
             }
+            crate::air_npe::on_character_created(reg, id);
             Ok(PyValue::Int(id))
         }
         Err(e) => {

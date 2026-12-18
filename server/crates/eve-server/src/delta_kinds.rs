@@ -22,6 +22,9 @@ pub const KINDS: &[(&str, &str)] = &[
     // DG-2 (#202): `char day slot -> progress state earned_isk` (state o/d/r),
     // and `char day slot key -> content_key`, a GM swap override.
     ("dgoal", "daily_goals"),
+    // #205: `char achievement -> mission_ids` (the NPE career set), and
+    // `char achievement milestone -> reached_unix_secs claimed`.
+    ("ach", "achievements"),
     // #205: `char -> charInfo portraitInfo`, the creator's doll as two hex
     // marshal streams (`paperdoll`), kept only once its shape is checked.
     ("pdoll", "paperdoll"),
