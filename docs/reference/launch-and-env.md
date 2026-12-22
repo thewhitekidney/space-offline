@@ -161,6 +161,10 @@ Exit statuses: 0 after a clean stop, 1 for a start or run error, 2 for a refused
 world clock died (`push::CLOCK_DIED_EXIT`): the world is then in `<world>.tainted`, and the world file is the last
 good save, so starting again is safe.
 
+Exit statuses: 0 after a clean stop, 1 for a start or run error, 2 for a refused environment, and 70 when the
+world clock died (`push::CLOCK_DIED_EXIT`): the world is then in `<world>.tainted`, and the world file is the last
+good save, so starting again is safe.
+
 ### Listening and accounts
 
 | Flag | Default | Meaning | Example |
