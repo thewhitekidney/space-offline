@@ -1118,6 +1118,8 @@ impl HallState {
             }
             if let Some(&corp) = self.pool.pledged.get(&me)
                 && self.corps.contains_key(&corp)
+                // A full corp has no seat to give: the bot looks on, or founds.
+                && self.size(corp) < society::CORP_SIZE_CAP
             {
                 out.push(Plan::Apply(corp));
                 return out;
@@ -1476,6 +1478,29 @@ impl HallState {
         }
         // A friend still finds the door shut on a full corp.
         effects::accepts(stance, fit, base) && self.size(corp) < society::CORP_SIZE_CAP
+    }
+
+    /// **Does the CEO take `who` now?** [`HallState::accepts_with`], and a seat
+    /// for it beside the members and `offered` (offers made and not yet taken
+    /// up). The seats of the pledgers who paid for this corp, are in none yet
+    /// and have no offer are kept for them: the CEO answers applications in the
+    /// order they are listed, and a corp filled by the others would shut out
+    /// the bots whose ISK founded it.
+    pub fn takes(&self, corp: i64, who: i64, r_eff: Option<f64>, offered: &BTreeSet<i64>) -> bool {
+        let held = |(p, to): &(&i64, &i64)| {
+            **to == corp
+                && !offered.contains(p)
+                && self
+                    .members
+                    .get(p)
+                    .is_some_and(|m| !society::is_player_corp(m.corp))
+        };
+        let kept = if self.pool.pledged.get(&who) == Some(&corp) {
+            0
+        } else {
+            self.pool.pledged.iter().filter(held).count()
+        };
+        self.accepts_with(corp, who, r_eff) && society::room(self.size(corp), offered.len(), kept)
     }
 
     /// The executor accepts `corp` into `al` when the executor corp is
@@ -2679,14 +2704,15 @@ fn soft<T>(r: Result<T>) -> Result<std::result::Result<T, String>> {
     }
 }
 
-/// Offers already made (status accepted by the corporation) and still fresh,
-/// from a `GetApplications` answer: each still holds a seat.
-pub(crate) fn fresh_offers(v: &PyValue, ft: i64, day: u64) -> usize {
+/// Who holds an offer already made (status accepted by the corporation) and
+/// still fresh, from a `GetApplications` answer: each still holds a seat.
+pub(crate) fn fresh_offers(v: &PyValue, ft: i64, day: u64) -> BTreeSet<i64> {
     grouped_rows(v)
         .iter()
         .filter(|row| attr_i64(row, "status") == Some(APP_ACCEPTED_BY_CORPORATION))
         .filter(|row| offer_is_fresh(attr_i64(row, "applicationDateTime"), ft, day))
-        .count()
+        .filter_map(|row| attr_i64(row, "characterID"))
+        .collect()
 }
 
 pub(crate) fn corp_call(
@@ -3317,8 +3343,7 @@ fn execute(
             // Offers already made but not yet taken up still hold a seat,
             // until they are [`OFFER_STALE_DAYS`] old.
             let (day, ft) = (hall.lock().day, eve_server::pyutil::filetime_now());
-            let offers = fresh_offers(&v, ft, day);
-            let mut accepted_now = 0usize;
+            let mut offered = fresh_offers(&v, ft, day);
             for row in grouped_rows(&v) {
                 if !matches!(
                     attr_i64(row, "status"),
@@ -3333,13 +3358,9 @@ fn execute(
                 };
                 // R-REL-3: the CEO's own view of the applicant counts.
                 let r = ceo_view(hall, mind, corp, who, now);
-                let yes = {
-                    let st = hall.lock();
-                    st.accepts_with(corp, who, Some(r))
-                        && society::room(st.size(corp), offers, accepted_now)
-                };
+                let yes = hall.lock().takes(corp, who, Some(r), &offered);
                 if yes {
-                    accepted_now += 1;
+                    offered.insert(who);
                 }
                 let status = if yes {
                     APP_ACCEPTED_BY_CORPORATION
@@ -4200,6 +4221,33 @@ mod tests {
             vec![Plan::Offers, Plan::Apply(C1)]
         );
         assert!(st.accepts(C1, BEN));
+        // More bots than seats apply and Ben, who paid, is read last: the CEO
+        // still has a seat for him, and the corp ends full, not over.
+        let crowd: Vec<i64> = (90_000_500..90_000_520).collect();
+        for &id in &crowd {
+            st.members
+                .insert(id, member("Crowd", "ratter", 1_000_001, &[]));
+        }
+        let mut offered = BTreeSet::new();
+        for &who in crowd.iter().chain([&BEN]) {
+            if st.takes(C1, who, None, &offered) {
+                offered.insert(who);
+            }
+        }
+        assert!(offered.contains(&BEN));
+        assert_eq!(st.size(C1) + offered.len(), society::CORP_SIZE_CAP);
+        // A corp that is full all the same has no seat for him: he stops
+        // applying there.
+        for who in crowd {
+            if st.size(C1) < society::CORP_SIZE_CAP {
+                st.members.get_mut(&who).unwrap().corp = C1;
+            }
+        }
+        assert!(!st.takes(C1, BEN, None, &BTreeSet::new()));
+        assert!(
+            !st.plan(BEN, 3, w, &BTreeMap::new())
+                .contains(&Plan::Apply(C1))
+        );
         // Once Ben is in a corp the entry goes.
         st.members.get_mut(&BEN).unwrap().corp = C1;
         st.tick(4);

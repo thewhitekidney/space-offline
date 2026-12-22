@@ -1016,10 +1016,10 @@ pub fn ceo_accepts(fit: f64, size: usize, enemy: bool) -> bool {
 }
 
 /// Room for one more under [`CORP_SIZE_CAP`], counting the members already
-/// in, the offers outstanding (accepted, not yet joined) and the ones this
-/// turn has accepted so far.
-pub fn room(size: usize, offers: usize, accepted_now: usize) -> bool {
-    size + offers + accepted_now < CORP_SIZE_CAP
+/// in, the offers outstanding (accepted, not yet joined) and the seats kept
+/// for others.
+pub fn room(size: usize, offers: usize, kept: usize) -> bool {
+    size + offers + kept < CORP_SIZE_CAP
 }
 
 /// The satisfaction a new member starts at.
