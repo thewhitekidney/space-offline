@@ -2088,9 +2088,10 @@ CFSD_BUILD_LAYOUTS = {
 }
 
 #: The build `pyd-schemas.tsv` itself is the layout of, and what a caller
-#: with no client (a test, a doc tool) gets. 3720952 since the 2026-11-19
-#: re-pin: its layout is 3670638's plus the two appended tables, so no overlay.
-CFSD_REFERENCE_BUILD = 3720952
+#: with no client (a test, a doc tool) gets. 3857798 since the 2026-12-22
+#: re-pin: its layout is 3720952's (every `schema` row of
+#: `findings/build-delta-3720952-3857798.tsv` identical), so no overlay.
+CFSD_REFERENCE_BUILD = 3857798
 
 
 def layout_for_build(build):

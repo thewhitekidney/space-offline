@@ -13,7 +13,7 @@
 //! `build.rs`). Its test parses `tools/builds.tsv`, the registry the Python
 //! tools read, and fails if the two disagree. A build-specific value becomes
 //! code here only on the day it differs between builds: 3628513 needs none.
-//! The reference is [`REFERENCE`] (re-pinned 2026-11-19); older builds stay
+//! The reference is [`REFERENCE`] (re-pinned 2026-12-22); older builds stay
 //! registered as `unverified` (reachable with `--client-build`). The next
 //! line's re-pin moves [`REFERENCE`] and [`REFERENCE_LINE`] together.
 
@@ -111,7 +111,10 @@ pub const V24_01: ReleaseLine = ReleaseLine {
 /// codename from start.ini **[V]**. Build 3720952 (2026-11-19) is the same
 /// line: start.ini keeps version and codename, and GPS, machoNet and
 /// eveMachoNetVersion are recompiled only
-/// (findings/build-delta-3670638-3720952.tsv) **[V]**.
+/// (findings/build-delta-3670638-3720952.tsv) **[V]**. Build 3857798
+/// (2026-12-18) keeps version, codename, region, macho version, secret and
+/// padding; its other changes in those modules touch no wire value
+/// (findings/build-delta-3720952-3857798.tsv) **[V]**.
 pub const V24_02: ReleaseLine = ReleaseLine {
     macho: 496,
     version: 24.02,
@@ -129,10 +132,10 @@ pub const REFERENCE_LINE: ReleaseLine = V24_02;
 
 /// The pinned build: what the RE corpus and `tools/client-pin.sha256` refer
 /// to. Re-pinned from 3619879 to 3662168 on 2026-10-31, to 3670638 on
-/// 2026-11-04 and to 3720952 (line V24.02) on 2026-11-19; older `[V] build
-/// 3619879`, `3662168` or `3670638` comments in the tree are history and
-/// still true of that build.
-pub const REFERENCE: u32 = 3_720_952;
+/// 2026-11-04, to 3720952 (line V24.02) on 2026-11-19 and to 3857798 (the
+/// same line) on 2026-12-22; older `[V] build 3619879`, `3662168`, `3670638`
+/// or `3720952` comments in the tree are history and still true of that build.
+pub const REFERENCE: u32 = 3_857_798;
 
 /// Every registered build. Mirrors `tools/builds.tsv` (checked by test).
 pub static BUILDS: &[BuildEntry] = &[
@@ -169,19 +172,19 @@ pub static BUILDS: &[BuildEntry] = &[
     BuildEntry {
         build: 3_731_714,
         line: &V24_02,
-        status: Status::Provisional,
+        status: Status::Unverified,
         data_hash: None,
     },
     BuildEntry {
         build: 3_739_102,
         line: &V24_02,
-        status: Status::Provisional,
+        status: Status::Unverified,
         data_hash: None,
     },
     BuildEntry {
-        build: 3_857_798,
+        build: 3_720_952,
         line: &V24_02,
-        status: Status::Provisional,
+        status: Status::Unverified,
         data_hash: None,
     },
     BuildEntry {
