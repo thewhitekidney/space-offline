@@ -4787,7 +4787,8 @@ impl Registry {
                 DbValue::Int(i.owner_id),
                 DbValue::Int(i.location_id),
                 DbValue::Int(i.flag_id),
-                DbValue::Int(i.quantity),
+                // Saturating: merged stacks may hold more than the column.
+                crate::pyutil::i4(i.quantity),
                 DbValue::Int(i.group_id),
                 DbValue::Int(i.category_id),
                 // `customInfo`, index 8. NULL rather than a value: an
@@ -4798,7 +4799,8 @@ impl Registry {
                 // separate columns in CCP's layout and we have never seen
                 // them disagree; if something ever reads them apart, this is
                 // the line that was guessing.
-                DbValue::Int(i.quantity),
+                // Saturating: merged stacks may hold more than the column.
+                crate::pyutil::i4(i.quantity),
                 DbValue::Int(i.singleton as i64),
             ],
         )

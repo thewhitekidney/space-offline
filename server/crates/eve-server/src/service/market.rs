@@ -14,7 +14,7 @@
 use super::args::{Args, as_float_finite, as_int_trunc};
 use super::*;
 use crate::econ_exchange as exchange;
-use crate::pyutil::{adler32, cached_bytes};
+use crate::pyutil::{adler32, cached_bytes, i4};
 
 mod corp;
 use corp::Wallet;
@@ -417,6 +417,50 @@ const ORDER_STATE_OPEN: i64 = 0;
 const ORDER_STATE_EXPIRED: i64 = 2;
 const ORDER_STATE_CANCELLED: i64 = 3;
 
+/// The longest an order may rest, in days **[A]**: well past the longest
+/// choice in the client's duration list, and small enough that every date made
+/// from it is a real one. Falsified by a client that offers a longer duration.
+/// A module's seed ([`Registry::seed_ask`]) is the server's own and may rest
+/// longer.
+const MAX_ORDER_DAYS: i64 = 365;
+
+/// The largest value a 4-byte column ([`DbType::I4`]) of an order row holds.
+const MAX_I4: i64 = i32::MAX as i64;
+
+/// The terms of a new order that come from its caller. **Every path that
+/// makes an order checks them here before anything is escrowed, moved or put
+/// in the book**: an order row carries each as a 4-byte column, so a value
+/// past one could be stored but never shown.
+struct Terms {
+    type_id: i64,
+    quantity: i64,
+    range: i64,
+    min_volume: i64,
+    /// Days; 0 is an immediate order.
+    duration: i64,
+}
+
+impl Terms {
+    /// Whether an order with these terms fits its rows. A quantity of 0 and
+    /// a minimum below 1 pass: the callers refuse the first and read the
+    /// second as 1.
+    fn fit(&self) -> bool {
+        (0..=MAX_I4).contains(&self.type_id)
+            && (0..=MAX_I4).contains(&self.quantity)
+            && (RANGE_STATION..=RANGE_REGION).contains(&self.range)
+            && self.min_volume <= MAX_I4
+            && (0..=MAX_ORDER_DAYS).contains(&self.duration)
+    }
+
+    fn check(&self) -> Result<(), ServiceError> {
+        if self.fit() {
+            Ok(())
+        } else {
+            Err(mkt_notify("That is not an order the market can take."))
+        }
+    }
+}
+
 /// `const.DAY` in blue FILETIME ticks (100 ns). `duration` is in **days**:
 /// `quote.GetExpiresIn` (quote.py:564) is
 /// `record.issueDate + record.duration * DAY - now`. **[V]**
@@ -687,7 +731,9 @@ impl Order {
     /// sooner than its row says. Falsified by a pilot who needs the shown
     /// expiry to hold on a compressed-time server.
     fn expires_at(&self, pace: crate::game_clock::GameClock) -> i64 {
-        self.issue_date + pace.span(self.duration * DAY_TICKS)
+        // Saturating: a world file may hold any duration.
+        self.issue_date
+            .saturating_add(pace.span(self.duration.saturating_mul(DAY_TICKS)))
     }
 
     /// The escrow location holding a sell order's goods.
@@ -1091,7 +1137,7 @@ impl Book {
                 let o = parse_order(f)?;
                 // An allocator that trails its own rows would hand out an
                 // id twice, whatever order the lines come in.
-                self.next_order_id = self.next_order_id.max(o.order_id + 1);
+                self.next_order_id = self.next_order_id.max(o.order_id.saturating_add(1));
                 // Two lines for one id would be two escrows for one order:
                 // refused like any other line we cannot read.
                 if self.get(o.order_id).is_some() {
@@ -1645,7 +1691,7 @@ fn aggregate(
         e.0 = e.0.min(t.price);
         e.1 = e.1.max(t.price);
         e.2 += t.price * t.quantity as f64;
-        e.3 += t.quantity;
+        e.3 = e.3.saturating_add(t.quantity);
         e.4 += 1;
     }
     sums.into_iter()
@@ -1696,7 +1742,7 @@ fn hist_row(day: i64, h: &Hist) -> Vec<DbValue> {
         cy(h.high),
         cy(h.avg),
         DbValue::Int(h.volume),
-        DbValue::Int(h.orders),
+        i4(h.orders),
     ]
 }
 
@@ -2168,6 +2214,14 @@ fn buy(
     wallet: Wallet,
     now: i64,
 ) -> Result<Order, ServiceError> {
+    Terms {
+        type_id,
+        quantity,
+        range,
+        min_volume,
+        duration,
+    }
+    .check()?;
     if quantity < 1 || !valid_price(price) {
         return Err(mkt_notify("That is not an order the market can take."));
     }
@@ -2436,8 +2490,14 @@ struct SellLine {
 /// the quantity. Every check is **[A]** in its key; the attribute names are
 /// **[V]**, `sellMulti.GetValidatedItem` (sellMulti.py:541-549):
 /// `stationID, typeID, itemID, price, quantity, officeID, delta,
-/// rawBrokerFeePercentage`.
-fn sell_line(reg: &Registry, actor: i64, v: &PyValue) -> Result<SellLine, ServiceError> {
+/// rawBrokerFeePercentage`. `duration` is the whole call's, checked with the
+/// line's own [`Terms`].
+fn sell_line(
+    reg: &Registry,
+    actor: i64,
+    v: &PyValue,
+    duration: i64,
+) -> Result<SellLine, ServiceError> {
     let item_id =
         as_int_trunc(attr(v, "itemID")).ok_or_else(|| mkt_error("MktAsksMustSpecifyItems"))?;
     let station_id = as_int_trunc(attr(v, "stationID")).unwrap_or(0);
@@ -2480,6 +2540,19 @@ fn sell_line(reg: &Registry, actor: i64, v: &PyValue) -> Result<SellLine, Servic
     if quantity < 1 || quantity > item.quantity {
         return Err(mkt_notify("You do not have that many to sell."));
     }
+    if quantity > MAX_I4 {
+        return Err(mkt_notify(
+            "That is more than one order can hold. Split the stack first.",
+        ));
+    }
+    Terms {
+        type_id,
+        quantity,
+        range: RANGE_STATION,
+        min_volume: 1,
+        duration,
+    }
+    .check()?;
     if !valid_price(price) {
         return Err(mkt_notify("That is not a price the market can take."));
     }
@@ -2782,24 +2855,26 @@ fn own_open_order(reg: &Registry, actor: i64, order_id: i64) -> Result<Order, Se
 
 /// The public book's row for one order: [`market_order_descriptor`]'s
 /// fourteen columns, `jumps` a placeholder the client overwrites
-/// (marketsvc.py:821).
+/// (marketsvc.py:821). The 4-byte columns saturate ([`i4`]): an order read
+/// from a world file may hold anything, and one bad row must not cost the
+/// whole book.
 fn book_row(o: &Order) -> Vec<DbValue> {
     vec![
         DbValue::Int(o.order_id),
-        DbValue::Int(o.type_id),
-        DbValue::Int(o.region_id),
-        DbValue::Int(o.solar_system_id),
+        i4(o.type_id),
+        i4(o.region_id),
+        i4(o.solar_system_id),
         DbValue::Int(o.station_id),
         // **ISK x 10,000**: `DBTYPE_CY`'s getter divides on read
         // (`docs/reference/dbrow.md` §3), the same scaling the journal does.
         DbValue::Int((o.price * 10_000.0).round() as i64),
-        DbValue::Int(o.vol_entered),
+        i4(o.vol_entered),
         DbValue::Real(o.vol_remaining as f64),
-        DbValue::Int(o.min_volume),
+        i4(o.min_volume),
         DbValue::Bool(o.bid),
         DbValue::Int(o.issue_date),
-        DbValue::Int(o.duration),
-        DbValue::Int(o.range),
+        i4(o.duration),
+        i4(o.range),
         DbValue::Int(0),
     ]
 }
@@ -2841,15 +2916,15 @@ fn own_order_descriptor() -> DbRowDescriptor {
 fn own_order_values(o: &Order) -> Vec<DbValue> {
     let mut v = book_row(o);
     v.extend([
-        DbValue::Int(o.char_id),
+        i4(o.char_id),
         DbValue::Int((o.escrow * 10_000.0).round() as i64),
-        DbValue::Int(if o.corp_id == 0 {
+        i4(if o.corp_id == 0 {
             ACCOUNT_KEY_CASH
         } else {
             o.key_id
         }),
         DbValue::Bool(o.corp_id != 0),
-        DbValue::Int(o.state),
+        i4(o.state),
         // `None` for an order still open: marketHistory.py:267 tests
         // `lastStateChange is None` and substitutes the expiry itself.
         o.last_state_change.map_or(DbValue::Null, DbValue::Int),
@@ -3109,14 +3184,14 @@ fn transactions_for(book: &Book, actor: i64, from: Option<i64>) -> PyValue {
             .push_values(vec![
                 DbValue::Int(t.transaction_id),
                 DbValue::Int(t.date),
-                DbValue::Int(t.type_id),
-                DbValue::Int(t.quantity),
+                i4(t.type_id),
+                i4(t.quantity),
                 DbValue::Int((t.price * 10_000.0).round() as i64),
-                DbValue::Int(client),
+                i4(client),
                 DbValue::Int(t.station_id),
                 DbValue::Int(ACCOUNT_KEY_CASH),
-                DbValue::Int(t.buyer_id),
-                DbValue::Int(t.seller_id),
+                i4(t.buyer_id),
+                i4(t.seller_id),
                 DbValue::Int(if t.buyer_corp != 0 {
                     0
                 } else {
@@ -3379,6 +3454,18 @@ fn buy_multiple_items(
             )
         })
         .collect();
+    // A line that no order row can show refuses the list whole, before any
+    // line trades.
+    for &(type_id, _, quantity, min_volume) in &lines {
+        Terms {
+            type_id,
+            quantity,
+            range: RANGE_STATION,
+            min_volume,
+            duration: 0,
+        }
+        .check()?;
+    }
     // Cost every line at its limit price: an upper bound on what the fills
     // can spend, so the check cannot pass and a later fill then overdraw.
     let worst: f64 = lines.iter().map(|&(_, p, q, _)| cents(p * q as f64)).sum();
@@ -3459,7 +3546,7 @@ fn place_multi_sell_order(
         .list(0)
         .unwrap_or_default()
         .iter()
-        .map(|v| sell_line(reg, actor, v))
+        .map(|v| sell_line(reg, actor, v, duration))
         .collect::<Result<Vec<_>, _>>()?;
     if lines.is_empty() {
         return Err(mkt_error("MktAsksMustSpecifyItems"));
@@ -3593,8 +3680,8 @@ fn modify_char_order(
 /// minutes at scale 1 and five seconds at scale 60.
 fn modification_wait(order: &Order, now: i64, pace: crate::game_clock::GameClock) -> i64 {
     let last = order.last_state_change.unwrap_or(order.issue_date);
-    let ready = last + pace.span(MODIFICATION_DELAY_S * 10_000_000);
-    ((ready - now).max(0) + 9_999_999) / 10_000_000
+    let ready = last.saturating_add(pace.span(MODIFICATION_DELAY_S * 10_000_000));
+    (ready.saturating_sub(now).max(0).saturating_add(9_999_999)) / 10_000_000
 }
 
 /// `MktOrderDelay`'s `{delay}`, a plain token (`findings/user-errors.tsv`):
@@ -3789,9 +3876,12 @@ impl Registry {
             ("stationID", PyValue::Int(station)),
             ("typeID", PyValue::Int(item.type_id)),
             ("price", PyValue::Real(floor)),
-            ("quantity", PyValue::Int(quantity.min(item.quantity))),
+            (
+                "quantity",
+                PyValue::Int(quantity.min(item.quantity).min(MAX_I4)),
+            ),
         ]);
-        let line = sell_line(self, actor, &v)?;
+        let line = sell_line(self, actor, &v, 0)?;
         sell_one(self, actor, &line, 0, Wallet::PILOT, now)
     }
 
@@ -3818,10 +3908,14 @@ impl Registry {
             ("stationID", PyValue::Int(station)),
             ("typeID", PyValue::Int(item.type_id)),
             ("price", PyValue::Real(price)),
-            ("quantity", PyValue::Int(quantity.min(item.quantity))),
+            (
+                "quantity",
+                PyValue::Int(quantity.min(item.quantity).min(MAX_I4)),
+            ),
         ]);
-        let line = sell_line(self, actor, &v)?;
-        sell_one(self, actor, &line, days.max(1), Wallet::PILOT, now)
+        let days = days.max(1);
+        let line = sell_line(self, actor, &v, days)?;
+        sell_one(self, actor, &line, days, Wallet::PILOT, now)
     }
 
     /// **A module's finite NPC stock** (`eve-mod-econ`'s PLEX seed): rest one
@@ -3845,7 +3939,16 @@ impl Registry {
         days: i64,
     ) -> Result<(i64, i64), String> {
         let now = crate::pyutil::filetime_now();
-        if quantity < 1 || days < 1 || !valid_price(price) {
+        let terms = Terms {
+            type_id,
+            quantity,
+            range: RANGE_STATION,
+            min_volume: 1,
+            // Checked below: a module's own order may outlast a player's.
+            duration: 0,
+        };
+        let lasts = (1..=MAX_I4).contains(&days);
+        if quantity < 1 || !lasts || !valid_price(price) || !terms.fit() {
             return Err("a seed ask needs a quantity, a duration and a price".to_owned());
         }
         let owner = station_owner(self, station_id);
@@ -4769,6 +4872,227 @@ mod tests {
             DbValue::Int(ORDER_STATE_CANCELLED),
             "marketHistory.py:270 prints Cancelled for state 3"
         );
+    }
+
+    /// The order `BOB` asks for in [`odd_terms_are_refused_before_anything_moves`].
+    struct Ask {
+        type_id: i64,
+        quantity: i64,
+        range: i64,
+        min_volume: i64,
+        days: i64,
+    }
+
+    const PLAIN: Ask = Ask {
+        type_id: TRITANIUM,
+        quantity: 1,
+        range: RANGE_STATION,
+        min_volume: 1,
+        days: 1,
+    };
+
+    fn ask_for(reg: &mut Registry, a: &Ask) -> Result<PyValue, ServiceError> {
+        as_(
+            reg,
+            BOB,
+            "PlaceBuyOrder",
+            &[
+                PyValue::Int(STATION),
+                PyValue::Int(a.type_id),
+                PyValue::Real(0.01),
+                PyValue::Int(a.quantity),
+                PyValue::Int(a.range),
+                PyValue::Int(a.min_volume),
+                PyValue::Int(a.days),
+                PyValue::Bool(false),
+                PyValue::Real(0.0),
+            ],
+        )
+    }
+
+    fn market_text(reg: &Registry) -> String {
+        let mut text = String::new();
+        reg.market.render(&mut text);
+        text
+    }
+
+    /// A term no order row can carry is refused with the wallet, the book and
+    /// the pushes as they were, resting and immediate alike.
+    #[test]
+    fn odd_terms_are_refused_before_anything_moves() {
+        let wide = MAX_I4 + 1;
+        let odd = [
+            Ask {
+                min_volume: 1 << 40,
+                ..PLAIN
+            },
+            Ask {
+                min_volume: wide,
+                days: 0,
+                ..PLAIN
+            },
+            Ask {
+                days: MAX_ORDER_DAYS + 1,
+                ..PLAIN
+            },
+            Ask {
+                days: i64::MAX,
+                ..PLAIN
+            },
+            Ask {
+                quantity: wide,
+                ..PLAIN
+            },
+            Ask {
+                type_id: wide,
+                ..PLAIN
+            },
+            Ask {
+                type_id: -1,
+                ..PLAIN
+            },
+            Ask {
+                range: RANGE_REGION + 1,
+                ..PLAIN
+            },
+            Ask {
+                range: RANGE_STATION - 1,
+                days: 0,
+                ..PLAIN
+            },
+        ];
+        let mut reg = market();
+        // An ask to match, so an immediate order would have filled.
+        let item = stack(&mut reg, ALICE, 5);
+        sell(&mut reg, ALICE, item, 0.01, 5, 3).unwrap();
+        if let Some(c) = reg.character_mut(BOB) {
+            c.balance = 1e12;
+        }
+        let _ = reg.take_pending();
+        let (cash, text) = (balance(&reg, BOB), market_text(&reg));
+        for (i, a) in odd.iter().enumerate() {
+            let e = ask_for(&mut reg, a);
+            assert!(matches!(e, Err(ServiceError::Raise(_))), "{i}: {e:?}");
+            assert_eq!(balance(&reg, BOB), cash, "{i}");
+            assert_eq!(market_text(&reg), text, "{i}");
+            assert!(order_pushes(&mut reg).is_empty(), "{i}");
+        }
+        // The edges themselves are orders, and their rows can be read.
+        let edge = Ask {
+            type_id: TRITANIUM + 1,
+            quantity: MAX_I4,
+            range: RANGE_REGION,
+            min_volume: MAX_I4,
+            days: MAX_ORDER_DAYS,
+        };
+        ask_for(&mut reg, &edge).expect("fits");
+        let mine = rows(&as_(&mut reg, BOB, "GetCharOrders", &[]).unwrap());
+        assert_eq!(col(&mine[0], "minVolume"), DbValue::Int(MAX_I4));
+        assert_eq!(col(&mine[0], "duration"), DbValue::Int(MAX_ORDER_DAYS));
+    }
+
+    /// One line that cannot be an order refuses a multi-buy whole.
+    #[test]
+    fn a_multibuy_with_an_odd_line_buys_nothing() {
+        let line = |type_id: i64, q: i64, min: i64| {
+            keyval(vec![
+                ("typeID", PyValue::Int(type_id)),
+                ("price", PyValue::Real(2.0)),
+                ("quantity", PyValue::Int(q)),
+                ("minVolume", PyValue::Int(min)),
+            ])
+        };
+        let mut reg = market();
+        let item = stack(&mut reg, ALICE, 5);
+        sell(&mut reg, ALICE, item, 2.0, 5, 3).unwrap();
+        for odd in [
+            line(TRITANIUM, 1, 1 << 40),
+            line(1 << 40, 1, 1),
+            line(TRITANIUM, i64::MIN, 1),
+        ] {
+            let args = [
+                PyValue::Int(STATION),
+                PyValue::List(vec![line(TRITANIUM, 1, 1), odd]),
+                PyValue::Bool(false),
+            ];
+            let e = as_(&mut reg, BOB, "BuyMultipleItems", &args);
+            assert!(matches!(e, Err(ServiceError::Raise(_))), "{e:?}");
+            assert_eq!(units(&reg, BOB), 0);
+        }
+    }
+
+    /// The sell side: an odd duration, and a stack larger than one order.
+    #[test]
+    fn a_sell_past_the_columns_is_refused_with_the_goods_in_place() {
+        let mut reg = market();
+        let item = stack(&mut reg, ALICE, 5);
+        for days in [MAX_ORDER_DAYS + 1, i64::MAX] {
+            assert!(sell(&mut reg, ALICE, item, 2.0, 5, days).is_err());
+        }
+        assert_eq!(units(&reg, ALICE), 5);
+        let grow = crate::item::Edit::Grow {
+            item_id: item,
+            quantity: MAX_I4,
+        };
+        reg.apply_items(&[grow]).expect("a stack past the column");
+        let row = reg.item_row(reg.item(item).expect("the stack"));
+        assert_eq!(col(&row, "quantity"), DbValue::Int(MAX_I4), "saturates");
+        assert!(sell(&mut reg, ALICE, item, 2.0, MAX_I4 + 1, 3).is_err());
+        assert_eq!(units(&reg, ALICE), MAX_I4 + 5);
+        // A settling bot lists what one order holds and keeps the rest.
+        let now = crate::pyutil::filetime_now();
+        assert!(
+            reg.settle_list(ALICE, item, i64::MAX, 0.01, i64::MAX, now)
+                .is_err()
+        );
+        reg.settle_list(ALICE, item, i64::MAX, 0.01, 3, now)
+            .expect("listed");
+        assert_eq!(units(&reg, ALICE), 5);
+        let seed = reg.seed_ask(0, STATION, TRITANIUM, 1, 1.0, i64::MAX);
+        assert!(seed.is_err_and(|e| e.contains("a duration")), "the terms");
+    }
+
+    /// Orders and trades from a world file whose numbers fit no column: each
+    /// reader answers, with the good order beside them.
+    #[test]
+    fn stored_values_past_the_columns_do_not_blank_the_book() {
+        let mut reg = market();
+        buy(&mut reg, BOB, 4.0, 10, 1).unwrap();
+        let now = crate::pyutil::filetime_now();
+        let big = i64::MAX;
+        for (i, (duration, state)) in [(3, 0), (big, 0), (big, 3), (i64::MIN, 3)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 900_000_000_000 + i as i64;
+            let line = format!(
+                "mktorder\t{id}\t{BOB}\t{TRITANIUM}\t{REGION}\t{big}\t{STATION}\t2\t{big}\t{big}\t\
+                 {big}\t1\t{now}\t{duration}\t{big}\t0\t{state}\t{now}\t0\t{big}"
+            );
+            let f: Vec<&str> = line.split('\t').collect();
+            reg.market.parse_record(&f).expect("parses");
+        }
+        let trade =
+            format!("mkttrade\t5\t{now}\t{TRITANIUM}\t{big}\t2\t{STATION}\t{BOB}\t{big}\t{REGION}");
+        for _ in 0..2 {
+            let f: Vec<&str> = trade.split('\t').collect();
+            reg.market.parse_record(&f).expect("parses");
+        }
+        reg.set_market_pace(crate::game_clock::GameClock::REAL);
+        let (_, bids) = book(&mut reg, ALICE);
+        assert_eq!(bids.len(), 3, "the good order and both odd ones");
+        assert_eq!(col(&bids[0], "price"), DbValue::Int(40_000));
+        assert_eq!(col(&bids[1], "minVolume"), DbValue::Int(MAX_I4));
+        let mut listed = |method: &str, args: &[PyValue]| {
+            rows(&as_(&mut reg, BOB, method, args).expect(method)).len()
+        };
+        assert_eq!(listed("GetCharOrders", &[]), 3);
+        assert_eq!(listed("GetMarketOrderHistory", &[]), 2);
+        assert_eq!(listed("CharGetTransactions", &[PyValue::None]), 2);
+        let _ = history_rows(&mut reg, "GetNewPriceHistory", TRITANIUM);
+        // And an odd one can be cancelled by its owner.
+        let args = [PyValue::Int(900_000_000_001), PyValue::Int(REGION)];
+        as_(&mut reg, BOB, "CancelCharOrder", &args).expect("cancelled");
     }
 
     /// Cancelling a sell order brings the goods home.

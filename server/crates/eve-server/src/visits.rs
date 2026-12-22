@@ -18,6 +18,7 @@
 //! system is not a visit [A]; falsifier: TQ's visited filter lighting the
 //! login system at once.
 
+use crate::pyutil::i4;
 use crate::service::Registry;
 use eve_marshal::{Column, DbRowDescriptor, DbType, DbValue, PyValue};
 
@@ -86,11 +87,6 @@ fn rowset(columns: &[(&str, DbType)]) -> eve_rowset::CRowset {
         })
         .collect();
     eve_rowset::CRowset::new(DbRowDescriptor::new(columns).expect("the map columns are valid"))
-}
-
-/// I4 columns saturate rather than failing the row.
-fn i4(n: i64) -> DbValue {
-    DbValue::Int(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
 }
 
 fn visits_rowset(w: &Registry, actor: Option<i64>) -> eve_rowset::CRowset {

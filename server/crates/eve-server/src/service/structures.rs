@@ -56,6 +56,7 @@
 use super::args::{Args, as_float, as_int};
 use super::*;
 use crate::notify::Push;
+use crate::pyutil::i4;
 use crate::structure::{self, Structure};
 use crate::structure_profile as sp;
 use std::collections::BTreeMap;
@@ -355,7 +356,6 @@ fn map_rowset(list: &[Structure], group_of: impl Fn(&Structure) -> i64) -> PyVal
     .collect();
     let descriptor = DbRowDescriptor::new(columns).expect("the map columns are a valid layout");
     let mut rowset = eve_rowset::CRowset::new(descriptor);
-    let i4 = |n: i64| DbValue::Int(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)));
     for s in list {
         rowset
             .push_values(vec![

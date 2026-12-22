@@ -319,17 +319,17 @@ pub(super) fn transactions(
                 .push_values(vec![
                     DbValue::Int(t.transaction_id),
                     DbValue::Int(t.date),
-                    DbValue::Int(t.type_id),
-                    DbValue::Int(t.quantity),
+                    i4(t.type_id),
+                    i4(t.quantity),
                     DbValue::Int((t.price * 10_000.0).round() as i64),
-                    DbValue::Int(client),
+                    i4(client),
                     DbValue::Int(t.station_id),
-                    DbValue::Int(k),
-                    DbValue::Int(t.buyer_id),
-                    DbValue::Int(t.seller_id),
-                    DbValue::Int(buyer_account),
-                    DbValue::Int(seller_account),
-                    DbValue::Int(k),
+                    i4(k),
+                    i4(t.buyer_id),
+                    i4(t.seller_id),
+                    i4(buyer_account),
+                    i4(seller_account),
+                    i4(k),
                 ])
                 .expect("a transaction row matches its descriptor");
         }

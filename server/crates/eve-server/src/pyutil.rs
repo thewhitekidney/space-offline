@@ -226,6 +226,12 @@ pub fn new_style(class: &str, state: Vec<(&str, PyValue)>) -> PyValue {
     }
 }
 
+/// A cell for a 4-byte ([`eve_marshal::DbType::I4`]) column: a value past the
+/// column saturates rather than failing the row it is in.
+pub(crate) fn i4(n: i64) -> eve_marshal::DbValue {
+    eve_marshal::DbValue::Int(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
+}
+
 /// Windows FILETIME now: 100-ns ticks since 1601-01-01 UTC.
 ///
 /// This is `blue.os.GetWallclockTimeNow()`. The client uses it to set its own
