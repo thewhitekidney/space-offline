@@ -38,13 +38,14 @@ const BEACON: i64 = 990_901;
 
 /// The hulls, the harvesters, the probes, the ice and the gas.
 fn types() -> String {
-    // The gas site is far out: its hull warps faster than the default.
-    let hull = |id: i64, group: i64, warp: &str| {
+    // Both hulls warp fast: at the default speed the flight home alone takes
+    // about 80 s, nearly all of the time `runs_from_alice` allows.
+    let hull = |id: i64, group: i64| {
         format!(
             "type\t{id}\t{group}\t6\t1\t1\t20000.0\t400.0\t1200000.0\t33.0\t0\t\t\
              9=310.0;11=45.0;12=2.0;13=2.0;14=3.0;37=355.0;48=125.0;55=150000.0;70=3.1;\
              76=21000.0;101=1.0;102=2.0;192=5.0;263=420.0;265=440.0;479=600000.0;482=260.0;\
-             552=100.0;564=400.0{warp}\tFixture hull {id}\n"
+             552=100.0;564=400.0;600=30.0;1281=1.0\tFixture hull {id}\n"
         )
     };
     let harvester = |id: i64, group: i64, effect: i64| {
@@ -58,8 +59,8 @@ fn types() -> String {
     let (launchers, probes) = (probe::GROUP_LAUNCHER, probe::GROUP_PROBE);
     [
         format!("{FIXTURE}\n"),
-        hull(mine_ladder::PROCURER, 463, ""),
-        hull(huffer::VENTURE, 25, ";600=30.0;1281=1.0"),
+        hull(mine_ladder::PROCURER, 463),
+        hull(huffer::VENTURE, 25),
         harvester(ice::ICE_HARVESTER_I, 464, laser.1),
         harvester(huffer::GAS_CLOUD_SCOOP_I, 737, clouds.1),
         format!("effect\t{}\t2\t0\t73\t6\t54\t0\t0\t{}\teffects.Laser\n", laser.1, laser.0),
@@ -70,7 +71,7 @@ fn types() -> String {
             probe::RANGE_FACTOR
         ),
         format!(
-            "type\t{}\t{}\t25\t1\t100\t100.0\t0.0\t4000.0\t1.0\t0\t\t1980=0.75;1981=600.0\tFixture ice\n\
+            "type\t{}\t{}\t25\t1\t100\t100.0\t0.0\t4000.0\t1.0\t0\t\t1980=0.75;1981=600.0;2727=5000.0\tFixture ice\n\
              type\t{}\t{}\t2\t1\t1\t2.5\t0.0\t0.0\t100.0\t0\t\t1980=0.75;1981=600.0\tFixture gas\n",
             ice::ICE_TYPES[0],
             ice::GROUP_ICE,
@@ -184,10 +185,18 @@ fn bot(addr: SocketAddr, role: eve_bot::brain::RoleRef) -> Handle {
     driver::spawn(config).0
 }
 
-/// Alice in space, on the bot's grid, once the bot sits at a rock of `kind`:
-/// she looks for it through the GM's `/tr` until she sees both.
-fn alice_beside(addr: SocketAddr, bot: &Handle, kind: fn(i64) -> bool, range: f64) -> (Conn, i64) {
+/// Alice in space, on the bot's grid, once the bot harvests a rock of `kind`:
+/// she looks for it through the GM's `/tr` until she sees both, then waits
+/// for the harvester's effect `fx` to start.
+fn alice_beside(
+    addr: SocketAddr,
+    bot: &Handle,
+    kind: fn(i64) -> bool,
+    range: f64,
+    fx: &str,
+) -> (Conn, i64) {
     let mut alice = login(addr, "Alice");
+    alice.keep_pushes();
     alice.undock().expect("Alice undocks");
     alice.enter_space(SYSTEM).expect("Alice's state");
     let mut ship = None;
@@ -213,9 +222,18 @@ fn alice_beside(addr: SocketAddr, bot: &Handle, kind: fn(i64) -> bool, range: f6
         false
     });
     assert!(there, "the bot is at its rock:\n{}", dump(bot));
-    // A cycle or part of one: the bot is locked on and working by now.
-    pump_until(&mut alice, Duration::from_secs(4), |_| false);
-    (alice, ship.expect("the bot's ship"))
+    let ship = ship.expect("the bot's ship");
+    // `OnSpecialFX(ship, module, type, target, charge, guid, offensive, start)`.
+    let works = pump_until(&mut alice, Duration::from_secs(60), |a| {
+        a.take_pushes().iter().any(|(name, args)| {
+            name == "OnSpecialFX"
+                && args.first() == Some(&PyValue::Int(ship))
+                && matches!(args.get(5), Some(PyValue::Bytes(g)) if g.as_slice() == fx.as_bytes())
+                && matches!(args.get(7), Some(PyValue::Int(1) | PyValue::Bool(true)))
+        })
+    });
+    assert!(works, "the bot's harvester runs:\n{}", dump(bot));
+    (alice, ship)
 }
 
 /// The verdict of the bot's last `kind`, once it has one.
@@ -229,8 +247,8 @@ fn verdict(bot: &Handle, kind: ActKind) -> Option<Verdict> {
 
 /// Locked while its script runs, the bot breaks off, docks for that reason
 /// and stays connected.
-fn runs_from_alice(addr: SocketAddr, bot: &Handle, kind: ActKind, rock: fn(i64) -> bool) {
-    let (mut alice, ship) = alice_beside(addr, bot, rock, 9_000.0);
+fn runs_from_alice(addr: SocketAddr, bot: &Handle, kind: ActKind, rock: fn(i64) -> bool, fx: &str) {
+    let (mut alice, ship) = alice_beside(addr, bot, rock, 9_000.0, fx);
     assert_eq!(verdict(bot, kind), None, "mid-script:\n{}", dump(bot));
     // The server cancels a lock begun too soon after the GM's move: again.
     let mut locked = false;
@@ -258,7 +276,7 @@ fn runs_from_alice(addr: SocketAddr, bot: &Handle, kind: ActKind, rock: fn(i64) 
 fn an_ice_miner_locked_mid_harvest_warps_home_and_docks() {
     let addr = ice_server();
     let bot = bot(addr, &ice::ROLE);
-    runs_from_alice(addr, &bot, ActKind::Ice, ice::is_ice);
+    runs_from_alice(addr, &bot, ActKind::Ice, ice::is_ice, "effects.Laser");
     bot.stop();
 }
 
@@ -271,7 +289,7 @@ fn a_gas_huffer_locked_mid_harvest_warps_home_and_docks() {
         huffer::GAS_TYPES[0],
     );
     let bot = bot(addr, &huffer::ROLE);
-    runs_from_alice(addr, &bot, ActKind::Huff, huffer::is_gas);
+    runs_from_alice(addr, &bot, ActKind::Huff, huffer::is_gas, "effects.Clouds");
     bot.stop();
 }
 
@@ -281,7 +299,7 @@ fn a_gas_huffer_locked_mid_harvest_warps_home_and_docks() {
 fn a_stop_word_ends_a_script_at_its_next_wait() {
     let addr = ice_server();
     let bot = bot(addr, &ice::ROLE);
-    let _alice = alice_beside(addr, &bot, ice::is_ice, 9_000.0);
+    let _alice = alice_beside(addr, &bot, ice::is_ice, 9_000.0, "effects.Laser");
     assert_eq!(verdict(&bot, ActKind::Ice), None, "mid-script");
     bot.stop();
     assert!(
