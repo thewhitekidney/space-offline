@@ -102,6 +102,7 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -1082,12 +1083,19 @@ fn saver_loop(
     }
 }
 
+/// The mode of every file a world is written to: read and write, its owner.
+const PRIVATE: u32 = 0o600;
+
 /// tmp + fsync + rename + directory fsync.
 ///
 /// The tmp is `<path>.tmp`, in the same directory, so the rename stays in
 /// one filesystem and is atomic. A kill before the rename leaves the old
 /// file whole and a stale tmp that the next write truncates; a kill after
 /// it leaves the new file whole.
+///
+/// The file is its owner's alone (mode 0600): a world holds the accounts. The
+/// rename carries the mode, so a world file from before this gets it at its
+/// next save, and a world's backup or side file is written the same way.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomic_with(path, bytes, || Ok(()))
 }
@@ -1108,7 +1116,14 @@ fn write_atomic_with(
     name.push(".tmp");
     let tmp = path.with_file_name(name);
     {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(PRIVATE)
+            .open(&tmp)?;
+        // A stale tmp keeps the mode it was made with.
+        f.set_permissions(fs::Permissions::from_mode(PRIVATE))?;
         f.write_all(bytes)?;
         // Before the rename, not after: a rename that lands while the data
         // is still in the page cache can leave a correctly-named file with
@@ -2291,6 +2306,37 @@ mod tests {
         let s = store.load().expect("loads").expect("a world");
         store.save(&s).expect("diverted");
         assert_eq!(fs::read_to_string(&path).expect("reads"), text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The world, its backup and its side files are their owner's alone, over
+    /// a world file and a stale tmp that anyone could read, and the owner
+    /// still loads what was there.
+    #[test]
+    fn every_file_a_world_is_written_to_is_private() {
+        let mode = |p: &Path| fs::metadata(p).expect("written").permissions().mode() & 0o777;
+        let dir = scratch("private");
+        let path = dir.join("world.dat");
+        let old = with_header(&render(&sample()), "eve-offline-world 2");
+        for p in [&path, &dir.join("world.dat.tmp")] {
+            fs::write(p, &old).expect("writes");
+            fs::set_permissions(p, fs::Permissions::from_mode(0o644)).expect("sets");
+        }
+        let store = FileStore::new(&path);
+        let s = store.load().expect("loads").expect("a world");
+        store.save(&s).expect("saves");
+        store
+            .save(&Snapshot {
+                tainted: true,
+                ..s.clone()
+            })
+            .expect("saves aside");
+        let kept = backups(&dir);
+        assert_eq!(kept.len(), 1, "a format change makes a backup");
+        for name in ["world.dat", "world.dat.tainted", kept[0].as_str()] {
+            assert_eq!(mode(&dir.join(name)), PRIVATE, "{name}");
+        }
+        assert!(FileStore::new(&path).load().expect("loads").is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 
