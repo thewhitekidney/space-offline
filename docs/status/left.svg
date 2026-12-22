@@ -159,10 +159,13 @@ text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}
 <rect x="402.0" y="109.5" width="3" height="3" class="built"/>
 <rect x="406.0" y="109.5" width="3" height="3" class="built"/>
 <rect x="410.0" y="109.5" width="3" height="3" class="built"/>
-<rect x="414.5" y="110.0" width="2" height="2" fill="none" class="part-o"/><rect x="414.0" y="111.0" width="3" height="1.5" class="part-f"/>
-<rect x="246.0" y="125.5" width="3" height="3" class="unknown"/>
-<rect x="250.0" y="125.5" width="3" height="3" class="unknown"/>
-<text x="258.0" y="130.0" class="s xs">45</text>
+<rect x="414.0" y="109.5" width="3" height="3" class="built"/>
+<rect x="246.0" y="125.5" width="3" height="3" class="built"/>
+<rect x="250.0" y="125.5" width="3" height="3" class="built"/>
+<rect x="254.0" y="125.5" width="3" height="3" class="built"/>
+<rect x="258.5" y="126.0" width="2" height="2" fill="none" class="part-o"/><rect x="258.0" y="127.0" width="3" height="1.5" class="part-f"/>
+<rect x="262.0" y="125.5" width="3" height="3" class="unknown"/>
+<text x="270.0" y="130.0" class="s xs">48</text>
 <text x="16.0" y="146.0" class="t">3.8 Remote clients, hosting</text>
 <rect x="246.0" y="141.5" width="3" height="3" class="built"/>
 <rect x="250.0" y="141.5" width="3" height="3" class="built"/>

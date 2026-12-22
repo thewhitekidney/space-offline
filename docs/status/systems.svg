@@ -233,11 +233,14 @@ text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}
 <rect x="410.8" y="109.5" width="3" height="3" class="built"/>
 <rect x="414.8" y="109.5" width="3" height="3" class="built"/>
 <rect x="198.8" y="125.5" width="3" height="3" class="built"/>
-<rect x="203.3" y="126.0" width="2" height="2" fill="none" class="part-o"/><rect x="202.8" y="127.0" width="3" height="1.5" class="part-f"/>
-<rect x="207.3" y="126.0" width="2" height="2" fill="none" class="part-o"/><rect x="206.8" y="127.0" width="3" height="1.5" class="part-f"/>
-<rect x="210.8" y="125.5" width="3" height="3" class="unknown"/>
-<rect x="214.8" y="125.5" width="3" height="3" class="unknown"/>
-<text x="222.8" y="130.0" class="s xs">11/60</text>
+<rect x="202.8" y="125.5" width="3" height="3" class="built"/>
+<rect x="206.8" y="125.5" width="3" height="3" class="built"/>
+<rect x="210.8" y="125.5" width="3" height="3" class="built"/>
+<rect x="214.8" y="125.5" width="3" height="3" class="built"/>
+<rect x="219.3" y="126.0" width="2" height="2" fill="none" class="part-o"/><rect x="218.8" y="127.0" width="3" height="1.5" class="part-f"/>
+<rect x="223.3" y="126.0" width="2" height="2" fill="none" class="part-o"/><rect x="222.8" y="127.0" width="3" height="1.5" class="part-f"/>
+<rect x="226.8" y="125.5" width="3" height="3" class="unknown"/>
+<text x="234.8" y="130.0" class="s xs">11/63</text>
 <text x="16.0" y="146.0" class="t">Industry and mining</text>
 <rect x="198.8" y="141.5" width="3" height="3" class="proved"/>
 <rect x="202.8" y="141.5" width="3" height="3" class="proved"/>
