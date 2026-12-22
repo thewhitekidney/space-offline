@@ -287,7 +287,9 @@ pub fn outfit(
                     notes.push(format!("fitted rig {}", rows[0].type_id));
                     *fitted = fitted_types(conn)?;
                 }
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     notes.push(format!("rig {item}: {e}"));
                     break;
@@ -311,7 +313,9 @@ pub fn outfit(
             for t in wanted {
                 let book = match conn.market_orders(t) {
                     Ok(b) => b,
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(_) => continue,
                 };
                 if !can_buy(&book, station, isk, &own) {

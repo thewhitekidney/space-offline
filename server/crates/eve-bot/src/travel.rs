@@ -912,7 +912,7 @@ fn first_affordable(found: Vec<Source>, wallet: f64) -> Option<Source> {
 fn noted<T>(r: Result<T>, notes: &mut Vec<String>, what: &str) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => {
             notes.push(format!("{what}: {e}"));
             Ok(None)

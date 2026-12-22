@@ -1052,7 +1052,7 @@ pub(crate) fn station_of(conn: &Conn, what: &str) -> Result<i64> {
 pub(crate) fn noted<T>(r: Result<T>, cycle: &mut Cycle, what: &str) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => {
             cycle.notes.push(format!("{what}: {e}"));
             Ok(None)
@@ -1363,7 +1363,7 @@ pub(crate) fn list(
                 slots = slots.map(|n| n.saturating_sub(1));
                 cash = cash.map(|c| c - fee);
             }
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => {
                 capped |= order_cap_refused(&e);
                 cycle.notes.push(format!("list: {e}"));
@@ -1476,7 +1476,7 @@ fn rest_bids(
                 cycle.bids.push((t, price, n));
                 placed = true;
             }
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => {
                 cycle.notes.push(format!("bid: {e}"));
                 if order_cap_refused(&e) {
@@ -1527,7 +1527,7 @@ fn build(
             Ok(n) => cycle
                 .notes
                 .push(format!("took {n} blueprint copies by contract")),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => cycle.notes.push(format!("copies by contract: {e}")),
         }
     }
@@ -2273,7 +2273,7 @@ fn lab(
         };
     match install_lab_job(conn, &bp, activity, runs, licence, product) {
         Ok(job_id) => cycle.lab.push((job_id, bp.type_id, activity, runs)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => {
             cycle.notes.push(format!("lab {}: {e}", bp.type_id));
             if activity == industry::INVENTION {
@@ -2428,7 +2428,7 @@ pub(crate) fn install(
             cycle.installed.push((job_id, bp_row.type_id, runs));
             Ok(())
         }
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => {
             cycle.notes.push(format!("install {}: {e}", bp_row.type_id));
             let kit = crate::acquire::Kit {

@@ -344,7 +344,9 @@ pub fn report(conn: &mut Conn, hall: &Hall, me: i64, now: u64) -> Result<()> {
     }
     let levels = match crate::acquire::skill_levels(conn) {
         Ok(l) => Some(l),
-        Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => return Err(e),
+        Err(
+            e @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+        ) => return Err(e),
         Err(_) => None,
     };
     let system = conn.session().solar_system_id();
@@ -353,7 +355,10 @@ pub fn report(conn: &mut Conn, hall: &Hall, me: i64, now: u64) -> Result<()> {
     let hangar = if plan.is_some() || paired {
         match conn.hangar_items() {
             Ok(h) => Some(h),
-            Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => return Err(e),
+            Err(
+                e
+                @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+            ) => return Err(e),
             Err(_) => None,
         }
     } else {
@@ -393,7 +398,9 @@ fn look_for_role_hulls(conn: &mut Conn, hall: &Hall, me: i64, now: u64) -> Resul
     }
     let hangar = match conn.hangar_items() {
         Ok(h) => h,
-        Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => return Err(e),
+        Err(
+            e @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+        ) => return Err(e),
         Err(_) => Vec::new(),
     };
     let mut seen = Vec::new();
@@ -403,7 +410,11 @@ fn look_for_role_hulls(conn: &mut Conn, hall: &Hall, me: i64, now: u64) -> Resul
         if !found {
             found = match conn.market_orders(h) {
                 Ok(book) => !book.asks.is_empty(),
-                Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => return Err(e),
+                Err(
+                    e @ (crate::Error::Io(_)
+                    | crate::Error::Protocol(_)
+                    | crate::Error::Interrupted(_)),
+                ) => return Err(e),
                 Err(_) => false,
             };
         }
@@ -438,15 +449,20 @@ pub fn outfit(conn: &mut Conn, fit: &RoleFit) -> Result<String> {
             // The server onlines what the budget allows; ask for the rest,
             // softly (a refused online is not a fault).
             for r in &rows {
-                if let Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) =
-                    conn.set_online(r.item_id)
+                if let Err(
+                    e @ (crate::Error::Io(_)
+                    | crate::Error::Protocol(_)
+                    | crate::Error::Interrupted(_)),
+                ) = conn.set_online(r.item_id)
                 {
                     return Err(e);
                 }
             }
             Ok(format!("doctrine fit: {} modules fitted", rows.len()))
         }
-        Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => Err(e),
+        Err(
+            e @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+        ) => Err(e),
         Err(e) => Ok(format!("doctrine fit: {e}")),
     }
 }

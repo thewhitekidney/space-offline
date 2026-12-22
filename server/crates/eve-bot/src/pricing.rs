@@ -814,7 +814,9 @@ impl Prices {
         if self.own.is_none() {
             let ids = match conn.my_orders() {
                 Ok(o) => o.iter().map(|o| o.order_id).collect(),
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => BTreeSet::new(),
             };
             self.own = Some(ids);
@@ -822,7 +824,7 @@ impl Prices {
         let own = self.own.clone().unwrap_or_default();
         let book = match conn.market_orders(type_id) {
             Ok(b) => Some(b),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => None,
         };
         let spot = match book {
@@ -867,7 +869,9 @@ impl Prices {
             std::collections::btree_map::Entry::Vacant(e) => {
                 let days = match conn.price_history(type_id) {
                     Ok(d) => d,
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     // A refusal is no history: `P_ref` it is.
                     Err(_) => Vec::new(),
                 };

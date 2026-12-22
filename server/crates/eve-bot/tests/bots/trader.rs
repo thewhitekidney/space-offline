@@ -11,6 +11,7 @@
 
 use crate::common::{config, gm, login, serve};
 use eve_bot::builder::SellLine;
+use eve_bot::price_memory::Desk;
 use eve_bot::trader::{self, Costs, Setup, SkillUse};
 use eve_bot::travel::{Map, SECURITY_FLOOR, Trips};
 use eve_server::content::Content;
@@ -18,6 +19,7 @@ use eve_server::econ_exchange as exchange;
 use eve_server::model::Character;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 // Invented ids and numbers only.
 const TRADER: i64 = 90_000_401;
@@ -236,6 +238,78 @@ fn a_trader_buys_at_a_and_sells_into_a_bid_one_jump_away() {
         t.cargo().expect("the hold lists").is_empty(),
         "the hold is empty"
     );
+}
+
+/// **A run cut short with the goods on board is carried on, not bought
+/// again**: the bot is stopped at the far gate, and its next cycle sells what
+/// it holds before it looks for another deal.
+#[test]
+fn a_trader_cut_short_sells_what_it_holds_next_time() {
+    use eve_bot::trader::Unfinished;
+    use eve_bot::watch::{Interrupt, Watch};
+    let addr = start();
+    let mut s = login(addr, "Seller");
+    gm(&mut s, &format!("/createitem {GOOD} {UNITS}"));
+    let stack = s.hangar_items().expect("the hangar lists");
+    let stack = stack.iter().find(|r| r.type_id == GOOD).expect("the goods");
+    s.sell(
+        &[SellLine {
+            station_id: station_a(),
+            type_id: GOOD,
+            item_id: stack.item_id,
+            price: CHEAP,
+            quantity: stack.quantity,
+        }],
+        trader::LIST_DAYS,
+        trader::BROKER_FEE,
+    )
+    .expect("the seller lists");
+
+    let mut t = login(addr, "Trader1");
+    gm(&mut t, &format!("/createitem {FRIGATE}"));
+    let hangar = t.hangar_items().expect("the hangar lists");
+    let hull = hangar
+        .iter()
+        .find(|r| r.type_id == FRIGATE)
+        .expect("a hull");
+    t.board(hull.item_id).expect("boards the frigate");
+
+    let (map, content) = (map(), content());
+    let setup = Setup {
+        trips: Trips {
+            map: &map,
+            floor: SECURITY_FLOOR,
+        },
+        content: Some(&content),
+        types: &[GOOD],
+        offset: 0,
+        couriers: false,
+        costs: Costs::default(),
+        skills: SkillUse::Given,
+    };
+    let mut desk = Desk::default();
+    // The reason comes up a few seconds in: undocked, on the way to the gate.
+    let began = std::time::Instant::now();
+    t.set_watch(Some(
+        Watch::default().flag(Interrupt::SessionEnd, move || {
+            began.elapsed() > Duration::from_secs(4)
+        }),
+    ));
+    let cut = trader::run_with(&mut t, &setup, &mut desk);
+    assert!(
+        matches!(cut, Err(eve_bot::Error::Interrupted(Interrupt::SessionEnd))),
+        "{cut:?}"
+    );
+    assert!(matches!(desk.unfinished, Some(Unfinished::Goods(_))));
+    t.set_watch(None);
+
+    // Home (the driver's flight), and the next cycle.
+    eve_bot::travel::go(&mut t, setup.trips, station_a()).expect("back at home");
+    let got = trader::run_with(&mut t, &setup, &mut desk).expect("the rest");
+    assert_eq!(got.bought, 0, "{}", got.summary());
+    assert_eq!(got.sold, UNITS, "{}", got.summary());
+    assert_eq!(desk.unfinished, None);
+    assert!(t.cargo().expect("the hold lists").is_empty());
 }
 
 // ---- X-TRADE: the skills over a socket --------------------------------------------

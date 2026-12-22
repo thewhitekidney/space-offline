@@ -1043,7 +1043,7 @@ fn want(c: &mut Conn, product: i64) -> Result<String> {
 pub(super) fn soft<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -1151,7 +1151,7 @@ fn fetch(c: &mut Conn, map: &crate::travel::Map, st: &mut Mind, ty: i64) -> Resu
             None => format!("skyhook {} in the hold ({})", row.item_id, notes.join("; ")),
             Some(why) => format!("MISSING a hull whose hold takes the skyhook ({why})"),
         },
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => format!("MISSING a hull whose hold takes the skyhook ({e})"),
     })
 }

@@ -1214,7 +1214,7 @@ pub fn explore_with(
     let threat = match (nerve, trips) {
         (Some(_), Some(t)) => match crate::explore_roam::look(c, Some(t.map)) {
             Ok(t) => t,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => crate::explore_roam::Threat::Clear,
         },
         _ => crate::explore_roam::Threat::Clear,
@@ -1236,7 +1236,9 @@ pub fn explore_with(
                 warp_to(c, &sig)?;
                 match bookmark(c, &sig) {
                     Ok(b) => done.bookmark = Some(b),
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(e) => done.not_saved = Some(e.to_string()),
                 }
                 ledger.record(pitch, &sig, me, done.bookmark, clock::instant());

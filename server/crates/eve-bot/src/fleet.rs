@@ -946,7 +946,7 @@ impl Director {
             self.absorb();
             if let Err(e) = result {
                 // The transport gone is the end; a refusal is one order.
-                if matches!(e, Error::Io(_) | Error::Protocol(_)) {
+                if matches!(e, Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_)) {
                     return Err(e);
                 }
                 first_error.get_or_insert(e);

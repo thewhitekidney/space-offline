@@ -307,10 +307,14 @@ pub fn roll_held(
                 Ok(()) => match crate::acquire::fit_auto_gated(conn, &[new]) {
                     Ok(Ok(_)) => Ok(()),
                     Ok(Err(wait)) => Err(wait),
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(e) => Err(e.to_string()),
                 },
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(e) => Err(e.to_string()),
             };
             match flown {
@@ -329,7 +333,9 @@ pub fn roll_held(
                             Ok(Err(wait)) => {
                                 notes.push(format!("refit of #{replaces} waits: {wait}"));
                             }
-                            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                            Err(
+                                e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_)),
+                            ) => return Err(e),
                             Err(e) => notes.push(format!("refit of #{replaces} refused: {e}")),
                         }
                     }

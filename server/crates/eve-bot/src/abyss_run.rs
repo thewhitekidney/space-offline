@@ -1576,7 +1576,7 @@ fn gather(c: &mut Conn, m: &mut Memory, ship_type: i64, mates: &[i64]) -> Result
 
 /// The celestials of the grid a deploy may stand at: planets and belts,
 /// nearest first.
-fn spots(c: &mut Conn) -> Vec<i64> {
+pub(crate) fn spots(c: &mut Conn) -> Vec<i64> {
     let world = c.world_now();
     let Some(ego) = world.ego else {
         return Vec::new();

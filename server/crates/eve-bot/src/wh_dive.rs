@@ -499,6 +499,23 @@ fn come_out_hook(c: &mut Conn) -> Result<()> {
     Ok(())
 }
 
+/// **Out, from wherever a dive was cut short** (an attack, the session's
+/// end, a lost connection): away from this grid first, to a planet, because
+/// the scan for the way out takes minutes; then [`come_out`].
+pub fn escape(c: &mut Conn) -> Result<()> {
+    probe::bound(c)?;
+    let far = crate::abyss_run::spots(c).into_iter().find(|&id| {
+        let w = c.world_now();
+        w.ego
+            .and_then(|e| w.surface_distance(e, id))
+            .is_some_and(|g| g >= crate::MIN_WARP_DISTANCE)
+    });
+    if let Some(spot) = far {
+        probe::reach(c, spot, f64::INFINITY)?;
+    }
+    come_out_hook(c)
+}
+
 // ---- the trip ---------------------------------------------------------------
 
 /// **The finder of a gas dive**: before the first site, in k-space, dive in;

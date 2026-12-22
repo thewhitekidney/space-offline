@@ -2631,6 +2631,10 @@ pub(crate) fn go_home(m: &mut Memory, o: &Observation, park: &ParkView) -> Vec<A
         return acts;
     }
     let Some(station) = park.station else {
+        // Wormhole space has none: the way home is the way out of it.
+        if o.j_space && m.policy.role.civilian && o.failed(ActKind::Dive) < GIVE_UP_AFTER {
+            return vec![Act::Dive];
+        }
         return vec![
             Act::Missing("a station to go home to"),
             Act::Wait(MISSING_WAIT),
@@ -4257,6 +4261,21 @@ mod tests {
                 ..Policy::fast()
             },
         )
+    }
+
+    /// Wormhole space has no station: a civilian leaves by the way it came,
+    /// until that has failed too often; an armed role never dives here.
+    #[test]
+    fn a_civilian_sent_home_in_wormhole_space_looks_for_the_way_out() {
+        let mut o = in_space();
+        park(&mut o).station = None;
+        let acts = |role, o: &Observation| go_home(&mut playing(role), o, o.park.as_ref().unwrap());
+        assert!(!acts(&crate::huffer::ROLE, &o).contains(&Act::Dive));
+        o.j_space = true;
+        assert_eq!(acts(&crate::huffer::ROLE, &o), [Act::Dive]);
+        assert!(!acts(&crate::hunt::ROLE, &o).contains(&Act::Dive));
+        o.failures.insert(ActKind::Dive, GIVE_UP_AFTER);
+        assert!(!acts(&crate::huffer::ROLE, &o).contains(&Act::Dive));
     }
 
     /// Ruling 5, CP39: every civilian row goes home -- the very acts

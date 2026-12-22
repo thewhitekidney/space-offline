@@ -3066,7 +3066,7 @@ impl Conn {
     pub fn repair_then_undock(&mut self) -> Result<(CallOutcome, String)> {
         let note = match self.repair_ship() {
             Ok(note) => note,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => format!("repair failed: {e}"),
         };
         Ok((self.undock()?, note))

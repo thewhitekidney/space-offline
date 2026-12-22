@@ -1028,7 +1028,9 @@ pub fn load_unit(conn: &mut Conn) -> Result<String> {
     };
     match conn.load_cargo(row.item_id, Some(1)) {
         Ok(_) => Ok("camp: a mobile warp disruptor in the hold".to_owned()),
-        Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => Err(e),
+        Err(
+            e @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+        ) => Err(e),
         Err(e) => Ok(format!("camp unit: {e}")),
     }
 }
@@ -1058,7 +1060,9 @@ pub fn load_script(conn: &mut Conn, script_type: Option<i64>) -> Result<String> 
     };
     match conn.load_cargo(row.item_id, Some(1)) {
         Ok(_) => Ok("camp: a focused script in the hold".to_owned()),
-        Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => Err(e),
+        Err(
+            e @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+        ) => Err(e),
         Err(e) => Ok(format!("camp script: {e}")),
     }
 }
@@ -1858,7 +1862,10 @@ pub fn load_probes(conn: &mut Conn) -> Result<String> {
             .collect();
         match conn.load_ammo(&empty, &ids, kind, station) {
             Ok(n) => note.push(format!("loaded {n} probes")),
-            Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => return Err(e),
+            Err(
+                e
+                @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+            ) => return Err(e),
             Err(e) => note.push(format!("probe load: {e}")),
         }
     }
@@ -1870,7 +1877,9 @@ pub fn load_probes(conn: &mut Conn) -> Result<String> {
             .filter(|r| is_probe(r))
             .map(|r| r.quantity)
             .sum(),
-        Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => return Err(e),
+        Err(
+            e @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+        ) => return Err(e),
         Err(_) => 0,
     };
     let want = spare_wanted(in_hold);
@@ -1882,7 +1891,10 @@ pub fn load_probes(conn: &mut Conn) -> Result<String> {
     if let (Some(row), true) = (held, want > 0) {
         match conn.load_cargo(row.item_id, Some(row.quantity.min(want))) {
             Ok(_) => note.push("spare probes in the hold".to_owned()),
-            Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => return Err(e),
+            Err(
+                e
+                @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+            ) => return Err(e),
             Err(e) => note.push(format!("spare probes: {e}")),
         }
     }

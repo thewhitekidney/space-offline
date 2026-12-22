@@ -564,7 +564,7 @@ pub fn arm(
     // wait still leaves the hold to be disposed of.
     match hold_link(c, t.hub_id, silo.ball) {
         Ok(l) => lines.extend(l),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => lines.push(format!("hold ended: {e}")),
     }
 
@@ -712,7 +712,7 @@ fn sell_home(c: &mut Conn, m: &mut Memory, map: &crate::travel::Map, units: i64)
             crate::escort::LIST_BROKER_FEE,
         ) {
             Ok(()) => listed += qty,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => {}
         }
     }

@@ -1239,7 +1239,9 @@ fn plan(
         if !cands.is_empty() {
             let prices = match pi_p2::prices_of(c, &pi_p2::priced_types(statics, &cands)) {
                 Ok(p) => p,
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => BTreeMap::new(),
             };
             if let Some((p, t)) = pi_p2::choose(statics, cands, &prices, place.seed) {
@@ -1650,7 +1652,7 @@ fn hull_for_centre(
     if let Some(h) = fits {
         return Ok(match c.board(h.item_id) {
             Ok(_) => Ok(()),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => Err(format!("boarding hull {}: {e}", h.item_id)),
         });
     }
@@ -1731,7 +1733,7 @@ fn bring_centre(
     }
     let book = match c.market_orders(cc_type) {
         Ok(b) => b,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => return Ok(Err(format!("no book: {e}"))),
     };
     let mut prices = pricing::Prices::read(c)?;
@@ -1763,7 +1765,7 @@ fn owned_elsewhere(c: &mut Conn) -> Result<Vec<ItemRow>> {
             Some(PyValue::List(rows)) => rows.iter().filter_map(ItemRow::from_value).collect(),
             _ => Vec::new(),
         }),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(_) => Ok(Vec::new()),
     }
 }
@@ -1838,7 +1840,7 @@ fn collect_centre(
         crate::travel::Haul::Cargo,
     ) {
         Ok(g) => g,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => {
             return Ok(Err(format!(
                 "trip to station {} failed: {e}",
@@ -1895,7 +1897,7 @@ fn centre_in_hold(c: &mut Conn, station: i64, cc_type: i64) -> Result<Hold> {
     if stack.is_none() {
         let book = match c.market_orders(cc_type) {
             Ok(b) => b,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => return Ok(Hold::NoAsk),
         };
         let mut prices = pricing::Prices::read(c)?;
@@ -1904,7 +1906,7 @@ fn centre_in_hold(c: &mut Conn, station: i64, cc_type: i64) -> Result<Hold> {
         let isk = crate::acquire::spendable(c)?;
         let own = match crate::builder::own_order_ids(c) {
             Ok(o) => o,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => Vec::new(),
         };
         let Some((ask, k)) = centre_ask(&book, station, cap, isk, &own) else {
@@ -1919,7 +1921,7 @@ fn centre_in_hold(c: &mut Conn, station: i64, cc_type: i64) -> Result<Hold> {
             crate::builder::BROKER_FEE,
         ) {
             Ok(_) => {}
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => return Ok(Hold::NoAsk),
         }
         stack = c.hangar_items()?.into_iter().find(|r| r.type_id == cc_type);
@@ -1929,7 +1931,7 @@ fn centre_in_hold(c: &mut Conn, station: i64, cc_type: i64) -> Result<Hold> {
     };
     match c.load_cargo(stack.item_id, Some(1)) {
         Ok(_) => {}
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => return Ok(Hold::NoRoom(e.to_string())),
     }
     Ok(match c.cargo()?.iter().find(|r| r.type_id == cc_type) {

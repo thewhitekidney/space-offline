@@ -1134,7 +1134,7 @@ fn load_inhibitor(c: &mut Conn) -> Result<String> {
     };
     match c.load_cargo(row.item_id, Some(1)) {
         Ok(_) => Ok("sov: an owned cyno inhibitor in the hold".to_owned()),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => Ok(format!("sov inhibitor: {e}")),
     }
 }
@@ -1480,7 +1480,7 @@ fn go_home(c: &mut Conn, m: &Memory, map: &Map) -> Result<String> {
     };
     match travel::go(c, trips, station) {
         Ok(_) => Ok(format!("sov: docked at {station}")),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => Ok(format!("sov: could not get home: {e}")),
     }
 }
@@ -1534,7 +1534,7 @@ fn prepare_link(
                 }
                 module = m;
             }
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => return Ok(Err(format!("the link would not fit: {e}"))),
         }
     }
@@ -1603,7 +1603,7 @@ fn shop_link(
     let budget = crate::acquire::spendable(c)? * WALLET_SHARE;
     let own = match crate::builder::own_order_ids(c) {
         Ok(o) => o,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => Vec::new(),
     };
     let mut best: Option<(i64, f64)> = None;
@@ -1620,7 +1620,7 @@ fn shop_link(
     };
     match c.buy(station, t, price, 1, 0, crate::pricing::BROKER_FEE) {
         Ok(_) => {}
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => return Ok(None),
     }
     Ok(c.hangar_items()?.into_iter().find(|r| r.type_id == t))
@@ -1769,7 +1769,7 @@ fn sortie_link(
                 linking = Some(aim);
                 polled = clock::instant();
             }
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => {
                 last_refusal = e.to_string();
                 if clock::since(waiting) >= LINK_WAIT {
@@ -1945,7 +1945,9 @@ pub fn turn(c: &mut Conn, m: &mut Memory, ctx: &Ctx<'_>) -> Result<String> {
             match load_inhibitor(c) {
                 Ok(line) if !line.is_empty() => notes.push(line),
                 Ok(_) => {}
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(e) => notes.push(format!("sov inhibitor: {e}")),
             }
         }
@@ -2008,7 +2010,7 @@ pub fn turn(c: &mut Conn, m: &mut Memory, ctx: &Ctx<'_>) -> Result<String> {
         match set_prime(c, alliance) {
             Ok(Some(line)) => notes.push(line),
             Ok(None) => {}
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => notes.push(format!("prime hour: {e}")),
         }
     }

@@ -386,7 +386,7 @@ fn invent(
                 .push((job_id, relic.type_id, industry::INVENTION, runs));
             Ok(true)
         }
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => {
             cycle.notes.push(format!("t3 lab {}: {e}", relic.type_id));
             if let Some(r) = recipes.relic(relic.type_id)
@@ -775,7 +775,7 @@ pub fn assemble_and_board(
     };
     match conn.board(ship) {
         Ok(_) => Ok(Ok(ship)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => Ok(Err(format!("boarding {ship}: {e}"))),
     }
 }
@@ -994,7 +994,9 @@ fn buy_kit(
         for &(t, price) in &lines {
             match conn.buy(station, t, price, 1, 0, BROKER_FEE) {
                 Ok(_) => {}
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => return Ok(Bought::None),
             }
         }

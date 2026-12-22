@@ -279,6 +279,9 @@ pub struct Desk {
     path: Option<PathBuf>,
     attached: bool,
     dirty: bool,
+    /// The run the trader broke off with goods on board; not written to the
+    /// file (the goods are the ship's, and the ship may be gone by then).
+    pub unfinished: Option<crate::trader::Unfinished>,
 }
 
 impl Default for Desk {
@@ -292,6 +295,7 @@ impl Default for Desk {
             path: None,
             attached: false,
             dirty: false,
+            unfinished: None,
         }
     }
 }

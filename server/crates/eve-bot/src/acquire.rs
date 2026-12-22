@@ -549,7 +549,7 @@ pub(crate) fn reclaim_own(
     for o in &plan.cancel {
         match conn.cancel_order(o.order.order_id, region) {
             Ok(()) => cancelled.push(o.order.order_id),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => notes.push(format!(
                 "type {type_id}: cancel of own order {} refused ({e})",
                 o.order.order_id
@@ -661,7 +661,7 @@ fn pick_round(conn: &mut Conn, station: i64, default: i64, rounds: &Rounds<'_>) 
                     cheapest.insert(t, p);
                 }
             }
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => {}
         }
     }
@@ -874,7 +874,7 @@ pub fn gate_levels(conn: &mut Conn) -> Result<Option<BTreeMap<i64, i64>>> {
     }
     match skill_levels(conn) {
         Ok(l) => Ok(Some(l)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -970,7 +970,7 @@ pub fn learn_urgent_soft(conn: &mut Conn, skills: &[(i64, i64)]) -> Result<Vec<S
     }
     match learn_urgent(conn, skills, None) {
         Ok(got) => Ok(got.missing),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => Ok(vec![format!("queueing {skills:?}: {e}")]),
     }
 }
@@ -1073,7 +1073,7 @@ fn begin(conn: &mut Conn) -> Result<(i64, Acquired, Prices)> {
     };
     let prices = match Prices::read(conn) {
         Ok(p) => p,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => Prices::new(BTreeMap::new(), eve_server::pyutil::filetime_now()),
     };
     Ok((station, got, prices))
@@ -1123,14 +1123,14 @@ fn hulls_in(conn: &mut Conn, kit: &Kit, prices: &Prices) -> Result<Vec<i64>> {
                     return Ok(out);
                 }
             }
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => {}
         }
     } else if *kit == crate::ice::ICE_KIT {
         // ICE-HULL: the ladder's ice hulls the pilot can fly and pay for.
         match crate::mine_ladder::ice_candidates_in(conn, prices) {
             Ok((c, _)) => out = c,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => {}
         }
     }
@@ -1138,7 +1138,7 @@ fn hulls_in(conn: &mut Conn, kit: &Kit, prices: &Prices) -> Result<Vec<i64>> {
     // them filters nothing.
     let levels = match skill_levels(conn) {
         Ok(l) => Some(l),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => None,
     };
     for h in hulls_of(kit) {
@@ -1206,7 +1206,9 @@ impl<'a, 'b> Shop<'a, 'b> {
         if self.own.is_none() {
             let orders = match conn.my_open_orders() {
                 Ok(o) => o,
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => Vec::new(),
             };
             let ids = orders.iter().map(|o| o.order.order_id).collect();
@@ -1317,7 +1319,7 @@ fn fill_here(
     let station = shop.station;
     let book = match conn.market_orders(type_id) {
         Ok(b) => b,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => {
             got.missing.push(format!("type {type_id}: no book ({e})"));
             return Ok((0, 0.0, true));
@@ -1336,7 +1338,7 @@ fn fill_here(
                         .push((type_id, filled, filled as f64 * ask.price));
                 }
             }
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => {
                 got.missing
                     .push(format!("type {type_id}: buy refused ({e})"));
@@ -1363,7 +1365,7 @@ fn errand(
     let source = match crate::travel::find(conn, trips, type_id, units, cap) {
         Ok(Some(s)) => s,
         Ok(None) => return Ok(0),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => {
             got.missing
                 .push(format!("type {type_id}: no seller found ({e})"));
@@ -1372,7 +1374,7 @@ fn errand(
     };
     let fetched = match crate::travel::fetch(conn, trips, &source, type_id, units, cap, haul) {
         Ok(f) => f,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => {
             got.missing.push(format!(
                 "type {type_id}: trip to station {} failed ({e})",
@@ -1466,7 +1468,7 @@ pub(crate) fn rookie_ship(
     if let Some(c) = corvette {
         return match conn.board(c.item_id) {
             Ok(_) => Ok(Ok(Rookie::Boarded(c.item_id))),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
             Err(e) => Ok(Err(format!("boarding rookie ship {}: {e}", c.item_id))),
         };
     }

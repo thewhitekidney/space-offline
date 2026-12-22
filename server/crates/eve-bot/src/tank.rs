@@ -413,15 +413,18 @@ pub fn outfit(
                         // The server onlines what the budget allows; ask for the
                         // rest, softly.
                         for r in rows {
-                            if let Err(e @ (Error::Io(_) | Error::Protocol(_))) =
-                                conn.set_online(r.item_id)
+                            if let Err(
+                                e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_)),
+                            ) = conn.set_online(r.item_id)
                             {
                                 return Err(e);
                             }
                         }
                         *fitted = fitted_now(conn)?;
                     }
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(e) => {
                         notes.push(format!("tank {item}: {e}"));
                         break;
@@ -444,7 +447,9 @@ pub fn outfit(
             for t in wanted {
                 let book = match conn.market_orders(t) {
                     Ok(b) => b,
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(_) => continue,
                 };
                 if !can_buy(&book, station, isk, &own) {

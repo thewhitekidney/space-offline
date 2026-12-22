@@ -207,8 +207,13 @@ pub fn run(c: &mut Conn, agent: i64) -> Result<Delivery> {
         ))
     })?;
 
-    let mut moves = travel(c, leg.pickup_station)?;
-    let loaded = load(c, &leg)?;
+    // A run that was cut short left the cargo in the hold: no second pickup.
+    let mut moves = Vec::new();
+    let mut loaded = held(c, &leg)?;
+    if loaded < leg.quantity {
+        moves = travel(c, leg.pickup_station)?;
+        loaded = load(c, &leg, loaded)?;
+    }
     moves.extend(travel(c, leg.dropoff_station)?);
     let mut unloaded = 0;
     for row in c.cargo()? {
@@ -263,9 +268,19 @@ fn board_a_hull(c: &mut Conn) -> Result<()> {
     Ok(())
 }
 
-/// The leg's cargo, hangar -> hold, stack by stack, up to its quantity.
-fn load(c: &mut Conn, leg: &CourierLeg) -> Result<i64> {
-    let mut need = leg.quantity;
+/// How much of the leg's cargo is in the hold already.
+fn held(c: &mut Conn, leg: &CourierLeg) -> Result<i64> {
+    Ok(c.cargo()?
+        .iter()
+        .filter(|r| r.type_id == leg.cargo_type)
+        .map(|r| r.quantity)
+        .sum())
+}
+
+/// The leg's cargo, hangar -> hold, stack by stack, up to its quantity;
+/// `held` of it is there.
+fn load(c: &mut Conn, leg: &CourierLeg, held: i64) -> Result<i64> {
+    let mut need = leg.quantity - held;
     for row in c.hangar_items()? {
         if need == 0 {
             break;

@@ -582,7 +582,7 @@ fn contracts(
             ],
         ) {
             Ok(o) => o,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => continue,
         };
         let Some(v) = out.value() else { continue };
@@ -611,7 +611,9 @@ fn contracts(
                     corporation_id: a.corp,
                     alliance_id: a.alliance.filter(|x| *x > 0),
                 },
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => bare(them_id),
             };
             let Some((_, mut fact)) = contract_fact(row, &me, |_| them, now) else {
@@ -740,7 +742,7 @@ fn wars(conn: &mut Conn, hall: &Hall, me: Affiliation, now: u64) -> Result<Vec<S
         }
         let out = match conn.call("warRegistry", "GetWars", vec![PyValue::Int(owner)]) {
             Ok(o) => o,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => continue,
         };
         let Some(PyValue::Dict(entries)) = out.value() else {
@@ -818,7 +820,7 @@ fn inbox(
                 corporation_id: a.corp,
                 alliance_id: a.alliance.filter(|x| *x > 0),
             },
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => bare(h.sender),
         };
         let fact = Fact {
@@ -867,7 +869,7 @@ pub fn turn(conn: &mut Conn, hall: &Hall, mind: &Mutex<Mind>, now: u64) -> Resul
         vec![PyValue::Int(crate::corpmind::KILLS_READ), PyValue::None],
     ) {
         Ok(o) => o,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => return Ok(lines),
     };
     if let Some(PyValue::List(rows)) = rows.value() {

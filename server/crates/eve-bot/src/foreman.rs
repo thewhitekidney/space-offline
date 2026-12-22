@@ -365,7 +365,7 @@ fn hull_levels(conn: &mut Conn, hangar: &[crate::ItemRow]) -> Result<Option<BTre
     }
     match crate::acquire::skill_levels(conn) {
         Ok(l) => Ok(Some(l)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(_) => Ok(None),
     }
 }

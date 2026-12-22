@@ -491,7 +491,7 @@ pub fn pick(
     }
     let prices = match pi_p2::prices_of(c, &priced_types(statics, &cands)) {
         Ok(p) => p,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => return Ok(None),
     };
     Ok(choose(statics, cands, &prices, seed))
@@ -547,7 +547,7 @@ pub struct Tended {
 fn soft<T>(r: Result<T>) -> Result<std::result::Result<T, String>> {
     match r {
         Ok(v) => Ok(Ok(v)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => Ok(Err(e.to_string())),
     }
 }
@@ -606,7 +606,7 @@ pub fn stock(c: &mut Conn, home: i64, wants: &[Feed], refusals: &mut Vec<String>
     let mut isk = crate::acquire::spendable(c)? * STOCK_SHARE;
     let own = match crate::builder::own_order_ids(c) {
         Ok(o) => o,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => Vec::new(),
     };
     let mut bought = 0;
@@ -745,7 +745,7 @@ fn export_one(
     let rate = match rate {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(Err(format!("office {office}: access denied"))),
-        Err(err @ (Error::Io(_) | Error::Protocol(_))) => return Err(err),
+        Err(err @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(err),
         Err(err) => return Ok(Err(format!("GetTaxRate: {err}"))),
     };
     let inv = match soft(c.open_container(office))? {
@@ -769,7 +769,7 @@ fn export_one(
                 return Ok(Err(format!("export: {k}")));
             }
         }
-        Err(err @ (Error::Io(_) | Error::Protocol(_))) => return Err(err),
+        Err(err @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(err),
         Err(err) => return Ok(Err(format!("export: {err}"))),
     }
     let rows = match soft(c.list(&inv, Some(sim::CUSTOMS_OFFICE_FLAG)))? {
@@ -804,7 +804,9 @@ fn export_one(
                     return Ok(Err(format!("into the hold: {k}")));
                 }
             }
-            Err(err @ (Error::Io(_) | Error::Protocol(_))) => return Err(err),
+            Err(err @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                return Err(err);
+            }
             Err(err) => return Ok(Err(format!("into the hold: {err}"))),
         }
         left -= take;

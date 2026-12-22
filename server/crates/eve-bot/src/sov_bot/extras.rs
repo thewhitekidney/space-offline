@@ -94,7 +94,7 @@ pub fn turn(
         match arm(c, m, ctx, plan, duty) {
             Ok(None) => {}
             Ok(line) => return Ok(line),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => return Ok(Some(format!("sov extras: {e}"))),
         }
     }

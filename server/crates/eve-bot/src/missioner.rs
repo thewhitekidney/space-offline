@@ -876,7 +876,9 @@ pub fn desk(c: &mut Conn, e: &Errand<'_>) -> Result<Report> {
             // read leaves the pilot at level 1's open door.
             let st = match standings(c) {
                 Ok(st) => st,
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => Standings::new(),
             };
             candidates_with(&rows, here, e.level, Some(&st))

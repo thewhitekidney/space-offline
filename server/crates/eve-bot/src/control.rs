@@ -285,6 +285,7 @@ impl Controller {
                     crate::driver::Verdict::Ok => "ok".to_owned(),
                     crate::driver::Verdict::NotSent(w) => format!("not sent: {w}"),
                     crate::driver::Verdict::Refused(w) => format!("refused: {w}"),
+                    crate::driver::Verdict::Interrupted(w) => format!("interrupted: {w}"),
                     crate::driver::Verdict::Failed(w) => format!("failed: {w}"),
                 }
             ));

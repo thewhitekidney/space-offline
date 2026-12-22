@@ -755,7 +755,7 @@ pub struct Fed {
 fn soft<T>(r: Result<T>) -> Result<std::result::Result<T, String>> {
     match r {
         Ok(v) => Ok(Ok(v)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => Ok(Err(e.to_string())),
     }
 }
@@ -881,7 +881,7 @@ fn import_one(
                 return Ok(Err(format!("into the office: {key}")));
             }
         }
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => return Ok(Err(format!("into the office: {e}"))),
     }
     let in_office: Vec<(i64, i64)> = match soft(c.list(&inv, Some(sim::CUSTOMS_OFFICE_FLAG)))? {
@@ -917,7 +917,7 @@ fn import_one(
     let rate = match rate {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(Err(format!("office {office}: access denied"))),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => return Ok(Err(format!("GetTaxRate: {e}"))),
     };
     let moved = c.call_on(
@@ -933,7 +933,7 @@ fn import_one(
     );
     match moved {
         Ok(a) => Ok(a.refusal().map_or(Ok(()), |k| Err(format!("import: {k}")))),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => Ok(Err(format!("import: {e}"))),
     }
 }

@@ -36,7 +36,9 @@
 //! ([`crate::brain::Policy::fast`]).
 
 use crate::brain::{Act, Homing, Memory, Observation, Place};
-use std::collections::BTreeSet;
+use crate::park::World;
+use eve_marshal::PyValue;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 /// Guards a call brings, at most (EvEJS `MAX_RESPONDERS`) **[A]**.
@@ -81,7 +83,7 @@ impl Cause {
         }
     }
 
-    fn word(self) -> &'static str {
+    pub fn word(self) -> &'static str {
         match self {
             Cause::Decloak => "decloaked beside it",
             Cause::Locked => "locked",
@@ -203,6 +205,193 @@ pub fn decloak_cause(age: Duration, distance: f64, foe: bool) -> Option<Cause> {
     (foe && age < DECLOAK_FRESH && distance <= DECLOAK_RANGE).then_some(Cause::Decloak)
 }
 
+/// **Whom this pilot calls a foe**: who it is, its relations as they stood
+/// when this was made, and the bots of the process.
+pub struct Judge {
+    pub me: i64,
+    pub corp: Option<i64>,
+    /// The fleet's boss: never a foe.
+    pub boss: Option<i64>,
+    pub bots: BTreeSet<i64>,
+    /// The society's hall, the mind's regard and its Loyalty.
+    pub relations: Option<(
+        std::sync::Arc<crate::corpmind::Hall>,
+        Vec<crate::mind::Regard>,
+        f64,
+    )>,
+}
+
+impl Judge {
+    pub fn is_foe(&self, char_id: i64, corp: Option<i64>, alliance: Option<i64>) -> bool {
+        let r = self.relations.as_ref().map(|(hall, regard, loyalty)| {
+            let who = eve_server::group_contacts::Affiliation {
+                character_id: char_id,
+                corporation_id: corp.unwrap_or(0),
+                alliance_id: alliance,
+            };
+            hall.lock().r_eff_of(
+                self.corp.unwrap_or(0),
+                regard,
+                *loyalty,
+                &who,
+                crate::clock::unix_secs(),
+            )
+        });
+        is_foe(r, self.bots.contains(&char_id))
+    }
+
+    /// Every other pilot in the park who may be a foe: `ball -> (character,
+    /// corporation, alliance)`. An NPC, the fleet boss and a pilot of our own
+    /// player corporation never are (the owner and an allied dev roster share
+    /// one, `/bots N allied ...`); an NPC starter corporation says nothing
+    /// about who is a friend.
+    pub fn strangers(&self, world: &World, ship: i64) -> BTreeMap<i64, Pilot> {
+        world
+            .balls()
+            .filter_map(|b| {
+                let s = b.slim?;
+                let c = s.char_id?;
+                let ours = s.corp_id.is_some_and(|c| c >= PLAYER_CORPS) && s.corp_id == self.corp;
+                let none = b.ball_id == ship
+                    || c == self.me
+                    || Some(c) == self.boss
+                    || crate::driver::is_npc(b)
+                    || ours;
+                (!none).then_some((b.ball_id, (c, s.corp_id, s.alliance_id)))
+            })
+            .collect()
+    }
+}
+
+/// `(character, corporation, alliance)` as a ship's slim says.
+pub type Pilot = (i64, Option<i64>, Option<i64>);
+
+/// The first id of the players' own corporations.
+const PLAYER_CORPS: i64 = 98_000_000;
+
+/// The signs of an attack, by ship ball.
+pub struct Signs<'a> {
+    /// Offensive effects: `shooter -> (target, when last heard)`.
+    pub fire: &'a BTreeMap<i64, (i64, Instant)>,
+    /// `effects.Uncloak` heard, and when.
+    pub decloaked: &'a BTreeMap<i64, Instant>,
+    /// The ships with a lock on this one.
+    pub lockers: &'a BTreeSet<i64>,
+    /// FC-2: the FC's ship and the wing's own, for a wing bot.
+    pub wards: Option<&'a BTreeSet<i64>>,
+}
+
+/// **Who is attacking `ship`** (or a mate on its grid), by character, each
+/// with his worst [`Cause`]: the one test the driver's turn and a script's
+/// [`crate::watch::Watch`] share.
+pub fn foes(judge: &Judge, world: &World, ship: i64, signs: &Signs<'_>, now: Instant) -> Vec<Foe> {
+    let pilots = judge.strangers(world, ship);
+    let foe = |ball: &i64| {
+        pilots
+            .get(ball)
+            .filter(|&&(c, corp, al)| judge.is_foe(c, corp, al))
+            .map(|p| p.0)
+    };
+    let mut out: BTreeMap<i64, Cause> = BTreeMap::new();
+    let mut add = |c: i64, cause: Cause| {
+        let e = out.entry(c).or_insert(cause);
+        *e = (*e).max(cause);
+    };
+    // CLOAK-2: a foe who just decloaked within range.
+    let here = world.get(ship).map(|b| b.motion.position);
+    for (ball, at) in signs.decloaked {
+        if let (Some(c), Some(here), Some(there)) = (foe(ball), here, world.get(*ball)) {
+            let d = eve_server::space_state::distance(here, there.motion.position);
+            if let Some(cause) = decloak_cause(now.saturating_duration_since(*at), d, true) {
+                add(c, cause);
+            }
+        }
+    }
+    // Guns on this ship, on a corp mate's, on a ward's.
+    let player_corp = judge.corp.is_some_and(|c| c >= PLAYER_CORPS);
+    let corp_of = |ball: i64| world.get(ball).and_then(|b| b.slim).and_then(|s| s.corp_id);
+    for (shooter, &(target, _)) in signs.fire {
+        let Some(c) = foe(shooter) else { continue };
+        if target == ship {
+            add(c, Cause::Shot);
+        } else if (player_corp && corp_of(target) == judge.corp && pilots.contains_key(&target))
+            || signs.wards.is_some_and(|w| w.contains(&target))
+        {
+            add(c, Cause::Mate);
+        }
+    }
+    for l in signs.lockers {
+        if let Some(c) = foe(l) {
+            add(c, Cause::Locked);
+        }
+    }
+    out.into_iter()
+        .map(|(char_id, cause)| Foe { char_id, cause })
+        .collect()
+}
+
+/// Another pilot's `OnSpecialFX`, as far as an attack goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fx {
+    /// `effects.Uncloak` (`cloak::uncloak`'s effect), our own ship's too.
+    Uncloak(i64),
+    /// An offensive effect began (a gun, not a mining laser or a remote
+    /// repair).
+    Fire { shooter: i64, target: i64 },
+    /// One ended.
+    Ceased(i64),
+}
+
+/// **Read `OnSpecialFX(shipID, moduleID, moduleTypeID, targetID, ..., guid,
+/// isOffensive, start, ...)`** (`modules.rs::SpecialFx`) **[V]**; `ship` is
+/// our own. An NPC's gun reads as [`Fx::Fire`] too: [`foes`] drops it.
+pub fn read_fx(args: &[PyValue], ship: Option<i64>) -> Option<Fx> {
+    let int = |i: usize| match args.get(i) {
+        Some(PyValue::Int(n)) => Some(*n),
+        Some(PyValue::Bool(b)) => Some(i64::from(*b)),
+        _ => None,
+    };
+    let who = int(0)?;
+    if matches!(args.get(5), Some(PyValue::Bytes(g)) if g.as_slice() == b"effects.Uncloak") {
+        return Some(Fx::Uncloak(who));
+    }
+    if Some(who) == ship || int(6) != Some(1) {
+        return None;
+    }
+    Some(match (int(3), int(7)) {
+        (Some(target), Some(1)) => Fx::Fire {
+            shooter: who,
+            target,
+        },
+        _ => Fx::Ceased(who),
+    })
+}
+
+/// `OnTarget('otheradd' | 'otherlost', locker)` **[V]** (`targetMgr.py:660`):
+/// another ship took or dropped a lock on this one.
+pub fn note_lock(lockers: &mut BTreeSet<i64>, args: &[PyValue]) {
+    if let (Some(what), Some(PyValue::Int(ship))) =
+        (args.first().and_then(crate::text), args.get(1))
+    {
+        match what.as_str() {
+            "otheradd" => {
+                lockers.insert(*ship);
+            }
+            "otherlost" => {
+                lockers.remove(ship);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// **Does this role run from a player?** Every civilian does, and so does a
+/// mission runner: its ship is fitted for the mission's rats. The other armed
+/// roles have their own rules for a fight.
+pub fn runs(role: crate::brain::RoleRef) -> bool {
+    role.civilian || std::ptr::eq(role, &crate::missioner::ROLE)
+}
+
 /// The aggressors of `foes` that are in Local (pure).
 pub fn present(foes: &BTreeSet<i64>, local: &BTreeSet<i64>) -> BTreeSet<i64> {
     foes.intersection(local).copied().collect()
@@ -211,7 +400,7 @@ pub fn present(foes: &BTreeSet<i64>, local: &BTreeSet<i64>) -> BTreeSet<i64> {
 /// **The rule** (module header), for both places. `None`: the role decides.
 /// Called before the role's own rules (and before a friend's call for help).
 pub fn act(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
-    if !m.policy.threat || !m.policy.role.civilian {
+    if !m.policy.threat || !runs(m.policy.role) {
         m.threat.alert = None;
         return None;
     }
@@ -220,6 +409,28 @@ pub fn act(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
         Place::InSpace { bound: true, .. } => in_space(m, o),
         _ => None,
     }
+}
+
+/// **Raise the alert** (or add to the one in force): the pilot has taken
+/// `foes` in and leaves, whether or not they are still there next turn.
+pub fn alarm(m: &mut Memory, foes: &[Foe]) {
+    let Some(cause) = foes.iter().map(|f| f.cause).max() else {
+        return;
+    };
+    let belt = m.belt;
+    let alert = m.threat.alert.get_or_insert_with(|| Alert {
+        cause,
+        foes: BTreeSet::new(),
+        belt,
+        call: Call::No,
+        said: false,
+        said_mate: false,
+        docked_at: None,
+        until: None,
+        extended: false,
+    });
+    alert.cause = alert.cause.max(cause);
+    alert.foes.extend(foes.iter().map(|f| f.char_id));
 }
 
 fn in_space(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
@@ -234,21 +445,7 @@ fn in_space(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
         {
             return None;
         }
-        let cause = o.threat.foes.iter().map(|f| f.cause).max()?;
-        let belt = m.belt;
-        let alert = m.threat.alert.get_or_insert_with(|| Alert {
-            cause,
-            foes: BTreeSet::new(),
-            belt,
-            call: Call::No,
-            said: false,
-            said_mate: false,
-            docked_at: None,
-            until: None,
-            extended: false,
-        });
-        alert.cause = alert.cause.max(cause);
-        alert.foes.extend(o.threat.foes.iter().map(|f| f.char_id));
+        alarm(m, &o.threat.foes);
     }
     let alert = m.threat.alert.as_mut()?;
     let on_me = alert.cause >= Cause::Decloak;
@@ -402,7 +599,7 @@ pub fn post(board: &mut Vec<Distress>, d: Distress) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::brain::{self, Ball, FleetView, Hostile, ParkView, Policy, ShipInfo};
     use std::collections::BTreeMap;
@@ -763,5 +960,253 @@ mod tests {
             None
         );
         assert!(board.is_empty());
+    }
+
+    /// A grid as the park holds it: `(ball, pilot, corporation, x)`; ours is
+    /// the first. A ship with no pilot is an NPC's.
+    pub(crate) fn grid(ships: &[(i64, Option<i64>, i64, f64)]) -> World {
+        use eve_server::destiny::{self, Bootstrap, Mode, Park, Physics, Slim};
+        let balls = ships
+            .iter()
+            .map(|&(id, _, corp, x)| destiny::Ball {
+                ball_id: id,
+                mode: Mode::Stop,
+                radius: 40.0,
+                position: [x, 0.0, 0.0],
+                flags: 0,
+                mass: 1.0e6,
+                cloak: 0,
+                harmonic: -1,
+                corporation_id: i32::try_from(corp).unwrap_or(0),
+                alliance_id: 0,
+                physics: Some(Physics {
+                    max_velocity: 300.0,
+                    velocity: [0.0; 3],
+                    agility: 1.0,
+                    speed_fraction: 0.0,
+                }),
+                formation_id: destiny::NO_FORMATION,
+            })
+            .collect();
+        let slims = ships
+            .iter()
+            .map(|&(id, pilot, corp, _)| Slim {
+                item_id: id,
+                type_id: brain::MERLIN,
+                owner_id: pilot.unwrap_or(corp),
+                char_id: pilot,
+                corp_id: Some(corp),
+                response_thresholds: None,
+            })
+            .collect();
+        let park = Park {
+            current_time: 0,
+            balls,
+        };
+        let mut w = World::default();
+        w.apply_update(
+            &Bootstrap::new(100, park, ships[0].0, slims, vec![])
+                .to_push()
+                .1,
+            0.0,
+        );
+        w
+    }
+
+    pub(crate) const ME: i64 = 90_000_001;
+    pub(crate) const STARTER: i64 = 1_000_045;
+    const OURS: i64 = 98_000_001;
+    const THEIRS: i64 = 98_000_002;
+
+    pub(crate) fn judge(corp: i64) -> Judge {
+        Judge {
+            me: ME,
+            corp: Some(corp),
+            boss: None,
+            bots: BTreeSet::new(),
+            relations: None,
+        }
+    }
+
+    #[test]
+    fn the_signs_of_an_attack_are_read_by_ship_and_pilot() {
+        const A: i64 = SHIP + 1;
+        const RAT: i64 = eve_server::npc::MIN_NPC_ID;
+        let now = Instant::now();
+        let heard = |target| (target, now);
+        let none = BTreeMap::new();
+        let no_fire = BTreeMap::new();
+        // Another's corp, its distance, the signs, what we make of them.
+        let cases = [
+            ("nothing", STARTER, 5e3, vec![], vec![], vec![], None),
+            (
+                "a lock",
+                STARTER,
+                5e3,
+                vec![],
+                vec![],
+                vec![A],
+                Some(Cause::Locked),
+            ),
+            (
+                "shots",
+                STARTER,
+                5e3,
+                vec![(A, SHIP)],
+                vec![],
+                vec![A],
+                Some(Cause::Shot),
+            ),
+            (
+                "shots at a third",
+                STARTER,
+                5e3,
+                vec![(A, 7)],
+                vec![],
+                vec![],
+                None,
+            ),
+            (
+                "a decloak beside us",
+                STARTER,
+                5e3,
+                vec![],
+                vec![A],
+                vec![],
+                Some(Cause::Decloak),
+            ),
+            (
+                "a decloak far off",
+                STARTER,
+                9e7,
+                vec![],
+                vec![A],
+                vec![],
+                None,
+            ),
+            (
+                "a corp mate's lock",
+                OURS,
+                5e3,
+                vec![(A, SHIP)],
+                vec![],
+                vec![A],
+                None,
+            ),
+            (
+                "a rat",
+                STARTER,
+                5e3,
+                vec![(RAT, SHIP)],
+                vec![],
+                vec![RAT],
+                None,
+            ),
+        ];
+        for (what, corp, x, fire, cloak, locks, want) in cases {
+            let w = grid(&[
+                (SHIP, Some(ME), OURS, 0.0),
+                (A, Some(ALICE), corp, x),
+                (RAT, None, 1_000_125, 3e3),
+            ]);
+            let fire: BTreeMap<_, _> = fire.into_iter().map(|(s, t)| (s, heard(t))).collect();
+            let decloaked: BTreeMap<_, _> = cloak.into_iter().map(|s| (s, now)).collect();
+            let signs = Signs {
+                fire: &fire,
+                decloaked: &decloaked,
+                lockers: &locks.into_iter().collect(),
+                wards: None,
+            };
+            let got = foes(&judge(OURS), &w, SHIP, &signs, now);
+            let want: Vec<Foe> = want
+                .map(|cause| Foe {
+                    char_id: ALICE,
+                    cause,
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(got, want, "{what}");
+        }
+        // A bot is no foe without a reason, and the fleet's boss never is.
+        let w = grid(&[(SHIP, Some(ME), OURS, 0.0), (A, Some(ALICE), THEIRS, 5e3)]);
+        let lockers = [A].into();
+        let signs = Signs {
+            fire: &no_fire,
+            decloaked: &none,
+            lockers: &lockers,
+            wards: None,
+        };
+        let mut j = judge(OURS);
+        j.bots.insert(ALICE);
+        assert!(foes(&j, &w, SHIP, &signs, now).is_empty(), "a bot");
+        let mut j = judge(OURS);
+        assert_eq!(foes(&j, &w, SHIP, &signs, now).len(), 1);
+        j.boss = Some(ALICE);
+        assert!(foes(&j, &w, SHIP, &signs, now).is_empty(), "the boss");
+    }
+
+    #[test]
+    fn a_gun_a_ceasefire_and_an_uncloak_are_read_from_the_effect() {
+        let fx = |ship: i64, target: PyValue, guid: &str, offensive: i64, start: i64| {
+            vec![
+                PyValue::Int(ship),
+                PyValue::Int(5),
+                PyValue::Int(6),
+                target,
+                PyValue::None,
+                PyValue::Bytes(guid.as_bytes().to_vec()),
+                PyValue::Int(offensive),
+                PyValue::Int(start),
+            ]
+        };
+        let on = PyValue::Int(SHIP);
+        let gun = "effects.ProjectileFired";
+        let fire = Fx::Fire {
+            shooter: 9,
+            target: SHIP,
+        };
+        for (args, want) in [
+            (fx(9, on.clone(), gun, 1, 1), Some(fire)),
+            (fx(9, on.clone(), gun, 1, 0), Some(Fx::Ceased(9))),
+            (fx(9, on.clone(), "effects.Laser", 0, 1), None),
+            (fx(SHIP, PyValue::Int(9), gun, 1, 1), None),
+            (
+                fx(9, PyValue::None, "effects.Uncloak", 0, 1),
+                Some(Fx::Uncloak(9)),
+            ),
+            (vec![], None),
+        ] {
+            assert_eq!(read_fx(&args, Some(SHIP)), want);
+        }
+        let mut lockers = BTreeSet::new();
+        let push = |what: &str| vec![crate::bstr(what), PyValue::Int(9)];
+        note_lock(&mut lockers, &push("otheradd"));
+        assert!(lockers.contains(&9));
+        note_lock(&mut lockers, &push("add"));
+        note_lock(&mut lockers, &push("otherlost"));
+        assert!(lockers.is_empty());
+    }
+
+    #[test]
+    fn civilians_and_mission_runners_run_and_an_alarm_outlives_the_sighting() {
+        for (role, want) in [
+            (&crate::ice::ROLE, true),
+            (&crate::huffer::ROLE, true),
+            (&crate::missioner::ROLE, true),
+            (&crate::hunt::ROLE, false),
+        ] {
+            assert_eq!(runs(role), want, "{}", role.name);
+        }
+        // Interrupted by a lock, the ship leaves though the locker is gone.
+        let mut m = playing();
+        alarm(&mut m, &[]);
+        assert!(m.threat.alert.is_none());
+        alarm(&mut m, &[lock(ALICE)]);
+        let acts = turn(&mut m, &space(Vec::new()));
+        assert!(
+            matches!(acts[..], [Act::WarpToItem { id: STATION, .. }]),
+            "{acts:?}"
+        );
+        assert_eq!(m.homing, Some(Homing::Threat));
     }
 }

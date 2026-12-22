@@ -690,7 +690,7 @@ pub fn take_underpriced_gated(
         }
         let aff = match conn.affiliation_of(l.issuer_id) {
             Ok(a) => Some(a),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => None,
         };
         gates.insert(l.issuer_id, gate_of(l.issuer_id, aff));

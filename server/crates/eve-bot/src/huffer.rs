@@ -549,14 +549,16 @@ pub struct Via {
     /// The longest one site is harvested; `None`: the trip's ceiling.
     pub site_budget: Option<Duration>,
     /// Called on the site's grid before each harvest step: `true` ends the
-    /// harvest and the trip (the Sleepers are here).
+    /// harvest and the trip (the Sleepers are here). For the site's NPCs
+    /// only: a hostile pilot is the driver's [`crate::watch`], on any trip.
     pub threat: fn(&mut Conn) -> bool,
     /// Called once the harvest is over, before the flight home: the dive's
     /// way back out of J-space.
     pub before_home: fn(&mut Conn) -> Result<()>,
 }
 
-fn never(_: &mut Conn) -> bool {
+/// A k-space gas site has no NPCs of its own.
+fn no_guards(_: &mut Conn) -> bool {
     false
 }
 
@@ -564,11 +566,11 @@ fn nothing(_: &mut Conn) -> Result<()> {
     Ok(())
 }
 
-/// The home-system trip: no budget, no threat, nothing before home.
+/// The home-system trip: no budget, no guards, nothing before home.
 pub const HOME_ONLY: Via = Via {
     ceiling: HARVEST_CEILING,
     site_budget: None,
-    threat: never,
+    threat: no_guards,
     before_home: nothing,
 };
 

@@ -889,7 +889,7 @@ pub(crate) fn jumper_ask_within(
     for t in hull_types(content, &JUMPER_GROUPS) {
         let book = match c.market_orders(t) {
             Ok(b) => b,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => continue,
         };
         if cheapest_ask(&book, station, &own).is_some_and(|a| a.price <= w * HULL_WALLET_SHARE) {
@@ -929,7 +929,7 @@ pub(crate) fn cheapest_ask(
 pub(crate) fn own_ids_soft(c: &mut Conn) -> Result<Vec<i64>> {
     match crate::builder::own_order_ids(c) {
         Ok(o) => Ok(o),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(_) => Ok(Vec::new()),
     }
 }
@@ -958,7 +958,7 @@ pub fn buy_units(c: &mut Conn, book: &Book, type_id: i64, units: i64, budget: f6
             crate::pricing::BROKER_FEE,
         ) {
             Ok(row) => bought += k - row.vol_remaining.clamp(0, k),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => break,
         }
     }
@@ -1259,7 +1259,7 @@ pub fn get_hull(
     // one is queued ahead of the rest. A refused read filters nothing.
     let levels = match crate::acquire::skill_levels(c) {
         Ok(l) => Some(l),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => None,
     };
     let flyable = |t: i64| {
@@ -1333,7 +1333,7 @@ pub fn get_hull(
     }
     match c.buy(station, t, price, 1, 0, crate::pricing::BROKER_FEE) {
         Ok(_) => {}
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(e) => return Ok(Err(format!("buying hull {t}: {e}"))),
     }
     let bought = c
@@ -1545,7 +1545,7 @@ fn pilot(c: &mut Conn, m: &mut Memory, ctx: &Ctx<'_>) -> Result<String> {
                         b.system, m.capital.legs
                     ))
                 }
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
                 Err(e) => {
                     m.capital.refusals += 1;
                     Ok(format!("capital: jump refused: {e}"))
@@ -1670,7 +1670,9 @@ fn alt(c: &mut Conn, m: &mut Memory, ctx: &Ctx<'_>) -> Result<String> {
                 m.fleet.on_done(&order, &result);
                 match result {
                     Ok(_) => done += 1,
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(e) => return Ok(format!("cyno alt: fleet: {e}")),
                 }
             }

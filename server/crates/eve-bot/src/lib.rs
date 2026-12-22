@@ -196,6 +196,7 @@ pub mod upwell_home;
 mod verbs;
 pub mod war_bot;
 pub mod warp_bubble;
+pub mod watch;
 pub mod wh_dive;
 pub mod wh_raid;
 pub mod wing;
@@ -260,6 +261,11 @@ pub enum Error {
     /// [`Error::NotSent`] this is a verdict, not a transport fault: count it
     /// and decide, do not reconnect.
     Refused(String),
+    /// **The script was stopped for something else** ([`watch::Watch`]): an
+    /// attack, an order, the end of the session. The connection is fine and
+    /// nothing was refused; the script ends here and the driver acts on the
+    /// reason.
+    Interrupted(watch::Interrupt),
 }
 
 impl std::fmt::Display for Error {
@@ -269,6 +275,7 @@ impl std::fmt::Display for Error {
             Error::Protocol(why) => write!(f, "protocol: {why}"),
             Error::NotSent(why) => write!(f, "not sent: {why}"),
             Error::Refused(why) => write!(f, "refused: {why}"),
+            Error::Interrupted(why) => write!(f, "interrupted: {why}"),
         }
     }
 }
@@ -371,6 +378,8 @@ pub struct Conn {
     /// The process-wide price index, when the driver shares one
     /// ([`Self::share_price_index`]); `None` asks the server every time.
     price_cache: Option<std::sync::Arc<pricing::PriceIndexCache>>,
+    /// What the running script stops for ([`Self::set_watch`]).
+    watch: Option<watch::Watch>,
 }
 
 /// A bound object's id, `N=<node>:<serial>`: the only routing information a
@@ -456,6 +465,7 @@ impl Conn {
             pre_jump: None,
             police_status: None,
             price_cache: None,
+            watch: None,
         })
     }
 
@@ -522,10 +532,31 @@ impl Conn {
                         .apply_update(&args, eve_server::space_state::now_seconds())
                 });
             }
+            if let Some(w) = &mut self.watch {
+                w.on_push(&event, &args, &self.session, clock::instant());
+            }
             if let Some(inbox) = &mut self.inbox {
                 inbox.push((event, args));
             }
         }
+    }
+
+    /// **Watch while a script runs** ([`watch`]): from here on [`Self::pump`]
+    /// ends with [`Error::Interrupted`] once `watch` has a reason. `None`
+    /// takes it off. The watch that was on is returned, with what it stopped
+    /// for.
+    pub fn set_watch(&mut self, watch: Option<watch::Watch>) -> Option<watch::Watch> {
+        std::mem::replace(&mut self.watch, watch)
+    }
+
+    fn check_watch(&mut self) -> Result<()> {
+        let Some(mut w) = self.watch.take() else {
+            return Ok(());
+        };
+        self.world_now();
+        let why = w.check(&self.world, &self.session, clock::instant());
+        self.watch = Some(w);
+        why.map_or(Ok(()), |why| Err(Error::Interrupted(why)))
     }
 
     /// **Keep a copy of every push, wherever it was read.**
@@ -1380,12 +1411,20 @@ impl Conn {
     /// time they are returned.
     ///
     /// An empty `Vec` is a quiet `within`, not an error.
+    ///
+    /// **The one read that asks the [`watch::Watch`]**, before it waits, every
+    /// [`watch::EVERY`] of a quiet wait and after a burst. What was read stays
+    /// in the [`Self::keep_pushes`] inbox when it says stop.
     pub fn pump(&mut self, within: Duration) -> Result<Vec<Event>> {
+        self.check_watch()?;
+        let within = within.max(Duration::from_millis(1));
         let started = clock::instant();
         let mut events = Vec::new();
-        let mut wait = within.max(Duration::from_millis(1));
+        let mut wait = within;
         let verdict = loop {
-            match self.recv_within(wait) {
+            let quiet = events.is_empty() && self.watch.is_some();
+            let read = self.recv_within(if quiet { wait.min(watch::EVERY) } else { wait });
+            match read {
                 Ok(frame) => {
                     events.push(event_of(&frame));
                     // The burst: whatever follows within `BURST_GAP`, bounded
@@ -1396,10 +1435,19 @@ impl Conn {
                     }
                     wait = BURST_GAP;
                 }
-                Err(Error::Io(e)) if is_timeout(&e) => break Ok(()),
+                Err(Error::Io(e)) if is_timeout(&e) => {
+                    wait = within.saturating_sub(clock::since(started));
+                    if !quiet || wait.is_zero() {
+                        break Ok(());
+                    }
+                    self.check_watch()?;
+                }
                 Err(e) => break Err(e),
             }
         };
+        if verdict.is_ok() {
+            self.check_watch()?;
+        }
         verdict.map(|()| events)
     }
 

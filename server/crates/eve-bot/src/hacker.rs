@@ -1127,9 +1127,10 @@ fn docked(m: &mut Memory, o: &Observation) -> Vec<Act> {
 
 /// In space outside a run (a dropped connection mid-trip): carry on the
 /// trip the state file holds ([`roam::resumable`]) -- until it has failed
-/// [`brain::GIVE_UP_AFTER`] times, when it is abandoned -- else home.
+/// [`brain::GIVE_UP_AFTER`] times, when it is abandoned -- else home. A bot
+/// on its way home for a reason (the session is over) goes home.
 fn in_space(m: &mut Memory, o: &Observation) -> Vec<Act> {
-    if roam::resumable(&m.name) {
+    if m.homing.is_none() && roam::resumable(&m.name) {
         if o.failed(crate::brain::ActKind::Hack) < brain::GIVE_UP_AFTER {
             return vec![Act::Hack];
         }
@@ -1792,7 +1793,7 @@ impl Ride<'_, '_> {
         let map = self.ctx.trips.map(|t| t.map);
         let threat = match roam::look(c, map) {
             Ok(t) => t,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => roam::Threat::Clear,
         };
         if roam::avoid(threat, self.ctx.nerve()) {

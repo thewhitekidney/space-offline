@@ -640,7 +640,7 @@ fn install(
         );
         let why = match loaded {
             Ok(out) => out.refusal(),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(e) => Some(e.to_string()),
         };
         if let Some(why) = why {

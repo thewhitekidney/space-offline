@@ -314,7 +314,7 @@ pub struct Ctx<'a> {
 fn soft<T>(r: Result<T>, notes: &mut Vec<String>, what: &str) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => {
             notes.push(format!("{what}: {e}"));
             Ok(None)
@@ -643,7 +643,9 @@ fn injectors(
                         notes.push(format!("bought an injector at {ask:.0}"));
                     }
                     Ok(_) => st.back_off("buy-injector", now),
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(e) => {
                         st.back_off("buy-injector", now);
                         notes.push(format!("buy injector: {e}"));

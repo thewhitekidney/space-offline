@@ -185,7 +185,7 @@ pub fn cover_with(conn: &mut Conn, level: f64, combat: impl Fn(i64) -> bool) -> 
                     )),
                     Some(key) => Ok(format!("insurance refused: {key}")),
                 },
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
                 Err(e) => Ok(format!("insurance failed: {e}")),
             }
         }

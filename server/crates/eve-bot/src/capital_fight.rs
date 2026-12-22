@@ -246,7 +246,7 @@ pub fn tend(
             Ok(Some(format!("capital: siege on, fuel {fuel} -> {after}")))
         }
         Ok(what) => Ok(Some(format!("capital: {} {what}", m.effect_name))),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => Ok(Some(format!("capital: {} refused: {e}", m.effect_name))),
     }
 }
@@ -316,7 +316,9 @@ fn cease(c: &mut Conn, content: &eve_server::content::Content, guns: &[(i64, i64
         if is_running(&c.active_effects(item)?, effect) {
             match c.deactivate(item, name) {
                 Ok(_) => {}
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => {}
             }
         }
@@ -352,7 +354,8 @@ pub fn shoot(
                 cease(c, content, &guns)?;
             }
             if let Some(old) = old
-                && let Err(e @ (Error::Io(_) | Error::Protocol(_))) = c.unlock_target(old)
+                && let Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) =
+                    c.unlock_target(old)
             {
                 return Err(e);
             }
@@ -380,7 +383,7 @@ pub fn shoot(
                 return Ok(None);
             }
         }
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => return Ok(None),
     }
     let mut fired = 0usize;
@@ -393,7 +396,7 @@ pub fn shoot(
         }
         match c.fire(item, ty, Some(content), target) {
             Ok(_) => fired += 1,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => {}
         }
     }
@@ -654,7 +657,9 @@ pub fn fit_effect(
         Pick::Buy { type_id, price } => {
             match c.buy(station, type_id, price, 1, 0, crate::pricing::BROKER_FEE) {
                 Ok(_) => {}
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     *retry = Some(now + STOCK_BACKOFF);
                     return Ok(Some(format!("capital: buying the module {type_id}: {e}")));
@@ -685,7 +690,7 @@ pub fn fit_effect(
             *retry = Some(now + STOCK_BACKOFF);
             Ok(Some(format!("capital: {note}")))
         }
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => {
             *retry = Some(now + STOCK_BACKOFF);
             Ok(Some(format!("capital: fitting the module refused: {e}")))

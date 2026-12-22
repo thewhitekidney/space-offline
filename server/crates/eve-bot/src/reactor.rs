@@ -652,7 +652,7 @@ pub(crate) fn install_reaction(
             cycle.installed.push((job_id, row.type_id, runs));
             Ok(())
         }
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => {
             cycle.notes.push(format!("install {}: {e}", row.type_id));
             let kit = crate::acquire::Kit {

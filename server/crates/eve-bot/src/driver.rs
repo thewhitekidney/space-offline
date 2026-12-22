@@ -901,6 +901,34 @@ fn is_no_gate_try(kind: ActKind, verdict: &Verdict) -> bool {
         && matches!(verdict, Verdict::NotSent(w) if crate::abyss_run::is_no_gate(w))
 }
 
+/// **The acts that are scripts**: they hold the bot for minutes, flying or
+/// trading on their own, so they run under a watch ([`crate::watch`]). The
+/// others are one step of a turn, and the turn itself looks around.
+fn is_script(kind: ActKind) -> bool {
+    matches!(
+        kind,
+        ActKind::Acquire
+            | ActKind::Capital
+            | ActKind::Courier
+            | ActKind::Dive
+            | ActKind::Econ
+            | ActKind::Explore
+            | ActKind::Foreman
+            | ActKind::Hack
+            | ActKind::Haul
+            | ActKind::Huff
+            | ActKind::Ice
+            | ActKind::Market
+            | ActKind::Mission
+            | ActKind::Pi
+            | ActKind::Plex
+            | ActKind::Rare
+            | ActKind::Sov
+            | ActKind::Trade
+            | ActKind::UpwellHome
+    )
+}
+
 /// What an act came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -909,6 +937,9 @@ pub enum Verdict {
     NotSent(String),
     /// [`Error::Refused`]: sent, answered, not done.
     Refused(String),
+    /// [`Error::Interrupted`]: a script stopped for something that comes
+    /// first. Neither a refusal nor a failure.
+    Interrupted(String),
     /// `Io` or `Protocol`: the connection went with it.
     Failed(String),
 }
@@ -991,6 +1022,9 @@ pub struct Handle {
     /// BUBBLE: the bot is logged on now (set after its login, cleared when
     /// the connection ends).
     live: Arc<AtomicBool>,
+    /// A script runs under a [`crate::watch::Watch`], which sees a stop word
+    /// by itself: the socket need not be cut for it.
+    watched: Arc<AtomicBool>,
     /// BUBBLE: the bot's sessions, to tell a wake it cannot answer.
     timetable: Option<Arc<Timetable>>,
 }
@@ -1201,10 +1235,20 @@ impl Handle {
             .unwrap_or_default()
     }
 
-    /// Ask the bot to stop; it does at its next turn.
+    /// Ask the bot to stop; it does at its next turn, or at the next wait of
+    /// the script it is in. Outside a script its connection is cut, so that a
+    /// long wait ends too.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.kick();
+        if !self.watched.load(Ordering::SeqCst) {
+            self.kick();
+        }
+    }
+
+    /// A GM's word waits that the bot follows at once: `bring` or `come`.
+    fn called(&self) -> bool {
+        self.brought.lock().is_ok_and(|b| b.is_some())
+            || self.summon_cmd.lock().is_ok_and(|s| s.is_some())
     }
 
     /// **Cut the bot's connection** from outside, as a network fault
@@ -1247,6 +1291,7 @@ fn new_handle(config: &BotConfig) -> Handle {
         released: Arc::new(AtomicBool::new(false)),
         bubbled: Arc::new(AtomicBool::new(false)),
         live: Arc::new(AtomicBool::new(false)),
+        watched: Arc::new(AtomicBool::new(false)),
         timetable: config
             .society
             .as_ref()
@@ -1387,6 +1432,9 @@ struct Bot {
     home_station: Option<i64>,
     /// An errand ended away from home: `(home, tries so far)`.
     stranded: Option<(i64, u32)>,
+    /// A buying or selling trip was broken off: its goods may be in the hold
+    /// still, and go into the hangar once the bot is docked at home.
+    laden: bool,
     /// GANG-SUMMON: a character this (non-gang) bot was called to.
     summoned: Option<Summoned>,
     /// PULL-LEASE: the station the bot is on loan to ([`Handle::lend`]);
@@ -1454,6 +1502,7 @@ impl Bot {
                 .home_station
                 .or_else(|| config.society.as_ref().and_then(Society::home)),
             stranded: None,
+            laden: false,
             summoned: None,
             lease: None,
             note: None,
@@ -1531,6 +1580,7 @@ impl Bot {
                 Verdict::Ok => "ok".to_owned(),
                 Verdict::NotSent(w) => format!("not sent: {w}"),
                 Verdict::Refused(w) => format!("refused: {w}"),
+                Verdict::Interrupted(w) => format!("interrupted: {w}"),
                 Verdict::Failed(w) => format!("FAILED: {w}"),
             };
             let tag = if kind == ActKind::Missing {
@@ -1998,6 +2048,7 @@ impl Bot {
             if self.return_home(&mut conn)? {
                 continue;
             }
+            self.stow(&mut conn)?;
             if let Some(seat) = &self.memory.policy.gang
                 && let Some(me) = conn.session().char_id()
             {
@@ -2261,7 +2312,9 @@ impl Bot {
                     }
                     self.record(ActKind::Acquire, got.summary(), vec![], Verdict::Ok);
                 }
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(e) => self.record(
                     ActKind::Missing,
                     format!("dev kit ({e})"),
@@ -2323,7 +2376,9 @@ impl Bot {
                         Verdict::Ok,
                     ),
                     Ok(_) => {}
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(e) => self.record(
                         ActKind::Missing,
                         format!("dev fleet ({e})"),
@@ -2378,7 +2433,7 @@ impl Bot {
                 return Ok(());
             }
             Ok(Err(why)) => why,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(other) => other.to_string(),
         };
         self.record(
@@ -2844,7 +2899,7 @@ impl Bot {
                     Ok(_) => Verdict::Ok,
                     Err(Error::NotSent(w)) => Verdict::NotSent(w.clone()),
                     Err(Error::Refused(w)) => Verdict::Refused(w.clone()),
-                    Err(Error::Io(_) | Error::Protocol(_)) => {
+                    Err(Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_)) => {
                         return result.map(|_| ());
                     }
                 };
@@ -4055,7 +4110,7 @@ impl Bot {
         // `threat::act` stays off for a fighter); it is a dev bot as well.
         let wing = policy.wing.is_some();
         if !policy.threat
-            || !(policy.role.civilian || wing)
+            || !(crate::threat::runs(policy.role) || wing)
             || (policy.dev.is_some() && !wing)
             || !matches!(self.obs.place, Place::InSpace { bound: true, .. })
         {
@@ -4068,127 +4123,21 @@ impl Bot {
         self.track
             .player_fire
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < crate::threat::FIRE_STALE);
-        let (my_corp, _my_alliance) = (
-            conn.session().get_i64("corpid"),
-            conn.session().get_i64("allianceid"),
-        );
-        let bots = self
-            .config
-            .marker
-            .lock()
-            .map(|b| b.clone())
-            .unwrap_or_default();
-        let boss = self.obs.fleet.as_ref().and_then(|f| f.boss);
-        // Mind and hall for the friend test.
-        let rel = self.relations();
-        let (regard, loyalty) = match &rel {
-            Some((_, mind)) => {
-                let m = mind.lock().unwrap_or_else(|e| e.into_inner());
-                (m.regard.clone(), m.traits.get(crate::mind::Trait::Loyalty))
-            }
-            None => (Vec::new(), 0.5),
-        };
-        // `(ball, char)` of every other pilot in the park who may be a foe.
-        let world = conn.world_now();
-        let mut pilots: BTreeMap<i64, (i64, Option<i64>, Option<i64>)> = BTreeMap::new();
-        for b in world.balls() {
-            let Some(s) = b.slim else { continue };
-            let Some(c) = s.char_id else { continue };
-            if b.ball_id == ship || c == me || Some(c) == boss || is_npc(b) {
-                continue;
-            }
-            // A pilot of our own player corporation is never a foe (the owner
-            // and an allied dev roster share one, `/bots N allied ...`); an
-            // NPC starter corporation says nothing about who is a friend.
-            if s.corp_id.is_some_and(|c| c >= 98_000_000) && s.corp_id == my_corp {
-                continue;
-            }
-            pilots.insert(b.ball_id, (c, s.corp_id, s.alliance_id));
-        }
-        let corp_of_ball = |ball: i64| {
-            world
-                .balls()
-                .find(|b| b.ball_id == ball)
-                .and_then(|b| b.slim)
-                .and_then(|s| s.corp_id)
-        };
-        let is_foe = |c: i64, corp: Option<i64>, al: Option<i64>| -> bool {
-            let who = eve_server::group_contacts::Affiliation {
-                character_id: c,
-                corporation_id: corp.unwrap_or(0),
-                alliance_id: al,
-            };
-            match &rel {
-                Some((hall, _)) => {
-                    let r = hall.lock().r_eff_of(
-                        my_corp.unwrap_or(0),
-                        &regard,
-                        loyalty,
-                        &who,
-                        clock::unix_secs(),
-                    );
-                    crate::threat::is_foe(Some(r), bots.contains(&c))
-                }
-                None => crate::threat::is_foe(None, bots.contains(&c)),
-            }
-        };
-        // CLOAK-2: a foe who just decloaked within range.
         self.track
             .decloaked
             .retain(|_, at| now.saturating_duration_since(*at) < crate::threat::DECLOAK_FRESH);
-        let here = world.get(ship).map(|b| b.motion.position);
-        let mut decloaks: Vec<(i64, crate::threat::Cause)> = Vec::new();
-        for (&ball, &at) in &self.track.decloaked {
-            let (Some(&(c, corp, al)), Some(here), Some(there)) =
-                (pilots.get(&ball), here, world.get(ball))
-            else {
-                continue;
-            };
-            let d = eve_server::space_state::distance(here, there.motion.position);
-            if let Some(cause) = crate::threat::decloak_cause(
-                now.saturating_duration_since(at),
-                d,
-                is_foe(c, corp, al),
-            ) {
-                decloaks.push((c, cause));
-            }
-        }
-        let mut foes: BTreeMap<i64, crate::threat::Cause> = BTreeMap::new();
-        let mut add = |c: i64, cause: crate::threat::Cause| {
-            let e = foes.entry(c).or_insert(cause);
-            *e = (*e).max(cause);
-        };
-        for (c, cause) in decloaks {
-            add(c, cause);
-        }
-        // Guns on this ship, and on a corp mate's.
-        let player_corp = my_corp.is_some_and(|c| c >= 98_000_000);
-        let fc_ship = boss.and_then(|c| world.ship_of(c)).map(|t| t.ball_id);
-        let wing_mates: BTreeSet<i64> = self.obs.logi.mates.iter().map(|b| b.id).collect();
-        for (&shooter, &(target, _)) in &self.track.player_fire {
-            let Some(&(c, corp, al)) = pilots.get(&shooter) else {
-                continue;
-            };
-            if !is_foe(c, corp, al) {
-                continue;
-            }
-            if target == ship {
-                add(c, crate::threat::Cause::Shot);
-            } else if player_corp && corp_of_ball(target) == my_corp && pilots.contains_key(&target)
-            {
-                add(c, crate::threat::Cause::Mate);
-            } else if wing && (Some(target) == fc_ship || wing_mates.contains(&target)) {
-                // FC-2: the FC and the wing's own ships, whoever's corp.
-                add(c, crate::threat::Cause::Mate);
-            }
-        }
-        // Locks: asked of the server while a candidate is in the park.
-        let any_candidate = pilots.values().any(|&(c, corp, al)| is_foe(c, corp, al));
-        if any_candidate
-            && self
-                .track
-                .lockers_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= crate::threat::LOCK_POLL)
+        let judge = self.judge(me, conn);
+        // Locks: asked of the server while a foe is in the park.
+        let candidate = judge
+            .strangers(conn.world_now(), ship)
+            .values()
+            .any(|&(c, corp, al)| judge.is_foe(c, corp, al));
+        if !candidate {
+            self.track.lockers.clear();
+        } else if self
+            .track
+            .lockers_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= crate::threat::LOCK_POLL)
         {
             self.track.lockers_at = Some(now);
             match conn.targeters() {
@@ -4204,24 +4153,146 @@ impl Bot {
                         _ => BTreeSet::new(),
                     };
                 }
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => self.track.lockers.clear(),
             }
-        } else if !any_candidate {
-            self.track.lockers.clear();
         }
-        for &l in &self.track.lockers {
-            if let Some(&(c, corp, al)) = pilots.get(&l)
-                && is_foe(c, corp, al)
-            {
-                add(c, crate::threat::Cause::Locked);
-            }
-        }
-        self.obs.threat.foes = foes
-            .into_iter()
-            .map(|(char_id, cause)| crate::threat::Foe { char_id, cause })
-            .collect();
+        // FC-2: the FC and the wing's own ships, whoever's corp.
+        let wards: Option<BTreeSet<i64>> = wing.then(|| {
+            let fc = judge.boss.and_then(|c| conn.world().ship_of(c));
+            fc.map(|b| b.ball_id)
+                .into_iter()
+                .chain(self.obs.logi.mates.iter().map(|b| b.id))
+                .collect()
+        });
+        self.obs.threat.foes = crate::threat::foes(
+            &judge,
+            conn.world_now(),
+            ship,
+            &crate::threat::Signs {
+                fire: &self.track.player_fire,
+                decloaked: &self.track.decloaked,
+                lockers: &self.track.lockers,
+                wards: wards.as_ref(),
+            },
+            now,
+        );
         Ok(())
+    }
+
+    /// Whom this bot calls a foe now ([`crate::threat::Judge`]).
+    fn judge(&self, me: i64, conn: &Conn) -> crate::threat::Judge {
+        crate::threat::Judge {
+            me,
+            corp: conn.session().get_i64("corpid"),
+            boss: self.obs.fleet.as_ref().and_then(|f| f.boss),
+            bots: self
+                .config
+                .marker
+                .lock()
+                .map(|b| b.clone())
+                .unwrap_or_default(),
+            relations: self.relations().map(|(hall, mind)| {
+                let m = mind.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    hall,
+                    m.regard.clone(),
+                    m.traits.get(crate::mind::Trait::Loyalty),
+                )
+            }),
+        }
+    }
+
+    /// **The watch over a script** ([`crate::watch`]): what would end this
+    /// bot's turn while the script holds it. A reason that stands already is
+    /// left out, so the bot is not stopped on its way home for the very thing
+    /// that sent it.
+    fn set_watch(&mut self, conn: &mut Conn) {
+        use crate::watch::{Guard, Interrupt, Watch};
+        self.handle.watched.store(true, Ordering::SeqCst);
+        let (h, started, run_for) = (self.handle.clone(), self.started, self.config.run_for);
+        let mut watch = Watch::default()
+            .flag(Interrupt::Stop, move || {
+                h.stopped() || run_for.is_some_and(|d| clock::wall_since(started) >= d)
+            })
+            .fleet(self.obs.fleet, self.memory.policy.role);
+        let h = self.handle.clone();
+        watch = watch.flag(Interrupt::Released, move || h.released());
+        if let Some(table) = self.handle.timetable.clone() {
+            watch = watch.flag(Interrupt::SessionEnd, move || {
+                !table.online(clock::unix_secs())
+            });
+        }
+        let h = self.handle.clone();
+        watch = watch.flag(Interrupt::Order("a GM's order"), move || h.called());
+        let policy = &self.memory.policy;
+        let guard = (policy.threat
+            && policy.dev.is_none()
+            && crate::threat::runs(policy.role)
+            && self.memory.threat.alert.is_none())
+        .then(|| conn.session().char_id())
+        .flatten()
+        .map(|me| {
+            let think = policy
+                .react
+                .then_some((self.memory.seed, self.obs.threat.diligence));
+            let mut g = Guard::new(self.judge(me, conn), think, self.rng);
+            g.fire = self.track.player_fire.clone();
+            g.decloaked = self.track.decloaked.clone();
+            g.lockers = self.track.lockers.clone();
+            g
+        });
+        conn.set_watch(Some(watch.guard(guard)));
+    }
+
+    /// The script is over: the watch comes off, and what it stopped for, if
+    /// it did, becomes the driver's business.
+    fn end_watch(&mut self, conn: &mut Conn) -> Option<crate::watch::Interrupt> {
+        use crate::watch::Interrupt;
+        let watch = conn.set_watch(None);
+        self.handle.watched.store(false, Ordering::SeqCst);
+        // The rest of this turn's acts belong to a plan that is off; the same
+        // for a stop word that came too late for the watch to see.
+        let why = watch.and_then(|w| w.tripped().cloned());
+        self.defer_rest |= why.is_some() || self.handle.stopped();
+        match &why {
+            Some(Interrupt::Attacked(foes)) => crate::threat::alarm(&mut self.memory, foes),
+            Some(Interrupt::SessionEnd | Interrupt::Released) => {}
+            Some(Interrupt::Stop | Interrupt::Order(_)) | None => return why,
+        }
+        // Wherever the script had got to, home is where the bot works: once
+        // it is safe (or logged on again) it flies back there.
+        if let Some(home) = self.work_station()
+            && conn.session().station_id() != Some(home)
+            && self.stranded.is_none()
+        {
+            self.stranded = Some((home, 0));
+        }
+        why
+    }
+
+    /// **Does the way home wait?** Not while something else comes first: a
+    /// bot that was attacked docks where it can and lies low; one whose
+    /// session is over docks where it can and logs off; an order in force is
+    /// carried out. With no station in the system the way home is the way out.
+    fn way_home_waits(&self) -> bool {
+        let docked = matches!(self.obs.place, Place::Docked { .. });
+        let shelter = docked
+            || matches!(self.obs.place, Place::InSpace { bound: false, .. })
+            || self.obs.j_space
+            || self.obs.park.as_ref().is_some_and(|p| p.station.is_some());
+        let over = self.handle.released()
+            || self
+                .config
+                .society
+                .as_ref()
+                .is_some_and(|s| !s.timetable.online(clock::unix_secs()));
+        if self.memory.threat.alert.is_some() || over {
+            return shelter;
+        }
+        self.obs.fleet.is_some() && self.memory.order.is_some() && self.memory.homing.is_none()
     }
 
     /// THREAT: the brain asked for guards and this bot has no fleet to
@@ -4315,7 +4386,7 @@ impl Bot {
         }
         let aff = match conn.affiliation_of(call.caller) {
             Ok(a) => a,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => return Ok(()),
         };
         let corp = conn.session().get_i64("corpid").unwrap_or(0);
@@ -4673,12 +4744,9 @@ impl Bot {
                     self.track.counter.on_fx(guid, ship, clock::instant());
                 }
                 // CLOAK-2: a ship uncloaked (`cloak::uncloak`'s effect).
-                if let Some(PyValue::Bytes(guid)) = args.get(5)
-                    && guid.as_slice() == b"effects.Uncloak"
-                {
-                    if let Some(ship) = int(0) {
-                        self.track.decloaked.insert(ship, clock::instant());
-                    }
+                let fx = crate::threat::read_fx(args, conn.session().ship_id());
+                if let Some(crate::threat::Fx::Uncloak(ship)) = fx {
+                    self.track.decloaked.insert(ship, clock::instant());
                     return;
                 }
                 let (Some(ship), Some(type_id)) = (int(0), int(2)) else {
@@ -4724,18 +4792,18 @@ impl Bot {
                 }
                 // THREAT: another pilot's offensive effect (a gun, not a
                 // mining laser or a remote repair) names a ship.
-                if Some(ship) != conn.session().ship_id() && int(6) == Some(1) {
-                    match (int(3), int(7)) {
-                        (Some(target), Some(1)) => {
-                            self.track
-                                .player_fire
-                                .insert(ship, (target, clock::instant()));
-                        }
-                        _ => {
-                            self.track.player_fire.remove(&ship);
-                        }
+                match fx {
+                    Some(crate::threat::Fx::Fire { shooter, target }) => {
+                        self.track
+                            .player_fire
+                            .insert(shooter, (target, clock::instant()));
+                        return;
                     }
-                    return;
+                    Some(crate::threat::Fx::Ceased(shooter)) => {
+                        self.track.player_fire.remove(&shooter);
+                        return;
+                    }
+                    _ => {}
                 }
                 if Some(ship) == conn.session().ship_id() || !brain::is_mining_laser(type_id) {
                     return;
@@ -4931,7 +4999,21 @@ impl Bot {
         let (mut what, ids) = describe(&act);
         self.note = None;
         let armed = self.arm_farewell(conn, &act);
-        let done = self.execute(conn, &act);
+        let script = is_script(kind);
+        if script {
+            self.set_watch(conn);
+        }
+        let mut done = self.execute(conn, &act);
+        if script && let Some(why) = self.end_watch(conn) {
+            self.laden |= matches!(
+                kind,
+                ActKind::Acquire | ActKind::Haul | ActKind::Market | ActKind::Pi | ActKind::Trade
+            );
+            // Whatever the script made of it, this is why it ended.
+            if matches!(done, Err(Error::NotSent(_) | Error::Refused(_))) {
+                done = Err(Error::Interrupted(why));
+            }
+        }
         self.disarm_farewell(conn, armed);
         // An errand that ended away from home strands the bot (SOC-A2).
         if matches!(
@@ -4950,6 +5032,7 @@ impl Bot {
             Ok(()) => Verdict::Ok,
             Err(Error::NotSent(w)) => Verdict::NotSent(w),
             Err(Error::Refused(w)) => Verdict::Refused(w),
+            Err(Error::Interrupted(w)) => Verdict::Interrupted(w.to_string()),
             Err(e) => {
                 self.record(kind, what, ids, Verdict::Failed(e.to_string()));
                 return Err(e);
@@ -5007,6 +5090,7 @@ impl Bot {
             && !jammed
             && !target_left
             && !no_gate
+            && !matches!(verdict, Verdict::Interrupted(_))
         {
             *self.obs.failures.entry(kind).or_insert(0) += 1;
         }
@@ -5060,7 +5144,7 @@ impl Bot {
         }
         let levels = match crate::acquire::skill_levels(conn) {
             Ok(l) => l,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => return Ok(false),
         };
         let lack = crate::acquire::lacking_of(&levels, hull);
@@ -5178,7 +5262,9 @@ impl Bot {
                 // wallet too thin is a note, never a stuck undock.
                 let note = match conn.repair_ship() {
                     Ok(note) => note,
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(e) => format!("repair failed: {e}"),
                 };
                 if !note.is_empty() {
@@ -5428,7 +5514,9 @@ impl Bot {
                 for &(item, quantity) in stacks {
                     match conn.unload(item, None) {
                         Ok(_) => moved += quantity,
-                        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                            return Err(e);
+                        }
                         Err(e) => last = Err(e),
                     }
                 }
@@ -5513,6 +5601,10 @@ impl Bot {
                 self.isk_sold += trip.after - trip.before;
                 self.note = Some(trip.summary());
                 Ok(())
+            }
+            // A dive cut short in wormhole space: the way out is all there is.
+            Act::Dive if self.obs.j_space && conn.session().station_id().is_none() => {
+                crate::wh_dive::escape(conn)
             }
             Act::Dive => {
                 let trip = crate::wh_dive::run_gas(conn, &self.memory.name, self.memory.seed);
@@ -5919,7 +6011,9 @@ impl Bot {
                 self.track.docked_dirty = true;
                 let taken = match taken {
                     Ok(t) => t.note,
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(e) => format!("contracts failed: {e}"),
                 };
                 self.attach_desk();
@@ -5970,8 +6064,9 @@ impl Bot {
                         // The first shot of a fight: a propulsion module or a
                         // hardener the data lets overload runs hot (K-OVERHEAT).
                         if !g.active
-                            && let Err(e @ (Error::Io(_) | Error::Protocol(_))) =
-                                crate::overload::engage(conn, self.config.content.as_deref())
+                            && let Err(
+                                e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_)),
+                            ) = crate::overload::engage(conn, self.config.content.as_deref())
                         {
                             return Err(e);
                         }
@@ -5979,12 +6074,13 @@ impl Bot {
                         if !g.active
                             && self.memory.policy.closed
                             && let Some(content) = self.config.content.as_deref()
-                            && let Err(e @ (Error::Io(_) | Error::Protocol(_))) =
-                                crate::tank::engage(
-                                    conn,
-                                    content,
-                                    crate::drone_use::weapon(&self.memory),
-                                )
+                            && let Err(
+                                e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_)),
+                            ) = crate::tank::engage(
+                                conn,
+                                content,
+                                crate::drone_use::weapon(&self.memory),
+                            )
                         {
                             return Err(e);
                         }
@@ -6031,18 +6127,19 @@ impl Bot {
                 let said = conn.deactivate(gun, name);
                 // The fight is over: the modules run hot for it stop
                 // (K-OVERHEAT).
-                if let Err(e @ (Error::Io(_) | Error::Protocol(_))) =
+                if let Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) =
                     crate::overload::disengage(conn, content)
                 {
                     return Err(e);
                 }
                 if self.memory.policy.closed
                     && let Some(content) = content
-                    && let Err(e @ (Error::Io(_) | Error::Protocol(_))) = crate::tank::disengage(
-                        conn,
-                        content,
-                        crate::drone_use::weapon(&self.memory),
-                    )
+                    && let Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) =
+                        crate::tank::disengage(
+                            conn,
+                            content,
+                            crate::drone_use::weapon(&self.memory),
+                        )
                 {
                     return Err(e);
                 }
@@ -6305,7 +6402,7 @@ impl Bot {
                 // size (hull, modules, days of rounds, a spare when rich).
                 if done.is_ok()
                     && !in_capsule
-                    && let Err(e @ (Error::Io(_) | Error::Protocol(_))) =
+                    && let Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) =
                         self.replace_by_bid(conn, &order)
                 {
                     return Err(e);
@@ -6338,7 +6435,7 @@ impl Bot {
         let wallet = crate::acquire::spendable(conn)?;
         let mut prices = match crate::pricing::Prices::read(conn) {
             Ok(p) => p,
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => return Ok(()),
         };
         let placed = crate::hull_choice::replenish(conn, &mut prices, order, wallet)?;
@@ -7200,7 +7297,8 @@ impl Bot {
             );
             return Ok(false);
         }
-        if self.obs.place == Place::Transit {
+        // Attacked on the way to him: safety first, the call waits.
+        if self.obs.place == Place::Transit || self.memory.threat.alert.is_some() {
             return Ok(false);
         }
         if conn.session().station_id().is_some() {
@@ -7295,6 +7393,31 @@ impl Bot {
         Ok(true)
     }
 
+    /// **The hold of a broken-off trip into the hangar at home**, where the
+    /// next errand finds it. A courier's package stays aboard: its run is
+    /// carried on ([`crate::trader::Unfinished`]).
+    fn stow(&mut self, conn: &mut Conn) -> Result<()> {
+        if !self.laden || conn.session().station_id() != self.work_station() {
+            return Ok(());
+        }
+        if !matches!(self.obs.place, Place::Docked { .. }) {
+            return Ok(());
+        }
+        self.laden = false;
+        for row in conn.cargo()? {
+            if row.type_id == crate::trader::TYPE_PLASTIC_WRAP {
+                continue;
+            }
+            match conn.unload(row.item_id, None) {
+                Ok(_) | Err(Error::NotSent(_) | Error::Refused(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.track.docked_dirty = true;
+        self.track.cargo_dirty = true;
+        Ok(())
+    }
+
     fn return_home(&mut self, conn: &mut Conn) -> Result<bool> {
         let Some((home, tries)) = self.stranded else {
             return Ok(false);
@@ -7303,7 +7426,7 @@ impl Bot {
             self.stranded = None;
             return Ok(false);
         }
-        if self.obs.place == Place::Transit {
+        if self.obs.place == Place::Transit || self.way_home_waits() {
             return Ok(false);
         }
         let map = self.memory.policy.travel.clone();
@@ -7322,7 +7445,13 @@ impl Bot {
             map: &map,
             floor: self.memory.policy.security_floor,
         };
+        self.set_watch(conn);
         let went = crate::travel::go(conn, trips, home);
+        if self.end_watch(conn).is_some() {
+            // Cut short, not a try that failed.
+            self.stranded = Some((home, tries));
+        }
+        self.defer_rest = false;
         self.track.docked_dirty = true;
         self.track.cargo_dirty = true;
         let what = format!("return home to station {home}, try {}", tries + 1);
@@ -7339,6 +7468,7 @@ impl Bot {
             }
             Err(Error::NotSent(w)) => Verdict::NotSent(w),
             Err(Error::Refused(w)) => Verdict::Refused(w),
+            Err(Error::Interrupted(w)) => Verdict::Interrupted(w.to_string()),
             Err(e) => {
                 self.record(
                     ActKind::Travel,
@@ -7613,7 +7743,9 @@ impl Bot {
             (Some(_), Some(w)) if w >= crate::capital::SHOP_WALLET_FLOOR => {
                 match conn.adjusted_prices() {
                     Ok(p) => p,
-                    Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                    Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                        return Err(e);
+                    }
                     Err(_) => Vec::new(),
                 }
             }
@@ -7654,7 +7786,7 @@ impl Bot {
     fn decide_career(&mut self, conn: &mut Conn, soc: &Society, now: u64) -> Result<()> {
         let wallet = match conn.cash_balance() {
             Ok(w) => Some(w),
-            Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+            Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
             Err(_) => None,
         };
         // SOC-SIG: the market's signals, read here, docked.
@@ -7677,7 +7809,9 @@ impl Bot {
         {
             match crate::effects::friend_wants(conn, &hall, &mind, clock::unix_secs()) {
                 Ok(w) => crate::signal::apply_buyers(&mut market, &w),
-                Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+                Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => {
+                    return Err(e);
+                }
                 Err(_) => {}
             }
         }

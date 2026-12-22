@@ -553,7 +553,7 @@ pub fn ladder_class(type_id: i64) -> Option<Class> {
 fn soft<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(_) => Ok(None),
     }
 }
@@ -772,7 +772,7 @@ pub fn obtain(
     // offered frigates only.
     let table = match acquire::skill_levels(conn) {
         Ok(levels) => crate::progression::allowed_with(&levels, need.weapon, need.doctrine),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         Err(_) => crate::progression::allowed_with(&Default::default(), need.weapon, need.doctrine),
     };
     obtain_from(conn, &table, need, trips, in_capsule, true)

@@ -108,7 +108,9 @@ pub fn park(conn: &mut Conn, career: &str) -> Result<Parking> {
         vec![PyValue::Bytes(career.as_bytes().to_vec())],
     ) {
         Ok(o) => o,
-        Err(e @ (crate::Error::Io(_) | crate::Error::Protocol(_))) => return Err(e),
+        Err(
+            e @ (crate::Error::Io(_) | crate::Error::Protocol(_) | crate::Error::Interrupted(_)),
+        ) => return Err(e),
         Err(e) => return Ok(Parking::Unavailable(e.to_string())),
     };
     if let Some(key) = outcome.refusal() {

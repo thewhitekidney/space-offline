@@ -219,7 +219,7 @@ pub fn passive(role: RoleRef) -> bool {
 }
 
 /// Would a bot of this role follow `heard`?
-fn obeys(role: RoleRef, heard: &Heard) -> bool {
+pub(crate) fn obeys(role: RoleRef, heard: &Heard) -> bool {
     match heard {
         Heard::Travel { .. } | Heard::Hold => true,
         Heard::Warp { .. } | Heard::Align { .. } | Heard::Jump { .. } => !passive(role),

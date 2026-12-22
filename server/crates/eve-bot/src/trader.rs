@@ -438,6 +438,17 @@ pub struct Means<'a> {
     pub wallet: f64,
 }
 
+/// **A run broken off with the goods paid for** ([`crate::watch`]): what a
+/// player does with a full hold after an attack or a night's sleep, namely
+/// carry on ([`run_with`]'s first business).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Unfinished {
+    /// Bought, not sold.
+    Goods(Deal),
+    /// Accepted, not delivered.
+    Package(Courier),
+}
+
 /// One trade trip.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Deal {
@@ -1153,7 +1164,7 @@ impl Traded {
 fn noted<T>(r: Result<T>, notes: &mut Vec<String>, what: &str) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => Err(e),
         Err(e) => {
             notes.push(format!("{what}: {e}"));
             Ok(None)
@@ -1273,6 +1284,11 @@ pub fn run_with(c: &mut Conn, setup: &Setup<'_>, desk: &mut Desk) -> Result<Trad
             return Ok(got);
         }
     };
+    if desk.unfinished.is_some() {
+        finish(c, setup.trips, setup.costs, desk, home, &mut got)?;
+        got.after = c.cash_balance()?;
+        return Ok(got);
+    }
     let region = setup.trips.map.region_of(system).unwrap_or(0);
     let day = desk.today();
 
@@ -1344,9 +1360,11 @@ pub fn run_with(c: &mut Conn, setup: &Setup<'_>, desk: &mut Desk) -> Result<Trad
         None
     };
     match (deal, courier) {
-        (Some(d), Some(k)) if k.profit > d.profit => haul(c, setup.trips, k, &mut got)?,
+        (Some(d), Some(k)) if k.profit > d.profit => {
+            haul(c, setup.trips, k, costs, desk, &mut got)?;
+        }
         (Some(d), _) => trade(c, setup.trips, d, costs, desk, &mut got)?,
-        (None, Some(k)) => haul(c, setup.trips, k, &mut got)?,
+        (None, Some(k)) => haul(c, setup.trips, k, costs, desk, &mut got)?,
         (None, None) => {}
     }
     desk.memory.prune(day);
@@ -1648,26 +1666,84 @@ fn trade(
             got.bought += k - row.vol_remaining.clamp(0, k);
         }
     }
-    if got.bought > 0 && deal.sell_station != deal.buy_station {
+    if got.bought > 0 {
+        desk.unfinished = Some(Unfinished::Goods(deal));
+        finish(c, trips, costs, desk, home, got)?;
+    }
+    got.jumps += go(c, trips, home)?;
+    Ok(())
+}
+
+/// **The rest of a run**: what it bought or accepted, from the hold or the
+/// hangar here (else from where it was picked up) to its buyer. Broken off
+/// again it stays unfinished; anything else, a refusal too, closes it.
+fn finish(
+    c: &mut Conn,
+    trips: Trips<'_>,
+    costs: Costs,
+    desk: &mut Desk,
+    home: i64,
+    got: &mut Traded,
+) -> Result<()> {
+    let done = match desk.unfinished {
+        None => return Ok(()),
+        Some(Unfinished::Goods(d)) => {
+            carry(c, trips, d.type_id, d.buy_station, d.sell_station, got).and_then(|()| {
+                match d.outlet {
+                    Outlet::Remote => settle_remote(c, trips, d, costs, desk, home, got),
+                    _ => sell(c, d, got),
+                }
+            })
+        }
+        Some(Unfinished::Package(k)) => {
+            got.courier = Some(k);
+            deliver(c, trips, k, got)
+        }
+    };
+    if !matches!(
+        done,
+        Err(Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))
+    ) {
+        desk.unfinished = None;
+    }
+    done?;
+    got.jumps += go(c, trips, home)?;
+    Ok(())
+}
+
+/// Everything of `type_id` to `to`'s hangar: what is on board, else what the
+/// hangar here has, else what waits at `from`.
+fn carry(
+    c: &mut Conn,
+    trips: Trips<'_>,
+    type_id: i64,
+    from: i64,
+    to: i64,
+    got: &mut Traded,
+) -> Result<()> {
+    if c.session().station_id() == Some(to) && !loose(c, type_id)?.is_empty() {
+        return Ok(());
+    }
+    let aboard = |c: &mut Conn| Ok::<_, Error>(c.cargo()?.iter().any(|r| r.type_id == type_id));
+    if !aboard(c)? {
+        if loose(c, type_id)?.is_empty() {
+            got.jumps += go(c, trips, from)?;
+        }
+        if from == to {
+            return Ok(());
+        }
         for row in c.hangar_items()? {
-            if row.type_id == deal.type_id && !row.is_fitted() {
+            if row.type_id == type_id && !row.is_fitted() {
                 noted(c.load_cargo(row.item_id, None), &mut got.notes, "load")?;
             }
         }
-        got.jumps += go(c, trips, deal.sell_station)?;
-        for row in c.cargo()? {
-            if row.type_id == deal.type_id {
-                noted(c.unload(row.item_id, None), &mut got.notes, "unload")?;
-            }
+    }
+    got.jumps += go(c, trips, to)?;
+    for row in c.cargo()? {
+        if row.type_id == type_id {
+            noted(c.unload(row.item_id, None), &mut got.notes, "unload")?;
         }
     }
-    if got.bought > 0 {
-        match deal.outlet {
-            Outlet::Remote => settle_remote(c, trips, deal, costs, desk, home, got)?,
-            _ => sell(c, deal, got)?,
-        }
-    }
-    got.jumps += go(c, trips, home)?;
     Ok(())
 }
 
@@ -1804,7 +1880,14 @@ pub fn search_couriers(c: &mut Conn) -> Result<Vec<Offer>> {
 /// the hangar there; the package loaded; to the drop-off; unloaded;
 /// `CompleteContract(id, conStatusFinished)` (`contracts.py`
 /// `CompleteContract`) **[V]**; home.
-fn haul(c: &mut Conn, trips: Trips<'_>, k: Courier, got: &mut Traded) -> Result<()> {
+fn haul(
+    c: &mut Conn,
+    trips: Trips<'_>,
+    k: Courier,
+    costs: Costs,
+    desk: &mut Desk,
+    got: &mut Traded,
+) -> Result<()> {
     let home = c.session().station_id().unwrap_or(k.offer.end_station);
     got.courier = Some(k);
     let id = k.offer.contract_id;
@@ -1829,40 +1912,39 @@ fn haul(c: &mut Conn, trips: Trips<'_>, k: Courier, got: &mut Traded) -> Result<
         None => false,
     };
     if accepted {
-        // The package is the one `typePlasticWrap` the accept left in the
-        // hangar here; the contract row does not name it.
-        for row in c.hangar_items()? {
-            if row.type_id == TYPE_PLASTIC_WRAP {
-                noted(c.load_cargo(row.item_id, None), &mut got.notes, "load")?;
-            }
-        }
-        got.jumps += go(c, trips, k.offer.end_station)?;
-        for row in c.cargo()? {
-            if row.type_id == TYPE_PLASTIC_WRAP {
-                noted(c.unload(row.item_id, None), &mut got.notes, "unload")?;
-            }
-        }
-        let done = noted(
-            c.call(
-                "contractProxy",
-                "CompleteContract",
-                vec![PyValue::Int(id), PyValue::Int(STATUS_FINISHED)],
-            ),
-            &mut got.notes,
-            "complete",
-        )?;
-        got.delivered = match done {
-            Some(o) => match o.refusal() {
-                Some(key) => {
-                    got.notes.push(format!("complete {id}: {key}"));
-                    false
-                }
-                None => true,
-            },
-            None => false,
-        };
+        desk.unfinished = Some(Unfinished::Package(k));
+        finish(c, trips, costs, desk, home, got)?;
     }
     got.jumps += go(c, trips, home)?;
+    Ok(())
+}
+
+/// The accepted package of `k` to its drop-off, and the contract completed.
+/// The package is the one `typePlasticWrap` the accept left in the hangar;
+/// the contract row does not name it.
+fn deliver(c: &mut Conn, trips: Trips<'_>, k: Courier, got: &mut Traded) -> Result<()> {
+    let id = k.offer.contract_id;
+    let (from, to) = (k.offer.start_station, k.offer.end_station);
+    carry(c, trips, TYPE_PLASTIC_WRAP, from, to, got)?;
+    let done = noted(
+        c.call(
+            "contractProxy",
+            "CompleteContract",
+            vec![PyValue::Int(id), PyValue::Int(STATUS_FINISHED)],
+        ),
+        &mut got.notes,
+        "complete",
+    )?;
+    got.delivered = match done {
+        Some(o) => match o.refusal() {
+            Some(key) => {
+                got.notes.push(format!("complete {id}: {key}"));
+                false
+            }
+            None => true,
+        },
+        None => false,
+    };
     Ok(())
 }
 

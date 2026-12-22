@@ -390,7 +390,7 @@ pub fn look(c: &mut Conn, map: Option<&Map>) -> Result<Threat> {
             .iter()
             .filter(|r| PILOT_SHIP_GROUPS.contains(&r.group_id))
             .count() as u32,
-        Err(e @ (Error::Io(_) | Error::Protocol(_))) => return Err(e),
+        Err(e @ (Error::Io(_) | Error::Protocol(_) | Error::Interrupted(_))) => return Err(e),
         // Not served, or docked: the grid is all there is.
         Err(_) => 0,
     };
