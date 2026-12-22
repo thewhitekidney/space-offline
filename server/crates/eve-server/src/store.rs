@@ -1008,8 +1008,10 @@ impl Store for Saver {
 
     fn close(&self) {
         drop(self.tx.lock().unwrap_or_else(|e| e.into_inner()).take());
-        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(t) = thread
+        // Held across the join: a second caller returns once the writes are
+        // done too, not while the first is still waiting for them.
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = thread.take()
             && t.join().is_err()
         {
             crate::errln!("[world] the saver thread panicked; the last save may not be on disk");

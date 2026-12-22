@@ -546,7 +546,8 @@ enum Built {
 /// Everything up to and including `Server::bind` and its startup lines;
 /// [`run_ready`] is the rest.
 fn serve(plan: &Assembled, args: Vec<String>) -> Result<(), String> {
-    match build(plan, args)? {
+    // This process is the server, so a dead world clock ends it.
+    match build(plan, args, Some(|code| std::process::exit(code)))? {
         Built::Done => Ok(()),
         Built::Ready(r) => run_ready(*r),
     }
@@ -590,7 +591,7 @@ pub fn spawn_in_process(
     let (tx, rx) = std::sync::mpsc::channel::<Result<std::net::SocketAddr, String>>();
     let handle = std::thread::Builder::new()
         .name("in-process-server".to_owned())
-        .spawn(move || match build(plan, args) {
+        .spawn(move || match build(plan, args, None) {
             Ok(Built::Ready(r)) => {
                 let addr = r
                     .server
@@ -626,7 +627,12 @@ pub fn spawn_in_process(
     }
 }
 
-fn build(plan: &Assembled, args: Vec<String>) -> Result<Built, String> {
+/// `clock_exit` is [`crate::server::Config::clock_exit`].
+fn build(
+    plan: &Assembled,
+    args: Vec<String>,
+    clock_exit: Option<fn(i32)>,
+) -> Result<Built, String> {
     let mut module_flags: Vec<(&module::Flag, Option<String>)> = Vec::new();
     let mut listeners: Vec<Listener> = Vec::new();
     let mut capture_dir: Option<PathBuf> = None;
@@ -1000,6 +1006,7 @@ fn build(plan: &Assembled, args: Vec<String>) -> Result<Built, String> {
     config.capture_dir = capture_dir;
     // C7 §7.2: a kept world gets a status file unless one is named.
     config.status_file = resolve_status_file(status_file, world_file.as_deref());
+    config.clock_exit = clock_exit;
     // The clean stop's file: `<world>.stop` unless one is named.
     config.stop_file = stop_file.or_else(|| {
         world_file
@@ -1493,7 +1500,7 @@ mod tests {
     #[test]
     fn reference_build_flag_ends_the_command_line() {
         let none = module::build(&[]).unwrap();
-        let built = super::build(&none, vec!["--reference-build".to_owned()]);
+        let built = super::build(&none, vec!["--reference-build".to_owned()], None);
         assert!(matches!(built, Ok(super::Built::Done)));
         assert!(super::usage(&none).contains("--reference-build"));
     }

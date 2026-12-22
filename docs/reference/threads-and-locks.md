@@ -493,6 +493,14 @@ threads write chat, when a chat connection wakes them (§2.5).
 **One for the process. Never ends, same reasoning.** It runs on a deadline
 rather than a sleep (`push.rs:742-768`), so lateness is measurable.
 
+If it panics, the process ends (`push::ClockEnd`): nothing else ticks, saves or
+hears a stop. The panic is caught, a `world-clock-end` thread taints the world
+and writes it to `<file>.tainted`, never over the good file, and closes the
+store; the dead clock waits for that, at most `CLOCK_END_WAIT`, and then calls
+the exit hook with status 70. A hung lock or disk delays the exit by that wait
+and no more. A panic in a payload turn is unchanged: it taints the world and
+the server serves on.
+
 A *second* thread rather than work added to `push-writer-K`, and that is load
 bearing: `push-writer-K` must keep the property that it holds no lock but the
 wire's, and this one must take the world lock. Keeping them apart means an edit

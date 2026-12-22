@@ -157,6 +157,10 @@ sudo -v && tools/client-ci.sh run undock_distance
 `server/crates/eve-server/src/cli.rs`; module flags come from
 `server/crates/eve-mod-*/src`.
 
+Exit statuses: 0 after a clean stop, 1 for a start or run error, 2 for a refused environment, and 70 when the
+world clock died (`push::CLOCK_DIED_EXIT`): the world is then in `<world>.tainted`, and the world file is the last
+good save, so starting again is safe.
+
 ### Listening and accounts
 
 | Flag | Default | Meaning | Example |
@@ -225,7 +229,7 @@ What each scale and world setting changes, its range, and the numbers that have 
 | `--image-server ADDR` | off | a portrait image server on ADDR (plain HTTP, GET only, at most 16 connections at once), advertised to every client at login as its `imageserverurl` (`machoNet.OnGlobalConfigUpdated`), so the select screen, NEOCOM and chat show character portraits | `--image-server 127.0.0.1:26080` |
 | `--image-url URL` | `http://ADDR/` | the URL clients are told for the image server, when it is reached through another address than the one it listens on | `--image-url http://my.host:26080/` |
 | `--portraits DIR` | `portraits/` beside the world file | the image server's pictures, `<charID>_<size>.jpg`; a missing size is served from the largest one there is | `--portraits /path/to/Pictures/Characters` |
-| `--status FILE` | `out/live/status.tsv` with `--world` | per-system TSV, rewritten every 10 s | `--status out/live/status.tsv` |
+| `--status FILE` | `out/live/status.tsv` with `--world` | per-system TSV, rewritten every 10 s by the world clock (so its age says whether the clock is ticking) | `--status out/live/status.tsv` |
 | `--stop-file PATH` | `FILE.stop` with `--world` | stop cleanly when PATH appears | `--stop-file var/up-server.stop` |
 | `--capture DIR` | off | one `.evecap` per connection | `--capture captures` |
 

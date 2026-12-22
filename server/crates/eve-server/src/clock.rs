@@ -505,6 +505,12 @@ pub const SANCTIONED: &[(&str, &str, usize, &str)] = &[
     ("push.rs", ".elapsed(", 16, "pending #145 hot-ok: hot file"),
     (
         "push.rs",
+        "recv_timeout(",
+        1,
+        "kept real: a dead world clock's wait for the last write to the disk",
+    ),
+    (
+        "push.rs",
         "Instant::now",
         29,
         "pending #145 hot-ok: hot file",

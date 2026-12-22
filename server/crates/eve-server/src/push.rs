@@ -2323,7 +2323,7 @@ pub fn spawn_world_ticker(
     store: Arc<dyn crate::store::Store>,
     status: Option<std::path::PathBuf>,
 ) -> io::Result<()> {
-    spawn_world_ticker_gated(world, writers, node_id, store, status, None)
+    spawn_world_ticker_gated(world, writers, node_id, store, status, None, None)
 }
 
 /// [`spawn_world_ticker`] with the clock's priority at the world lock
@@ -2335,8 +2335,89 @@ pub fn spawn_world_ticker_gated(
     store: Arc<dyn crate::store::Store>,
     status: Option<std::path::PathBuf>,
     gate: Option<Arc<ClockGate>>,
+    exit: Option<ExitHook>,
 ) -> io::Result<()> {
-    spawn_world_ticker_every(world, writers, node_id, store, status, SAVE_EVERY, gate)
+    let end = ClockEnd {
+        wait: CLOCK_END_WAIT,
+        exit,
+    };
+    spawn_world_ticker_every(
+        world, writers, node_id, store, status, SAVE_EVERY, gate, end,
+    )
+}
+
+/// What ends the process once the world clock has died, given
+/// [`CLOCK_DIED_EXIT`]. `eve-server` passes `std::process::exit`
+/// (`server::Config::clock_exit`); without one the server stays up, clockless,
+/// and only the log says so.
+pub type ExitHook = Arc<dyn Fn(i32) + Send + Sync>;
+
+/// The exit status of a server whose world clock died: `EX_SOFTWARE`, and
+/// none of the others it uses (0, 1, 2, and 101 for a panic in `main`).
+pub const CLOCK_DIED_EXIT: i32 = 70;
+
+/// How long a dead clock waits for the world's last copy to reach
+/// `<file>.tainted` before it ends the process anyway. **[A]** many times a
+/// large world's render and write; falsified by a `[world] CLOCK DIED` line
+/// that says the copy was not written in time on a healthy disk.
+const CLOCK_END_WAIT: Duration = Duration::from_secs(30);
+
+/// What a dead clock does: how long its last write may take, and the hook.
+struct ClockEnd {
+    wait: Duration,
+    exit: Option<ExitHook>,
+}
+
+impl ClockEnd {
+    /// **The world clock has panicked.** Without it nothing ticks, saves or
+    /// hears a stop, so the process ends with [`CLOCK_DIED_EXIT`] and whatever
+    /// supervises it starts it again on the last good save.
+    ///
+    /// The world is tainted first, whether or not the panic held its lock, so
+    /// the copy written here goes to `<file>.tainted` and never over the good
+    /// file. The lock, the snapshot and the write run on a thread of their
+    /// own: any of them may hang or panic, and the exit comes all the same.
+    fn run(
+        self,
+        world: Arc<std::sync::RwLock<crate::service::Registry>>,
+        store: Arc<dyn crate::store::Store>,
+    ) {
+        crate::errln!(
+            "[world] CLOCK DIED: the world clock panicked (above); no tick, save or stop can \
+             happen now. Writing the world aside; the good file stays the last good save"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let last = std::thread::Builder::new()
+            .name("world-clock-end".to_owned())
+            .spawn(move || {
+                let snapshot = {
+                    let mut w = lock_clock(&world);
+                    // A panic with no lock held poisons nothing.
+                    w.taint();
+                    w.to_snapshot()
+                };
+                let wrote = store.save_owned(snapshot).map(|_| ());
+                // A saver writes on its own thread: this waits for it.
+                store.close();
+                let _ = tx.send(wrote);
+            });
+        match last.map(|_| rx.recv_timeout(self.wait)) {
+            Ok(Ok(Ok(()))) => crate::errln!("[world] CLOCK DIED: the last writes are done"),
+            Ok(Ok(Err(e))) | Err(e) => {
+                crate::errln!("[world] CLOCK DIED: the world was not written aside: {e}");
+            }
+            Ok(Err(e)) => {
+                crate::errln!("[world] CLOCK DIED: the world was not written aside in time: {e}");
+            }
+        }
+        let Some(exit) = self.exit else {
+            crate::errln!("[world] CLOCK DIED: nothing here ends this process; restart it");
+            return;
+        };
+        crate::errln!("[world] CLOCK DIED: ending the process with status {CLOCK_DIED_EXIT}");
+        crate::logline::shutdown(Duration::from_secs(2));
+        exit(CLOCK_DIED_EXIT);
+    }
 }
 
 /// Whether the clock gets priority at the world lock ([`ClockGate`]). On
@@ -2353,7 +2434,8 @@ fn clock_slices_on() -> bool {
 }
 
 /// The ticker with its save interval as an argument, for a test that cannot
-/// wait [`SAVE_EVERY`].
+/// wait [`SAVE_EVERY`], and what happens when it dies ([`ClockEnd`]).
+#[allow(clippy::too_many_arguments)]
 fn spawn_world_ticker_every(
     world: Arc<std::sync::RwLock<crate::service::Registry>>,
     writers: Arc<Writers>,
@@ -2362,275 +2444,290 @@ fn spawn_world_ticker_every(
     status: Option<std::path::PathBuf>,
     save_every: Duration,
     gate: Option<Arc<ClockGate>>,
+    end: ClockEnd,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name("world-ticker".to_owned())
         .spawn(move || {
-            // **A deadline, not a sleep.** `sleep(TICK)` makes the period
-            // TICK *plus* however long the work took, so the clock drifts by
-            // its own workload and "late" has nothing to be late against.
-            // Against a deadline, lateness is measurable and the period holds.
-            let mut due = Instant::now() + TICK;
-            let mut health = TickHealth::default();
-            let mut window_start = Instant::now();
-            let mut last_save = Instant::now();
-            // Reported with the health line rather than one line per drop: a
-            // ship drifting at the boundary would otherwise flood the log,
-            // and the count is the thing worth knowing.
-            let mut out_of_range = 0usize;
-            // BUBBLE: report windows so far, the file's `seq`.
-            let mut windows = 0u64;
-            let mut status_writer = crate::live_status::StatusWriter::default();
-            // admin-web: ticks so far (its snapshot cadence) and the
-            // listener, once a snapshot has named it.
-            let mut admin_ticks = 0u64;
-            let mut admin: Option<std::sync::Arc<crate::admin_web::Shared>> = None;
-            let sliced = clock_slices_on();
-            loop {
-                if let Some(nap) = due.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(nap);
-                }
-                let now = Instant::now();
-                let late = now.saturating_duration_since(due);
-                due += TICK;
-                // More than a whole period behind: give up the missed
-                // deadlines instead of firing them back to back.
-                if due < now {
-                    let behind = now.saturating_duration_since(due);
-                    let missed = (behind.as_nanos() / TICK.as_nanos().max(1)) as u64 + 1;
-                    health.skipped += missed;
-                    due = now + TICK;
-                }
-                // This tick ends a report window: the `[turns]` and `[live]`
-                // numbers and the status rows are taken under the lock.
-                let reporting = health.ticks + 1 >= REPORT_EVERY;
-                let mut turns = crate::live_status::TurnStats::default();
-                let mut live = String::new();
-                let mut status_body: Option<String> = None;
-                // BUBBLE: where the humans are, taken under the lock; the
-                // p95 joins it after the window's last tick is observed.
-                let mut bubble: Option<(std::path::PathBuf, Vec<(i64, u32)>)> = None;
-                // admin-web: the pilots online, every SNAPSHOT_EVERY ticks,
-                // taken under the lock and published after it.
-                admin_ticks += 1;
-                let admin_due = admin_ticks.is_multiple_of(crate::admin_web::SNAPSHOT_EVERY);
-                let mut admin_snap = None;
-                // admin-web actions: run under the lock, answered after it.
-                let mut admin_out: Vec<crate::admin_actions::Outcome> = Vec::new();
-                // Half one: the world lock (a slice at a time, PA-3), and
-                // nothing else inside it. The save and the report run inside
-                // the last slice, after the drain.
-                // The turn trace (TT-A): the clock's own logging, and the
-                // pushes it leaves queued for the next payload turn. With
-                // slices a payload turn can queue between them, so `left`
-                // is an upper bound [A].
-                crate::logline::take_thread_stats();
-                let (turn, notices, slice_stats) = clock_slices_gated(
+            // Unwind safe: after a panic the clock's own state is gone, and
+            // the world is only read again as a tainted one.
+            let clock = std::panic::AssertUnwindSafe(|| {
+                world_clock(
                     &world,
-                    now,
-                    None,
-                    sliced,
+                    &writers,
+                    node_id,
+                    &*store,
+                    status.as_deref(),
+                    save_every,
                     gate.as_deref(),
-                    |w, ft, pending0| {
-                        // **The clock's save** (V3 R5, CP52): every `save_every`,
-                        // if anything durable changed. The snapshot is cloned
-                        // under this lock; the store renders and writes it on
-                        // its saver thread, through its own diverts. After the
-                        // stages, so it carries what they just did.
-                        if now.saturating_duration_since(last_save) >= save_every {
-                            last_save = now;
-                            if w.take_dirty() {
-                                // Timed apart for `[save]` (E1): the clone here,
-                                // under the lock; the saver's render and write
-                                // arrive with the report (below).
-                                let start = Instant::now();
-                                let snapshot = w.to_snapshot();
-                                let cloned = start.elapsed();
-                                crate::live_status::prof::add(
-                                    crate::live_status::prof::Sec::Save,
-                                    cloned,
-                                );
-                                match store.save_owned(snapshot) {
-                                    Ok(cost) => crate::live_status::record_save_cost(
-                                        w,
-                                        crate::live_status::SaveCost {
-                                            snapshot: cloned,
-                                            ..cost
-                                        },
-                                    ),
-                                    Err(e) => {
-                                        eprintln!("[world] clock save failed: {e}");
-                                        crate::live_status::record_save(w, start.elapsed());
-                                    }
-                                }
-                            }
-                        }
-                        let left = w.pending_len().saturating_sub(pending0) as u32;
-                        crate::live_status::record_clock_log(
-                            w,
-                            crate::logline::take_thread_stats(),
-                            left,
-                        );
-                        if reporting {
-                            // The window's worst hold so far feeds degradation
-                            // (W14 CP40, C7 §5.3), with its slowest stage.
-                            let slowest = health.stages.iter().max_by_key(|s| s.1).map(|s| s.0);
-                            crate::liveness::note_report(w, health.held_max, slowest);
-                            // The writes the saver finished this window (E1b),
-                            // into the one `[save]` line.
-                            crate::live_status::record_save_writes(w, store.take_writes());
-                            turns = crate::live_status::take_turns(w);
-                            live = crate::live_status::live_line(w, ft, &turns);
-                            status_body =
-                                status.as_ref().map(|_| crate::live_status::status_tsv(w));
-                            bubble = crate::bot_control::bubble_path(w)
-                                .map(|path| (path, crate::bot_control::bubble_humans(w)));
-                        }
-                        if admin_due {
-                            admin_snap = crate::admin_web::take(w);
-                        }
-                        // The owner's admin actions (`POST /api/action/*`).
-                        admin_out = crate::admin_actions::drain(w)
-                            .into_iter()
-                            .map(|o| match o {
-                                crate::admin_actions::Outcome::Save(tx) => {
-                                    // Save due now, as the clock's save does.
-                                    w.take_dirty();
-                                    let text = match store.save_owned(w.to_snapshot()) {
-                                        Ok(_) => "saved".to_owned(),
-                                        Err(e) => format!("save failed: {e}"),
-                                    };
-                                    crate::admin_actions::Outcome::Now(tx, text)
-                                }
-                                other => other,
-                            })
-                            .collect();
-                        // GW-OUT: out under the lock, published after it.
-                        crate::gateway_out::take(w)
-                    },
                 );
-                // GW-OUT: the clock's notices, published with no guard held.
-                crate::gateway_out::flush(notices);
-                crate::admin_actions::finish(admin_out);
-                if let Some((shared, snap)) = admin_snap {
-                    shared.publish(snap);
-                    admin = Some(shared);
-                }
-                let (lock_wait, lock_held) = (slice_stats.wait, slice_stats.held);
-                crate::live_status::prof::add(crate::live_status::prof::Sec::ClockHeld, lock_held);
-                let timings = turn.timings;
-                out_of_range += turn.dropped;
-                let shutdown_due = turn.shutdown_due;
-                let frames = turn.frames;
-                let orphans = turn.orphans;
-                // `(client_id, session_id, change)`, built under the lock and
-                // sent after it.
-                let changes = turn.changes;
-                for push in orphans {
-                    let event = push.to_push().0;
-                    println!("[world] {event} was scheduled with no audience; dropped");
-                }
-                shutdown_due.act();
-                // Half two: no world lock held.
-                let coalesce = coalesce_destiny();
-                let outgoing = if coalesce {
-                    stage_frames(node_id, frames)
-                } else {
-                    encode_frames(node_id, frames)
-                };
-                for (client_id, frame) in outgoing {
-                    // `Writers::post`, not `wire_for(..).lock()`: the wire
-                    // mutex is held across `write_all`, so one peer with a
-                    // full receive window used to stall this whole tick
-                    // (`docs/port-tracker.md` §57). A closed connection is
-                    // refused quietly -- the player left between the schedule
-                    // and its due time, which is normal.
-                    writers.post_frame(client_id, now, frame);
-                }
-                for (client_id, session_id, change) in changes {
-                    let Ok(payload) = eve_proto::MachoPacket::session_change(
-                        eve_proto::MachoAddress::node(node_id),
-                        eve_proto::MachoAddress::client(client_id),
-                        session_id,
-                        change,
-                    )
-                    .to_payload() else {
-                        println!("[world] a session change would not encode; dropped");
-                        continue;
-                    };
-                    writers.post(client_id, now, payload);
-                }
-                health.observe(
-                    late,
-                    lock_wait,
-                    lock_held,
-                    Instant::now().saturating_duration_since(now),
-                );
-                health.observe_slice(slice_stats.max);
-                health.observe_stages(&timings);
-                if reporting {
-                    let window = now.saturating_duration_since(window_start);
-                    window_start = now;
-                    println!("{}", health.report());
-                    println!("{}", health.stages_report());
-                    println!("{}", crate::clock_probe::take_sweep_line());
-                    println!("{}", turns.report(window));
-                    println!("{}", turns.tail_report(window));
-                    for line in turns.slow_lines() {
-                        println!("{line}");
-                    }
-                    println!("{}", turns.save_report(window));
-                    for line in crate::live_status::prof::report_lines(health.ticks, window) {
-                        println!("{line}");
-                    }
-                    println!("{live}");
-                    if let Some(shared) = &admin {
-                        shared.note_window(
-                            crate::admin_web::Health {
-                                unix: std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map_or(0, |d| d.as_secs()),
-                                ticks: health.ticks,
-                                p95_ms: crate::bot_control::p95(&health.work_samples).as_secs_f64()
-                                    * 1000.0,
-                                held_max_ms: health.held_max.as_secs_f64() * 1000.0,
-                                skipped: health.skipped,
-                            },
-                            &health.work_samples,
-                            health.held_max,
-                            &health.stages,
-                        );
-                    }
-                    if let Some((path, humans)) = bubble {
-                        windows += 1;
-                        let ms =
-                            crate::bot_control::p95(&health.work_samples).as_secs_f64() * 1000.0;
-                        let state = crate::bot_control::BubbleState {
-                            seq: windows,
-                            unix_s: std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| d.as_secs()),
-                            p95_ms: ms,
-                            humans,
-                        };
-                        if let Err(e) = crate::bot_control::write_bubble(&path, &state) {
-                            println!("[bubble] {}: {e}", path.display());
-                        }
-                    }
-                    if let (Some(path), Some(body)) = (&status, &status_body)
-                        && let Some(e) = status_writer.write(path, body)
-                    {
-                        println!("[live] status file {}: {e}", path.display());
-                    }
-                    if out_of_range > 0 {
-                        println!("[world] dropped {out_of_range} lock(s) out of range");
-                        out_of_range = 0;
-                    }
-                    health = TickHealth::default();
-                }
+            });
+            if std::panic::catch_unwind(clock).is_err() {
+                end.run(world, store);
             }
         })
         .map(|_| ())
+}
+
+/// The world clock's loop: one tick every [`TICK`], for ever. Only a panic
+/// ends it ([`ClockEnd`]).
+fn world_clock(
+    world: &std::sync::RwLock<crate::service::Registry>,
+    writers: &Writers,
+    node_id: i64,
+    store: &dyn crate::store::Store,
+    status: Option<&std::path::Path>,
+    save_every: Duration,
+    gate: Option<&ClockGate>,
+) {
+    // **A deadline, not a sleep.** `sleep(TICK)` makes the period
+    // TICK *plus* however long the work took, so the clock drifts by
+    // its own workload and "late" has nothing to be late against.
+    // Against a deadline, lateness is measurable and the period holds.
+    let mut due = Instant::now() + TICK;
+    let mut health = TickHealth::default();
+    let mut window_start = Instant::now();
+    let mut last_save = Instant::now();
+    // Reported with the health line rather than one line per drop: a
+    // ship drifting at the boundary would otherwise flood the log,
+    // and the count is the thing worth knowing.
+    let mut out_of_range = 0usize;
+    // BUBBLE: report windows so far, the file's `seq`.
+    let mut windows = 0u64;
+    let mut status_writer = crate::live_status::StatusWriter::default();
+    // admin-web: ticks so far (its snapshot cadence) and the
+    // listener, once a snapshot has named it.
+    let mut admin_ticks = 0u64;
+    let mut admin: Option<std::sync::Arc<crate::admin_web::Shared>> = None;
+    let sliced = clock_slices_on();
+    loop {
+        if let Some(nap) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(nap);
+        }
+        let now = Instant::now();
+        let late = now.saturating_duration_since(due);
+        due += TICK;
+        // More than a whole period behind: give up the missed
+        // deadlines instead of firing them back to back.
+        if due < now {
+            let behind = now.saturating_duration_since(due);
+            let missed = (behind.as_nanos() / TICK.as_nanos().max(1)) as u64 + 1;
+            health.skipped += missed;
+            due = now + TICK;
+        }
+        // This tick ends a report window: the `[turns]` and `[live]`
+        // numbers and the status rows are taken under the lock.
+        let reporting = health.ticks + 1 >= REPORT_EVERY;
+        let mut turns = crate::live_status::TurnStats::default();
+        let mut live = String::new();
+        let mut status_body: Option<String> = None;
+        // BUBBLE: where the humans are, taken under the lock; the
+        // p95 joins it after the window's last tick is observed.
+        let mut bubble: Option<(std::path::PathBuf, Vec<(i64, u32)>)> = None;
+        // admin-web: the pilots online, every SNAPSHOT_EVERY ticks,
+        // taken under the lock and published after it.
+        admin_ticks += 1;
+        let admin_due = admin_ticks.is_multiple_of(crate::admin_web::SNAPSHOT_EVERY);
+        let mut admin_snap = None;
+        // admin-web actions: run under the lock, answered after it.
+        let mut admin_out: Vec<crate::admin_actions::Outcome> = Vec::new();
+        // Half one: the world lock (a slice at a time, PA-3), and
+        // nothing else inside it. The save and the report run inside
+        // the last slice, after the drain.
+        // The turn trace (TT-A): the clock's own logging, and the
+        // pushes it leaves queued for the next payload turn. With
+        // slices a payload turn can queue between them, so `left`
+        // is an upper bound [A].
+        crate::logline::take_thread_stats();
+        let (turn, notices, slice_stats) =
+            clock_slices_gated(world, now, None, sliced, gate, |w, ft, pending0| {
+                // **The clock's save** (V3 R5, CP52): every `save_every`,
+                // if anything durable changed. The snapshot is cloned
+                // under this lock; the store renders and writes it on
+                // its saver thread, through its own diverts. After the
+                // stages, so it carries what they just did.
+                if now.saturating_duration_since(last_save) >= save_every {
+                    last_save = now;
+                    if w.take_dirty() {
+                        // Timed apart for `[save]` (E1): the clone here,
+                        // under the lock; the saver's render and write
+                        // arrive with the report (below).
+                        let start = Instant::now();
+                        let snapshot = w.to_snapshot();
+                        let cloned = start.elapsed();
+                        crate::live_status::prof::add(crate::live_status::prof::Sec::Save, cloned);
+                        match store.save_owned(snapshot) {
+                            Ok(cost) => crate::live_status::record_save_cost(
+                                w,
+                                crate::live_status::SaveCost {
+                                    snapshot: cloned,
+                                    ..cost
+                                },
+                            ),
+                            Err(e) => {
+                                eprintln!("[world] clock save failed: {e}");
+                                crate::live_status::record_save(w, start.elapsed());
+                            }
+                        }
+                    }
+                }
+                let left = w.pending_len().saturating_sub(pending0) as u32;
+                crate::live_status::record_clock_log(w, crate::logline::take_thread_stats(), left);
+                if reporting {
+                    // The window's worst hold so far feeds degradation
+                    // (W14 CP40, C7 §5.3), with its slowest stage.
+                    let slowest = health.stages.iter().max_by_key(|s| s.1).map(|s| s.0);
+                    crate::liveness::note_report(w, health.held_max, slowest);
+                    // The writes the saver finished this window (E1b),
+                    // into the one `[save]` line.
+                    crate::live_status::record_save_writes(w, store.take_writes());
+                    turns = crate::live_status::take_turns(w);
+                    live = crate::live_status::live_line(w, ft, &turns);
+                    status_body = status.as_ref().map(|_| crate::live_status::status_tsv(w));
+                    bubble = crate::bot_control::bubble_path(w)
+                        .map(|path| (path, crate::bot_control::bubble_humans(w)));
+                }
+                if admin_due {
+                    admin_snap = crate::admin_web::take(w);
+                }
+                // The owner's admin actions (`POST /api/action/*`).
+                admin_out = crate::admin_actions::drain(w)
+                    .into_iter()
+                    .map(|o| match o {
+                        crate::admin_actions::Outcome::Save(tx) => {
+                            // Save due now, as the clock's save does.
+                            w.take_dirty();
+                            let text = match store.save_owned(w.to_snapshot()) {
+                                Ok(_) => "saved".to_owned(),
+                                Err(e) => format!("save failed: {e}"),
+                            };
+                            crate::admin_actions::Outcome::Now(tx, text)
+                        }
+                        other => other,
+                    })
+                    .collect();
+                // GW-OUT: out under the lock, published after it.
+                crate::gateway_out::take(w)
+            });
+        // GW-OUT: the clock's notices, published with no guard held.
+        crate::gateway_out::flush(notices);
+        crate::admin_actions::finish(admin_out);
+        if let Some((shared, snap)) = admin_snap {
+            shared.publish(snap);
+            admin = Some(shared);
+        }
+        let (lock_wait, lock_held) = (slice_stats.wait, slice_stats.held);
+        crate::live_status::prof::add(crate::live_status::prof::Sec::ClockHeld, lock_held);
+        let timings = turn.timings;
+        out_of_range += turn.dropped;
+        let shutdown_due = turn.shutdown_due;
+        let frames = turn.frames;
+        let orphans = turn.orphans;
+        // `(client_id, session_id, change)`, built under the lock and
+        // sent after it.
+        let changes = turn.changes;
+        for push in orphans {
+            let event = push.to_push().0;
+            println!("[world] {event} was scheduled with no audience; dropped");
+        }
+        shutdown_due.act();
+        // Half two: no world lock held.
+        let coalesce = coalesce_destiny();
+        let outgoing = if coalesce {
+            stage_frames(node_id, frames)
+        } else {
+            encode_frames(node_id, frames)
+        };
+        for (client_id, frame) in outgoing {
+            // `Writers::post`, not `wire_for(..).lock()`: the wire
+            // mutex is held across `write_all`, so one peer with a
+            // full receive window used to stall this whole tick
+            // (`docs/port-tracker.md` §57). A closed connection is
+            // refused quietly -- the player left between the schedule
+            // and its due time, which is normal.
+            writers.post_frame(client_id, now, frame);
+        }
+        for (client_id, session_id, change) in changes {
+            let Ok(payload) = eve_proto::MachoPacket::session_change(
+                eve_proto::MachoAddress::node(node_id),
+                eve_proto::MachoAddress::client(client_id),
+                session_id,
+                change,
+            )
+            .to_payload() else {
+                println!("[world] a session change would not encode; dropped");
+                continue;
+            };
+            writers.post(client_id, now, payload);
+        }
+        health.observe(
+            late,
+            lock_wait,
+            lock_held,
+            Instant::now().saturating_duration_since(now),
+        );
+        health.observe_slice(slice_stats.max);
+        health.observe_stages(&timings);
+        if reporting {
+            let window = now.saturating_duration_since(window_start);
+            window_start = now;
+            println!("{}", health.report());
+            println!("{}", health.stages_report());
+            println!("{}", crate::clock_probe::take_sweep_line());
+            println!("{}", turns.report(window));
+            println!("{}", turns.tail_report(window));
+            for line in turns.slow_lines() {
+                println!("{line}");
+            }
+            println!("{}", turns.save_report(window));
+            for line in crate::live_status::prof::report_lines(health.ticks, window) {
+                println!("{line}");
+            }
+            println!("{live}");
+            if let Some(shared) = &admin {
+                shared.note_window(
+                    crate::admin_web::Health {
+                        unix: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs()),
+                        ticks: health.ticks,
+                        p95_ms: crate::bot_control::p95(&health.work_samples).as_secs_f64()
+                            * 1000.0,
+                        held_max_ms: health.held_max.as_secs_f64() * 1000.0,
+                        skipped: health.skipped,
+                    },
+                    &health.work_samples,
+                    health.held_max,
+                    &health.stages,
+                );
+            }
+            if let Some((path, humans)) = bubble {
+                windows += 1;
+                let ms = crate::bot_control::p95(&health.work_samples).as_secs_f64() * 1000.0;
+                let state = crate::bot_control::BubbleState {
+                    seq: windows,
+                    unix_s: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()),
+                    p95_ms: ms,
+                    humans,
+                };
+                if let Err(e) = crate::bot_control::write_bubble(&path, &state) {
+                    println!("[bubble] {}: {e}", path.display());
+                }
+            }
+            if let (Some(path), Some(body)) = (status, &status_body)
+                && let Some(e) = status_writer.write(path, body)
+            {
+                println!("[live] status file {}: {e}", path.display());
+            }
+            if out_of_range > 0 {
+                println!("[world] dropped {out_of_range} lock(s) out of range");
+                out_of_range = 0;
+            }
+            health = TickHealth::default();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2921,6 +3018,10 @@ mod tests {
             None,
             TICK,
             None,
+            ClockEnd {
+                wait: CLOCK_END_WAIT,
+                exit: None,
+            },
         )
         .expect("spawn world ticker");
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -2937,6 +3038,163 @@ mod tests {
             "the snapshot carries the clock-only change"
         );
     }
+
+    /// What the clock's death did, in order.
+    #[derive(Debug, PartialEq)]
+    enum Last {
+        /// The exit hook ran with this status; the good file and the side
+        /// file as they were on disk at that moment.
+        Exit(i32, String, Option<String>),
+    }
+
+    /// How the store of [`dies`] treats the write made after the panic.
+    #[derive(Clone, Copy, PartialEq)]
+    enum After {
+        Writes,
+        Fails,
+        Hangs,
+    }
+
+    /// A store whose first clock save panics, under the world lock.
+    struct Panics {
+        disk: crate::store::Saver,
+        after: After,
+        /// Dropped by the test when it is over, which frees a hung write.
+        over: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl crate::store::Store for Panics {
+        fn load(&self) -> io::Result<Option<crate::store::Snapshot>> {
+            self.disk.load()
+        }
+        fn save(&self, snapshot: &crate::store::Snapshot) -> io::Result<()> {
+            assert!(
+                snapshot.tainted,
+                "push::tests: the clock's save panics, deliberately"
+            );
+            match self.after {
+                After::Writes => self.disk.save(snapshot),
+                After::Fails => Err(io::Error::other("an invented full disk")),
+                After::Hangs => {
+                    let _ = self.over.lock().expect("over").recv();
+                    Ok(())
+                }
+            }
+        }
+        fn close(&self) {
+            self.disk.close();
+        }
+    }
+
+    /// Run a clock that dies on its first save beside a good world file, and
+    /// return what the exit hook saw. `hold` keeps the world's lock taken by
+    /// another thread, so the last copy cannot even start.
+    fn dies(name: &str, after: After, wait: Duration, hold: bool) -> (Last, String) {
+        use crate::store::Store as _;
+        let dir = std::env::temp_dir().join(format!("clock-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let file = dir.join("world.dat");
+        let side = dir.join("world.dat.tainted");
+        let _ = std::fs::remove_file(&side);
+        let mut reg = crate::service::Registry::new(crate::model::SandboxConfig::default());
+        crate::store::FileStore::new(&file)
+            .save(&reg.to_snapshot())
+            .expect("the good save");
+        let good = std::fs::read_to_string(&file).expect("the good file");
+        // Changed since: a save over the good file would show.
+        reg.deltas_mut()
+            .set_world(crate::delta::World::mint(crate::pyutil::filetime_now()));
+        let world = Arc::new(std::sync::RwLock::new(reg));
+        let (over, hung) = std::sync::mpsc::channel();
+        let store = Arc::new(Panics {
+            disk: crate::store::Saver::spawn(crate::store::FileStore::new(&file), None)
+                .expect("saver"),
+            after,
+            over: Mutex::new(hung),
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (f, s) = (file.clone(), side.clone());
+        let tx = Mutex::new(tx);
+        let exit: ExitHook = Arc::new(move |code| {
+            let _ = tx.lock().expect("tx").send(Last::Exit(
+                code,
+                std::fs::read_to_string(&f).expect("the good file"),
+                std::fs::read_to_string(&s).ok(),
+            ));
+        });
+        let end = ClockEnd {
+            wait,
+            exit: Some(exit),
+        };
+        let holder = hold.then(|| {
+            let w = Arc::clone(&world);
+            let (free, freed) = std::sync::mpsc::channel::<()>();
+            let t = std::thread::spawn(move || {
+                let _guard = w.write().unwrap_or_else(|e| e.into_inner());
+                let _ = freed.recv();
+            });
+            (free, t)
+        });
+        if hold {
+            // The clock itself cannot run while the lock is held, so its end
+            // is run as the clock's thread would.
+            let w = Arc::clone(&world);
+            std::thread::spawn(move || end.run(w, store));
+        } else {
+            spawn_world_ticker_every(
+                Arc::clone(&world),
+                Arc::new(Writers::default()),
+                1,
+                store,
+                None,
+                TICK,
+                Some(Arc::new(ClockGate::new())),
+                end,
+            )
+            .expect("spawn world ticker");
+        }
+        let last = rx.recv_timeout(Duration::from_secs(20)).expect("an exit");
+        drop(over);
+        if let Some((free, t)) = holder {
+            drop(free);
+            t.join().expect("the holder");
+        }
+        let w = world.write().unwrap_or_else(|e| e.into_inner());
+        assert!(w.tainted() || hold, "the world is marked");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+        (last, good)
+    }
+
+    /// **A clock that panics ends the process**: the world is tainted, its
+    /// last copy is whole in the side file before the exit hook runs, and the
+    /// good file is byte for byte the last good save.
+    #[test]
+    fn a_dead_clock_writes_the_world_aside_and_then_exits() {
+        let (last, good) = dies("aside", After::Writes, CLOCK_END_WAIT, false);
+        let Last::Exit(code, file, side) = last;
+        assert_eq!(code, CLOCK_DIED_EXIT);
+        assert_eq!(file, good, "the good file is the last good save");
+        let side = side.expect("the side file is there before the exit");
+        assert!(side.starts_with("eve-offline-world"), "{side:.40}");
+        assert_ne!(side, good, "and holds the world as the clock left it");
+    }
+
+    /// The exit does not depend on that write: one that fails, one that never
+    /// returns, and a world lock nobody gives back all end in the same exit.
+    #[test]
+    fn a_dead_clock_exits_when_the_last_write_cannot_be_made() {
+        let short = Duration::from_millis(200);
+        for (name, after, wait, hold) in [
+            ("fails", After::Fails, CLOCK_END_WAIT, false),
+            ("hangs", After::Hangs, short, false),
+            ("held", After::Writes, short, true),
+        ] {
+            let (last, good) = dies(name, after, wait, hold);
+            assert_eq!(last, Last::Exit(CLOCK_DIED_EXIT, good, None), "{name}");
+        }
+    }
+
     use eve_proto::try_split_frame;
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};

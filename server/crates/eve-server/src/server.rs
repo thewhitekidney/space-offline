@@ -383,6 +383,10 @@ pub struct Config {
     /// `--status FILE`: the operator's TSV of live systems, rewritten every
     /// health report (`crate::live_status`, CP15). `None` writes none.
     pub status_file: Option<PathBuf>,
+    /// What ends the process if the world clock dies (`push::ExitHook`):
+    /// `eve-server` sets `std::process::exit`. `None`, a test's or an
+    /// in-process host's, only logs it.
+    pub clock_exit: Option<fn(i32)>,
     /// `--stop-file PATH` (lane shutdown): the clock polls it, and its
     /// appearance stops the server cleanly -- `run` returns, and the binary
     /// hangs up, flushes the world and exits 0 (`crate::shutdown`). `None`
@@ -509,6 +513,7 @@ impl Config {
             coalesce_destiny: false,
             conn_stack_mib: None,
             status_file: None,
+            clock_exit: None,
             stop_file: None,
             chat: None,
             gateway: None,
@@ -991,6 +996,9 @@ impl Server {
             Arc::clone(&store),
             config.status_file.clone(),
             gate.clone(),
+            config
+                .clock_exit
+                .map(|exit| Arc::new(exit) as crate::push::ExitHook),
         )?;
         Ok(Server {
             listeners,
