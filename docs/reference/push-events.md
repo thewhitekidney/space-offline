@@ -1,6 +1,8 @@
 <!-- Provenance: produced by a read-only research lane on 2026-10-19 from this
      client's bytecode (V24.01, 3619879; `findings/push-events.tsv` re-anchored on 3662168 on
-     2026-10-31, issue #19: 3,177 rows both, 14 rows moved) with tools/pyc27.py. No Rust was
+     2026-10-31, issue #19: 3,177 rows both, 14 rows moved; and on 3857798 on 2026-12-22:
+     3,233 rows) with
+     tools/pyc27.py. No Rust was
      written, no server code changed, nothing was run against a client. The
      [V]/[I] marks are the house convention: [V] read from bytecode, [I]
      inferred and unsettled. The companion artifact is
@@ -194,7 +196,10 @@ dispatch discipline adds:
 | …`discard` (never loaded) | 1,518 (35%) |
 | handlers where the stack desynchronised | 107 (3.4%), flagged per row |
 
-Risk tallies over the 3,177 rows: `raises-on-shape` 695, `session-change-path`
+On build 3857798 the table has **3,233** rows (3,204 handlers, 1,316 declared
+events); the counts above and below are 3662168's.
+
+Risk tallies over 3662168's 3,177 rows: `raises-on-shape` 695, `session-change-path`
 287, `do-sync-blocktrap` 134, `native-touch` 100, `strict-arity` 16,
 `reentrant-call` 11, `raise-stmt` 8, `lock` 8, **`native-payload` 7**,
 **`dbrow` 1**, and 2,282 with nothing.

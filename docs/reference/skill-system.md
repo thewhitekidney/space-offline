@@ -44,7 +44,7 @@ not a feature of it.**
 | `flagSkill` | **7** | `inventorycommon/const.py:118` |
 | `flagSkillInTraining` | **61** | `inventorycommon/const.py:152` |
 | `categorySkill` | **16** | `inventorycommon/const.py:357` |
-| `groupFakeSkills` | 505 | `inventorycommon/const.py:1237` |
+| `groupFakeSkills` | 505 | `inventorycommon/const.py:1240` |
 | `attributeSkillLevel` | **280** | `dogma/const.py:984` |
 | `attributeSkillPoints` | **276** | `dogma/const.py:985` |
 | `attributeSkillTimeConstant` ("rank") | **275** | `dogma/const.py:987` |
@@ -669,7 +669,7 @@ because getting it wrong loses the push with no error anywhere.
 
 ## 7. The pushes
 
-Cross-referenced against `findings/push-events.tsv` (3,177 handlers). `decl` is
+Cross-referenced against `findings/push-events.tsv` (3,233 rows). `decl` is
 that file's count of declaring handlers; `local_emitters=0` means the only way
 the event ever fires is a server push.
 

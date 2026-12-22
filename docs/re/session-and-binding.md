@@ -10,7 +10,7 @@
 
 # Session and binding, from the client's side
 
-Client build V24.01 (reference 3662168 since 2026-10-31, issue #19; read on 3619879 and re-checked by `scan_session_keys`: 44 keys, only the `role` read count moved, 368 to 369). Companion files: `findings/session-keys.tsv`
+Client build V24.01 (reference 3662168 since 2026-10-31, issue #19; read on 3619879 and re-checked by `scan_session_keys`: 44 keys, only the `role` read count moved, 368 to 369; re-checked on 3857798 on 2026-12-22: the same 44 keys, nine read counts and 17 citation cells moved). Companion files: `findings/session-keys.tsv`
 (one row per session key), `docs/reference/session-roles.md` (the role mask, still
 correct and not restated here), `docs/reference/bound-objects.md` (the bind mechanism
 and the method inventory, likewise), `docs/reference/world-state.md` §4–5 (the lock
@@ -33,7 +33,7 @@ The three facts that settle it:
 1. **A `CallRsp` never touches the session lock.** `machoNet.HandleMessage`
    routes a `__responsetypes__` packet (command 7) straight to the waiting
    tasklet: `self.calls[theMessage.destination.callID][0].send(theMessage)`
-   (`carbon/common/script/net/machoNet.py:5113-5117`). It does **not** go
+   (`carbon/common/script/net/machoNet.py:5108-5112`). It does **not** go
    through `srcTransport.SessionCall` / `SessionNotification`, which are the
    only two callers of `MachoCallOrNotification.__enter__` →
    `LockSession`. **[V]**
@@ -41,16 +41,16 @@ The three facts that settle it:
    handler chain inline.** `LockSession` takes `WRLock` when
    `packet.command in self.__sessioninitorchangenotification__` (16 and 18)
    and `RDLock` for everything else
-   (`carbon/common/script/net/machoNetTransport.py:833-845`). The lock is a
+   (`carbon/common/script/net/machoNetTransport.py:843-855`). The lock is a
    real `uthread.RWLock`, installed on the session by
    `_AssociateWithSession` the first time a packet is associated with it
-   (`machoNetTransport.py:949`).
+   (`machoNetTransport.py:959`).
 3. **The version-based ordering mechanism that exists in this code is
    unreachable from the wire.** `LockSession` will sleep 500 ms in a loop
    `while packet.sessionVersion > sess.version`
-   (`machoNetTransport.py:816-829`) — but `sessionVersion` is set as a packet
+   (`machoNetTransport.py:826-839`) — but `sessionVersion` is set as a packet
    *attribute* only by `machoNet.TransportReader` inside its
-   `macho.mode == 'proxy'` branch (`machoNet.py:4890`, `:4920`), and
+   `macho.mode == 'proxy'` branch (`machoNet.py:4885`, `:4915`), and
    `MachoPacket.__setstate__` sets only the 14 state fields and the
    `__machodesc__['params']` names, so a packet that arrived over a socket
    never has the attribute. `sess.version` is also set to `1` once in
@@ -147,12 +147,12 @@ right after undocking works and clicking undock twice does not. **[V]**
 - **`sid` is cosmetic.** No client code path assigns `session.sid` from a
   packet; `base.CreateSession(packet.sid, …)` is reached only on the
   server/proxy side of `_AssociateWithSession`. The client keeps the sid it
-  generated at boot. **[V]** (`machoNetTransport.py:921-922`,
+  generated at boot. **[V]** (`machoNetTransport.py:931-932`,
   `basesession.py:798`.)
 - **`MachoPacket.userID` (state field 3) is a session key in disguise.**
   `_AssociateWithSession` does `sess.SetAttributes({'userid': packet.userID})`
   when it installs the session, i.e. on the first packet of the connection
-  (`machoNetTransport.py:951-953`). We send `None` there, so the key arrives
+  (`machoNetTransport.py:961-963`). We send `None` there, so the key arrives
   only via `initialstate` — fine, but **if we ever set it, it must equal
   `initialstate['userid']`**, or the 1600 guard fires and the session is
   poisoned. **[V]**
@@ -180,7 +180,7 @@ the lock, not after it.**
 
 `undock_change` sends `stationid: (station, None)` and
 `solarsystemid: (None, system)`. That is enough for
-`gameui.OnSessionChanged`'s gate (`gameui.py:555`) and enough for
+`gameui.OnSessionChanged`'s gate (`gameui.py:559`) and enough for
 `invCache._ShouldInvalidateCache` (`invCache.py:196`). But
 `character_change` already set `shipid`, and the real server's own
 `GetSessionValuesFromRowset` (`eveSessions.py:482`) treats
@@ -202,7 +202,7 @@ present as the same user to a server that will soon have one world.
 exists; then `station.GetGuests` lists the same character twice, and
 `multiLoginBlocker.Login` cannot tell the two apart. The deeper one is that
 `machoNet.GetClientSessionID()` is `(self.clientSessionID, session.userid)`
-(`machoNet.py:3634`), so **`userid` is half of the token that invalidates
+(`machoNet.py:3627`), so **`userid` is half of the token that invalidates
 every bound-object handle** — sharing it across connections means we have
 given two clients handles stamped with the same identity.
 
@@ -210,9 +210,9 @@ given two clients handles stamped with the same identity.
 
 Before connecting, `machoNet.ConnectToServer` walks `session.__persistvars__`
 and raises `UserError('DirtySession')` if **any** attribute differs from its
-default (`machoNet.py:1865-1872`). What saves us is
+default (`machoNet.py:1859-1866`). What saves us is
 `machoNetTransport.SessionClosed` → `session.ClearAttributes()`
-(`machoNetTransport.py:375`, `basesession.py:1266`), which resets every
+(`machoNetTransport.py:376`, `basesession.py:1266`), which resets every
 persistvar to its default and empties `machoObjectsByID` and
 `connectedObjects`. **Symptom if a disconnect path ever skips it** — e.g. we
 close the socket in a way that does not produce a transport-closed event —
@@ -253,7 +253,7 @@ is fine".
 ### 2.7 The first `/giveisk`-style push during a session change
 
 A command-12 notification takes the session read lock
-(`machoNetTransport.py:845`), so one that arrives while a change's handlers
+(`machoNetTransport.py:855`), so one that arrives while a change's handlers
 are running sleeps until they finish. Harmless on its own, and `docs/reference/push-path.md`
 §5 item 8 already records it. The rule it implies, and which is not yet
 anywhere in the code: **a reply that carries a session change must not also
@@ -294,14 +294,14 @@ from `i2.__primeditems__`. It does **not** include `charid`, `userid`,
 server. **[V]**
 
 **Only six keys move the game UI.** `gameui.OnSessionChanged`
-(`eve/client/script/parklife/gameui.py:550`) returns immediately unless the
+(`eve/client/script/parklife/gameui.py:554`) returns immediately unless the
 change contains one of `('userid', 'charid', 'solarsystemid', 'stationid',
-'structureid', 'shipid')` (`gameui.py:555-562`), after first returning
+'structureid', 'shipid')` (`gameui.py:559-566`), after first returning
 unless `AnythingImportantInChange` is true — which is the change's keys minus
 `('fleetid', 'wingid', 'squadid', 'fleetrole', 'languageID')`
-(`gameui.py:526-547`). Then `charid is None` → character select,
+(`gameui.py:530-551`). Then `charid is None` → character select,
 `stationid is not None` → station, `structureid` → structure, else space
-(`gameui.py:590-594`). **A change carrying only `corpid`, `allianceid` and
+(`gameui.py:594-598`). **A change carrying only `corpid`, `allianceid` and
 the `rolesAt*` family does not move the UI at all, by design.** **[V]**
 
 **Derived versus received, settled.** Two keys and only two are derived:
@@ -366,17 +366,17 @@ its own scanner and for the same reason. **[I]**
 
 `Moniker.__ResolveImpl` (`moniker.py:284`) tries, in order:
 `machoNet.GuessNodeIDFromAddress` — which is literally `return None` on a
-client (`machoNet.py:3515`) — then `LookupAddressCache`
-(`machoNet.py:3334`), then the remote `MachoResolveObject`, whose answer it
-writes back with `SetNodeOfAddress` (`machoNet.py:3299`).
+client (`machoNet.py:3508`) — then `LookupAddressCache`
+(`machoNet.py:3327`), then the remote `MachoResolveObject`, whose answer it
+writes back with `SetNodeOfAddress` (`machoNet.py:3292`).
 
 **The address cache has no TTL.** `MachoAddressCache` is a plain dict keyed
 `(service, address) → nodeID` (`carbon/common/script/net/addressCache.py`,
 `GetByServiceAddress`/`SetServiceAddress`). It is invalidated only by
 `SetNodeOfAddress(…, None)` — which `Moniker.Unresolve` (`moniker.py:331`)
-calls — by `RemoveAllForNode` / `MarkDeadNode` (`machoNet.py:3561`,
+calls — by `RemoveAllForNode` / `MarkDeadNode` (`machoNet.py:3554`,
 `HandleUnMachoDestination`), or by an explicit `ClearAddressCache()`
-(`machoNet.py:3547`). So **our node id is cached for the life of the
+(`machoNet.py:3540`). So **our node id is cached for the life of the
 process after the first resolve of each `(service, bindParams)` pair.**
 **[V]**
 
@@ -434,9 +434,9 @@ stores `max(existing, refID)` (`basesession.py:909`). **[V]**
   `MachoObjectCallWrapper.__call__` raises
   `RuntimeError('This object was acquired by a different session')` if it has
   changed (`:750`). `GetClientSessionID` is
-  `(self.clientSessionID, session.userid)` (`machoNet.py:3634`) and
+  `(self.clientSessionID, session.userid)` (`machoNet.py:3627`) and
   `clientSessionID` is incremented on **every** `ConnectToServer`
-  (`machoNet.py:1862`).
+  (`machoNet.py:1856`).
 - `sessionCheck`, per handle, enforced before every call
   (`ObjectCallGPCS.py:667`) — §2.6.
 - `DisconnectFilteredObjects(disappeared)` at `basesession.py:1620`, for
@@ -475,7 +475,7 @@ release of the *old* handle would then drop the *new* one. **[I]**
 address because a forking address closes the transport". The second half is
 exactly right; the first half is stronger than the code requires.
 
-`machoNet.HandleMessage` (`machoNet.py:5053-5058`): **[V]**
+`machoNet.HandleMessage` (`machoNet.py:5048-5053`): **[V]**
 
 The check, by branch:
 
@@ -487,7 +487,7 @@ The check, by branch:
   a forking one".
 
 with `__aorb__ = (const.ADDRESS_TYPE_ANY, const.ADDRESS_TYPE_BROADCAST)`
-(`machoNet.py:5015`) and `__borc__ = (BROADCAST, CLIENT)` (`:5014`). The four
+(`machoNet.py:5010`) and `__borc__ = (BROADCAST, CLIENT)` (`:5009`). The four
 address types are `NODE = 1`, `CLIENT = 2`, `BROADCAST = 4`, `ANY = 8`
 (`carbon/common/lib/const.py:376-379`).
 
@@ -498,7 +498,7 @@ stay — it is what the real proxy uses — but the *reason* to keep it is not
 that NODE is required; it is that NODE is what makes `oob['sn']` sequencing
 work if we ever use it (`WaitForSequenceNumber` only consults its sequencer
 when `address.addressType == ADDRESS_TYPE_NODE and address.nodeID`,
-`machoNet.py:3036`) and it is what the client's own object-id parser
+`machoNet.py:3029`) and it is what the client's own object-id parser
 expects to see on the other side of a reference. **The practical correction
 to `docs/reference/push-path.md` is one word: "must not be a forking address" rather than
 "must be a Node address".**
@@ -508,7 +508,7 @@ What each kind means to the client:
 | type | meaning | where it appears from us |
 | --- | --- | --- |
 | `NODE = 1` | one node, `(1, nodeID, service, callID)` | the source of everything we send; the destination of every bound-object call the client makes |
-| `CLIENT = 2` | one client | the destination of our session packets and pushes. Never read back into the session: `_AssociateWithSession` takes the `mode == 'client'` branch with `nodeID = 0` unconditionally (`machoNetTransport.py:874`) |
+| `CLIENT = 2` | one client | the destination of our session packets and pushes. Never read back into the session: `_AssociateWithSession` takes the `mode == 'client'` branch with `nodeID = 0` unconditionally (`machoNetTransport.py:884`) |
 | `BROADCAST = 4` | `(4, broadcastID, narrowcast, idtype)`, a fan-out | the destination of a push to a notify handler. **Illegal as a source.** A reconstructed broadcast address has no `service` attribute at all, which is what stops `SessionCall` firing a client-side `ConnectToService` as a side effect |
 | `ANY = 8` | "any node with this service" | we never emit it. **Illegal as a source** for an even command and as a destination for an odd one |
 
@@ -527,7 +527,7 @@ Four places, all **[V]**:
    `MachoAddress(clientID=…)` with `blocking = 0`, i.e. the server calling
    back into a client object gets **no response at all**.
 4. `WaitForSequenceNumber`'s sequencer map, keyed by `address.nodeID`
-   (`machoNet.py:3036`).
+   (`machoNet.py:3029`).
 
 **A multi-node answer is therefore: `MachoResolveObject` returning a
 different node id per `(service, bindParams)`, and object ids minted with
@@ -535,7 +535,7 @@ that node id in the prefix.** The client needs nothing else — it will open
 or reuse a transport per node and address each handle to its owner. The
 server-side check we do not perform is
 `ServiceCallGPCS.CallUp`'s `WrongMachoNode(nodeID)`
-(`ServiceCallGPCS.py:97`), which the client's `ResolveGPCS.CallUp`
+(`ServiceCallGPCS.py:99`), which the client's `ResolveGPCS.CallUp`
 (`ResolveGPCS.py:26`) exempts `MachoBindObject` from. Since we answer as one
 node, `dispatch.rs`'s note that the question cannot arise is correct — and
 the five places `node_id` must agree
@@ -551,14 +551,14 @@ Reported, not edited.
 1. **`docs/reference/push-path.md` §2.4** and its proposed test
    `a_notification_source_is_not_a_forking_address`: the prose says the source
    "must be a Node address"; the code says it must not be ANY or BROADCAST
-   (`machoNet.py:5053-5058`). The test name is right and the prose is
+   (`machoNet.py:5048-5053`). The test name is right and the prose is
    stronger than the check. Keep `MachoAddress::node`; fix the sentence.
 2. **`server/crates/eve-proto/src/packet.rs:73`** (a code comment, not a
    doc): *"a stray `sessionVersion` in `oob` makes the client's `LockSession`
    spin."* `sessionVersion` is never an `oob` key and never a wire field —
    `MachoPacket.__setstate__` sets only the 14 state fields plus the
    `params` names, and only `machoNet.TransportReader`'s proxy branch ever
-   sets the attribute (`machoNet.py:4890`). The key that actually matters in
+   sets the attribute (`machoNet.py:4885`). The key that actually matters in
    `oob` is **`sn`**, and the conclusion (send `None`) is right for that
    reason.
 3. **`docs/reference/bound-objects.md` §1.3** says the resolve result "is cached with
@@ -602,6 +602,6 @@ Reported, not edited.
    load-bearing.** Unchanged from `docs/reference/session-roles.md` §8 item 2; the client
    reads only `change[1]` (`SessionChangeGPCS.py:49`).
 5. **[unknown] `maxSessionTime`.** `gameui.__SessionTimeoutTimer`
-   (`gameui.py:382`) is its only consumer and I did not read it. We send
+   (`gameui.py:386`) is its only consumer and I did not read it. We send
    nothing, so the timer presumably never arms; worth 20 minutes before
    anyone sends a value.

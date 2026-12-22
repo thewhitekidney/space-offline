@@ -88,7 +88,7 @@ findings/                 tables generated from the client (TSV and text), cited
 | `docs/reference/dbrow.md` | REFERENCE | current | `blue.DBRow` packed-row layout; supersedes the DBRow gap in the archived wire-format doc. |
 | `docs/reference/object-wrapper.md` | REFERENCE | current | The object wrapper codes 0x17, 0x22, 0x23 and the 0x2D terminator. |
 | `docs/reference/push-path.md` | REFERENCE | current | The server-initiated push path (spine step D). |
-| `docs/reference/push-events.md` | REFERENCE | current | The 3,177 push handlers the client already has, and how the push-event inventory was made. |
+| `docs/reference/push-events.md` | REFERENCE | current | The 3,233 push handlers the client already has, and how the push-event inventory was made. |
 | `docs/reference/bound-objects.md` | REFERENCE | current | Bound objects: the client's second call style, and how the server mints them. |
 | `docs/reference/code-push.md` | REFERENCE | current | The two answers that hand the client executable code (CPython marshal, not our marshal). |
 | `docs/reference/session-roles.md` | REFERENCE | current | The session object and the role mask: what unlocks the dev and GM tools. |

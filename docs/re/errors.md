@@ -2,7 +2,7 @@
 
 Lane: `error-vocabulary` (churn Wave 1, cross-cutting). Park note:
 The unpublished error-vocabulary lane note.
-Catalogue: `findings/user-errors.tsv`, 4,280 rows.
+Catalogue: `findings/user-errors.tsv`, 4,291 rows on build 3857798.
 
 Claims are marked **[V]** (read from the client's bytecode, from its own data,
 or from our source) or **[I]** (inferred). `unknown` is used where it is
@@ -37,11 +37,11 @@ ErrorResponse(originalCommand=CallReq, code=2, payload=(<pickled exception>,))
 | `MACHONETERR_UNMACHOCHANNEL` | `1` | `cluster/__init__.py:121` |
 | `MACHONETERR_WRAPPEDEXCEPTION` | **`2`** | `cluster/__init__.py:122` |
 | server side builds it | `packet.ErrorResponse(MACHONETERR_WRAPPEDEXCEPTION, (machobase.DumpsSanitized(e),))` | `ExceptionWrapperGPCS.py:63` (in `CallUp`, `:52`) |
-| client turns the code into an exception | `raise MachoWrappedException(retval.payload)` | `machoNet.py:4313` (in `_BlockingCall`, `:3518`) |
+| client turns the code into an exception | `raise MachoWrappedException(retval.payload)` | `machoNet.py:4308` (in `_BlockingCall`, `:3511`) |
 | client unwraps and re-raises it | `newException = machobase.LoadsSanitized(e.payload[0]); raise newException` | `ExceptionWrapperGPCS.py:178` (in `CallDown`, `:128`) |
 
 `LoadsSanitized` is `blue.marshal.Load(what, SanitizedParseObjectID)`
-(`machobase.py:57`), i.e. the **ordinary marshal reader with the ordinary
+(`machobase.py:59`), i.e. the **ordinary marshal reader with the ordinary
 `globalsWhitelist`**. There is no second, narrower whitelist for exceptions.
 **[V]**
 
@@ -97,8 +97,8 @@ Four things make this exact and not a choice:
    (`dialog_handler.py:54`). `PyValue::Bytes` is the safe choice and is what
    `user_error` emits. **[V]**
 
-`DumpsSanitized` (`machobase.py:53`) passes `SanitizedGetObjectID`
-(`machobase.py:41`) as the writer's object-id callback, which returns `None`
+`DumpsSanitized` (`machobase.py:55`) passes `SanitizedGetObjectID`
+(`machobase.py:43`) as the writer's object-id callback, which returns `None`
 for anything deriving from `Exception` — so a real server marshals the
 exception as a plain object, exactly as we do. **[V]**
 
@@ -106,9 +106,9 @@ exception as a plain object, exactly as we do. **[V]**
 
 ```text
 our ErrorResponse(code=2)
-  -> machoNet._BlockingCall           raise MachoWrappedException      machoNet.py:4313
+  -> machoNet._BlockingCall           raise MachoWrappedException      machoNet.py:4308
   -> ExceptionWrapper.CallDown        LoadsSanitized -> raise          ExceptionWrapperGPCS.py:178
-  -> ServiceCallGPCS                  except (…, UserError): raise     ServiceCallGPCS.py:322
+  -> ServiceCallGPCS                  except (…, UserError): raise     ServiceCallGPCS.py:324
   -> the calling UI code              its own `except UserError`, if it has one
   -> otherwise blue.pyos.exceptionHandler                              autoexec_client_core.py:146
   -> eve_exception_handler.handle_exception                            eve_exception_handler.py:39
@@ -124,13 +124,13 @@ Three consequences worth carrying: **[V]**
 
 - **`ServiceCallGPCS` re-raises a `UserError` immediately. There is no
   transport-level retry.** Its `while 1:` loop
-  (`RemoteServiceCallWithoutTheStars`, `ServiceCallGPCS.py:230`) only re-dials
+  (`RemoteServiceCallWithoutTheStars`, `ServiceCallGPCS.py:232`) only re-dials
   for `WrongMachoNode` (`:342`). `UserError` is in the inner re-raise set at
   `:322` and the outer handler at `:353` re-raises it too. So the exception
   lands at the caller exactly where a return value would have. This is the
   fact §4 turns on.
 - **`UserError('UnMachoDestination')` and `UserError('GPSTransportClosed')`
-  have a transport side effect**: `ServiceCallGPCS.py:354-355` does
+  have a transport side effect**: `ServiceCallGPCS.py:356-357` does
   `self.services.clear()` — the client forgets which node every service lives
   on. Never emit those two keys.
 - **A key that is not in `dialogs.static` is not silent.** `GetMessage`'s
@@ -165,9 +165,9 @@ All of these resolve through the same `globalsWhitelist`, so all are
 | `eveexceptions.UserError` | `0x22`, `(cls, (msg, dict))` | **yes** — the whole vocabulary |
 | `eveexceptions.CancelSessionChange` | same, subclass of `UserError` | **yes, narrowly** — see §1.6 |
 | `exceptions.RuntimeError` | `0x22`, `(cls, (arg0, …))` | yes — a few handlers match on `args[0]`, e.g. `CharacterNotAtStation` at `invWindow.py:1868` |
-| `machoNetExceptions.WrongMachoNode` | wrapped | **no** — `ServiceCallGPCS.py:342` re-dials, unbounded |
+| `machoNetExceptions.WrongMachoNode` | wrapped | **no** — `ServiceCallGPCS.py:344` re-dials, unbounded |
 | `machoNetExceptions.UnMachoDestination` / `UnMachoChannel` | `ErrorResponse` codes 0/1, or wrapped | **no** — clears the service map |
-| `GPSExceptions.GPSTransportClosed` | wrapped; also raised by `machobase.Loads` if it is the *whole* loaded value (`machobase.py:32`) | **no** |
+| `GPSExceptions.GPSTransportClosed` | wrapped; also raised by `machobase.Loads` if it is the *whole* loaded value (`machobase.py:34`) | **no** |
 | `machoNetExceptions.ProxyRedirect`, `UberMachoException`, `MachoException` | wrapped | no — unexamined, and nothing wants them |
 | `eveexceptions.SQLError`, `ConnectionError`, `UnmarshalError`, `ServiceNotFound` | `0x22` | no |
 | `stackless_response_router.exceptions.TimeoutException` | `0x22` | no |
@@ -202,7 +202,7 @@ carrying `oob['provisional'] = (seconds, eventName, args)` does not complete
 the call: `_BlockingCall` extends its own timeout by `seconds`, scatters
 `eventName`/`args` (prefix `Process` -> `ChainEvent`, `Do` -> `SendEvent`,
 otherwise `ScatterEvent`) and **loops back to receive again**
-(`machoNet.py:4267-4275`). That is the real server's answer to a slow call. We
+(`machoNet.py:4262-4270`). That is the real server's answer to a slow call. We
 do not use it; it is the right tool for a long operation and is noted here so
 the next person does not invent a worse one.
 
@@ -217,7 +217,8 @@ If we ever rate-limit, this is the key to use.
 
 ## 2. The catalogue
 
-`findings/user-errors.tsv`, **4,280 rows**, one per key. Three readers, none of
+`findings/user-errors.tsv`, one row per key: **4,280** on the build this was read
+on (the counts below), 4,291 on 3857798. Three readers, none of
 them hand transcription; the `source` column says which contributed each row.
 
 | source tag | rows | reader |
@@ -363,7 +364,7 @@ by what the handler *does*.
 | --- | --- | --- | --- |
 | anything **except** `EffectAlreadyActive2` | `dogmaIM.SetModuleOnline` | `OnlineModule` activates `effectOnline` locally *first*, then calls us; on any other error it does `StopEffect(effectOnline, moduleID)` and re-raises — the module goes visually offline again | `clientDogmaLocation.py:857` |
 | same, softer | — | `_OnlineModuleIfApplicable` shows the dialog on a pool tasklet instead of re-raising | `clientDogmaLocation.py:771` |
-| `BookmarkFolderNoLongerThere`, `FolderAccessDenied` | `accessGroupBookmarkMgr.UpdateKnownFolderState` | `self.foldersNew.pop(folderID, None)`, `RefreshUIOnUpdate()`, then re-raise — the folder disappears from the UI | `bookmarkSvc.py:452` |
+| `BookmarkFolderNoLongerThere`, `FolderAccessDenied` | `accessGroupBookmarkMgr.UpdateKnownFolderState` | `self.foldersNew.pop(folderID, None)`, `RefreshUIOnUpdate()`, then re-raise — the folder disappears from the UI | `bookmarkSvc.py:453` |
 | `ShipNotInHangar` | `ship.Undock` | reads `dict['capsuleID']`, `MakeShipActive(capsuleID)`, re-raises; the outer `except Exception` then calls `undocking.AbortUndock()` and the station is usable again | `base.py:591` |
 | `DeniedShipChanged`, `TargetingAttemptCancelled` | target locking | the lock attempt is abandoned without a dialog | `targetMgr.py:1602`, `:1638`, `playerOwnedTargetMgr.py:104` |
 
@@ -389,7 +390,7 @@ document.** The same call site has two handlers: `except UserError` ->
 | key(s) | what the handler does | citation |
 | --- | --- | --- |
 | `CantViewShipContainer`, `CantViewShipContainerSpace` | `TreeDataFleetHangar.HasChildren` shows the dialog and returns `False` — the tree node collapses instead of the exception escaping | `treeData.py:191` |
-| `FolderAccessDenied` | `ShowBookmarkFolderInfo` swallows it, shows `CustomInfo` with a localised label, and **does not open the window** | `bookmarkSvc.py:512` |
+| `FolderAccessDenied` | `ShowBookmarkFolderInfo` swallows it, shows `CustomInfo` with a localised label, and **does not open the window** | `bookmarkSvc.py:513` |
 | `CharacterNotAtStation` (a plain `RuntimeError`, `args[0]`) | `invWindow.ConstructTree` (`:1859`) returns early — the inventory window survives, though **[I]** the tree loading wheel is left up | `invWindow.py:1868` |
 | `SystemCheck_SelectFailed_Queued` | `EnableScreen()` and swallow — the select screen becomes usable and the character stays queued | `characterSelection.py:965` |
 | `PetitionClosed` | four sites in the petition window | `petition.py:1057,1065,1097,1112` |
@@ -423,7 +424,7 @@ dict to be right or the client's bookkeeping drifts.
 | `MultipleCrateOpenAbortedDueToTidiCratesOpened`, `FailedOpeningMultiCrate` | `numCratesOpened` | `crate/controller.py:114,115,118` |
 | `FleetErrorMany` and four siblings | `notInvited` | `fleetSvc.py:642` |
 | `EffectStillActive` | `timeLeft` | `shipmodulebutton.py:1597` |
-| `AuthenticationFailure`, `AutLogonFailureTotalUsers` | `position` (login-queue position) | `machoNet.py:1950,1961` |
+| `AuthenticationFailure`, `AutLogonFailureTotalUsers` | `position` (login-queue position) | `machoNet.py:1944,1955` |
 | `AbyssError`, `PVPJumpError`, `RandomJumpError`, `VoidSpaceJumpError` | `errors` | four activation controllers |
 
 ### 3.6 Treated as success
@@ -445,7 +446,7 @@ dict to be right or the client's bookkeeping drifts.
 
 **[V]** The mechanism is §1.3's first bullet: `ServiceCallGPCS` re-raises a
 `UserError` out of the remote call rather than retrying
-(`ServiceCallGPCS.py:322`, `:353`), so the exception arrives at the caller in
+(`ServiceCallGPCS.py:324`, `:355`), so the exception arrives at the caller in
 exactly the place a value would have. At a guarded cache **the guard is the
 assignment**, and an exception means the assignment does not happen — which is
 precisely the first live-lock variant in `docs/guides/debugging-the-client.md` §4, where
@@ -520,7 +521,7 @@ docked character today.
    error in the list: the key only has to not be `EffectAlreadyActive2`.**
 2. **`accessGroupBookmarkMgr.AddFolder`** — `service/world.rs:358` ->
    `None`. `CreateBookmarkFolder` guards `if folder:`
-   (`bookmarkSvc.py:398` / call site `:399`), so the dialog closes, no folder appears, and
+   (`bookmarkSvc.py:399` / call site `:400`), so the dialog closes, no folder appears, and
    nothing is said. Already recorded as a silent lie in `docs/reference/world-state.md`.
    Send `CustomInfo {'info': …}` until folders exist.
 3. **`repackagingSvc.RepackageItems`** — unserved -> `None`. Right-click
@@ -533,9 +534,9 @@ docked character today.
    Note the census records this call site's guard as
    `if_x_is_none+try_except:UserError` — a cache *and* a handler.
 5. **`accessGroupBookmarkMgr.UpdateKnownFolderState`** — unserved -> `None`,
-   and the consumer is `UNPACK_SEQUENCE 3` (`bookmarkSvc.py:450`), so `None`
+   and the consumer is `UNPACK_SEQUENCE 3` (`bookmarkSvc.py:451`), so `None`
    is a `TypeError` today. Send `FolderAccessDenied` and the client evicts the
-   folder and refreshes cleanly (`bookmarkSvc.py:452`).
+   folder and refreshes cleanly (`bookmarkSvc.py:453`).
 6. **`contractProxy.CreateContract` / `AcceptContract` / `DeleteContract` /
    `PlaceBid` / `CompleteContract` / `FinishAuction`** — all unserved ->
    `None`, in a window that has an `except UserError` on every one of them
@@ -597,7 +598,7 @@ modal at every login.
   undocking works (the unpublished roadmap note M3). Raising there aborts it.
 - **`UnMachoDestination`, `GPSTransportClosed`** — clears the client's
   service-to-node map (§1.3).
-- **`WrongMachoNode`** — unbounded re-dial (`ServiceCallGPCS.py:342`).
+- **`WrongMachoNode`** — unbounded re-dial (`ServiceCallGPCS.py:344`).
 - **`SystemCheck_SelectFailed_Loading`** — a deliberate 10x6 s retry on the
   character-select screen (`characterSelection.py:912`).
 - **Any call behind an `is None` cache with no handler** — §4. The error is a

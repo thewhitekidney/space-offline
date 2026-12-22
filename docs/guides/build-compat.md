@@ -156,8 +156,8 @@ must stay exit 0); and once routinely when 30 days have passed since the last re
 served build differs from the pinned one. Re-pins at a new line, and the routine 30-day re-pin within a line, are standing-approved
 (maintainer decision of 2026-11-18). Any other same-line re-pin stays a maintainer decision.
 
-Done for 3662168 (issue #19) and 3670638 (issue #131); `tools/re-pin.sh`
-runs these steps. It refuses (exit 2), before it changes anything, when the registry's pinned
+Done for 3662168 (issue #19), 3670638 (issue #131), 3720952 (issue #290) and 3857798
+(issue #319); `tools/re-pin.sh` runs these steps. It refuses (exit 2), before it changes anything, when the registry's pinned
 row is not on the line that `REFERENCE_LINE` in `build.rs` names, so land the line change with
 the re-pin. The coordinator's steps, in this order:
 
@@ -169,7 +169,8 @@ the re-pin. The coordinator's steps, in this order:
    becomes `tq-<old>` and the new copy becomes `tq-offline` (renames only, never into compatdata/8500). The
    scripts' default dir stays `tq-offline`, so nothing else is edited.
 3. Prepare the new `tq-offline` copy the way the old one was.
-4. `tools/pin-client.sh --write`, then commit and land (`tools/land.sh --head`).
+4. `tools/pin-client.sh --write` (create an empty `tools/pins/<new>.sha256` first: the
+   script writes that file only when it exists, and a test holds both pin files equal), then commit and land (`tools/land.sh --head`).
 5. `out/pyc` to `out/pyc-<old>`, then extract the new `code.ccp` into `out/pyc`
    (from the stock file, so no modified constant enters a finding); `out/content` to `out/content-<old>`, then rebuild
    `out/content` with `content.py` for the new build.

@@ -405,6 +405,11 @@ defensively, for example `row.get('daysUntilCanDeliver', row.get('daysUntilCanDe
 
 ### 6.4 Behaviour diff
 
+`port-recheck.py` takes OLD as the build the citations were written at; it cannot tell. If a re-pin
+skipped `shifts.sh`, the lines are still the older build's: compare a few cited lines with OLD's code
+before applying the shifts. (The 3720952 re-pin skipped it; the 3857798 one moved the citations from
+3670638.) It also moves only the first line of `x.py:10,20` and of `x.py:10`, `:20`.
+
 When port-recheck reports `changed` on a function we cite as behaviour (a formula, a timer, a
 constant), its `recheck.md` row is the work item. The lane re-derives the behaviour from the new
 client, then updates the code, the test (invented values) and the `[V]` citation, or downgrades
