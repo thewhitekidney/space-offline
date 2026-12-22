@@ -11,10 +11,8 @@
 //! `docs/reference/world-state.md` §3 recommends SQLite eventually, and the reasoning
 //! there still holds: the wallet journal and market history are
 //! append-forever and read-by-range, and a snapshot rewrites the whole world
-//! on every save. But SQLite needs a **dependency decision** --
-//! `server/deps.allow` is empty and stays empty until the owner says
-//! otherwise -- plus an unverified claim that the distro ships a usable
-//! `librust-rusqlite-dev`. Neither is mine to decide unattended.
+//! on every save. But SQLite needs a **dependency decision**: a crate
+//! comes in only by the owner's word (`docs/reference/dependencies.md`).
 //!
 //! So: a snapshot behind a trait, which is exactly the stepping stone that
 //! document plans for. The one thing kept from the SQLite argument is
@@ -37,19 +35,17 @@
 //!
 //! # The write is off the world lock (CP52, owner decision O1)
 //!
-//! [`Saver`] wraps the [`FileStore`]: its [`Store::save`] renders the
-//! snapshot to text on the caller's thread, which holds the world lock (CPU
-//! only), and hands the text to a `world-saver` thread that writes, fsyncs
-//! and renames with **no** lock. Payload turns no longer save at all: the
-//! clock saves a dirty world every `push::SAVE_EVERY`, so **RAM may lead disk
-//! by up to `SAVE_EVERY`** and a crash loses at most that much. This is the
+//! [`Saver`] wraps the [`FileStore`]: its [`Store::save_owned`] hands the
+//! snapshot, cloned under the caller's world lock, to a `world-saver` thread
+//! that renders it to text, writes, fsyncs and renames with **no** lock.
+//! Payload turns no longer save at all: the clock saves a dirty world every
+//! `push::SAVE_EVERY`, so **RAM may lead disk by up to `SAVE_EVERY`** and a
+//! crash loses at most that much. This is the
 //! deliberate revision of `docs/reference/world-state.md` §4 rule 3, and the allocator
 //! leap on load ([`settle`], C7 §3.4) is what keeps it safe: ids handed out
 //! in the lost window are never reissued.
 //!
-//! - **The render is off the lock too (PERF-SAVE).** Under the lock the
-//!   caller only clones the world into a [`Snapshot`] and hands it over
-//!   ([`Store::save_owned`]); the saver thread renders and writes it. At the
+//! - **The render is off the lock too (PERF-SAVE).** At the
 //!   soak's size (50 characters, 3 000 killmails, a 9 MB file) the clone is
 //!   a few ms and the render about 27 ms, so the lock no longer pays for
 //!   the text. `docs/lanes/perf-save.md` has the numbers.
@@ -58,7 +54,7 @@
 //! - [`Store::close`] writes what is queued, joins the thread and releases
 //!   the lock; a save after it is dropped, not written lock-free.
 //! - Saves queued faster than the disk takes them are coalesced: only the
-//!   newest text is written.
+//!   newest snapshot is written.
 //!
 //! # `world` and `delta`: generated content is never stored
 //!

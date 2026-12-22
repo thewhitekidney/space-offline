@@ -17,32 +17,17 @@
 //!   out over. It is **not** a session table: it answers *where do I write*, not
 //!   *who is online*. The session table is spine step C and a different thing
 //!   with different semantics; conflating them now would make step C a rewrite.
-//! - [`spawn_writers`] is the one clock -- one for the process, not one per
-//!   connection, because the simulation clock is world state (§1.4).
+//! - [`spawn_writers`] starts the writer pool -- one for the process, not one
+//!   thread per connection; each thread owns a share of the connections.
 //!
-//! **Lock order, process-wide: world > writers > wire.** Acquired in that
-//! order, never the reverse, and nothing holds more than two.
+//! **Lock order, process-wide: world > writers > wire > outbox.** Acquired in
+//! that order, never the reverse, and nothing holds more than two.
 //!
-//! **An earlier version of this paragraph named the wrong function**, and it
-//! is corrected here rather than quietly rewritten because it is exactly the
-//! sentence a future reader would have used to convince themselves the
-//! remaining risk was already handled. It said "the only code that ever holds
-//! two is the ticker, and its shape is six lines you can read in one go".
-//! Neither half is true. **Neither** ticker ever holds two: [`Writers::live`]
-//! and [`Writers::wire_for`] release the writers mutex *before* handing back
-//! an `Arc`, so the `writers -> wire` edge carries no live traffic. The code
-//! that does hold two is `dispatch::deliver_elsewhere` and
-//! `dispatch::post_session_change`, which take a wire mutex under the world
-//! write lock -- and `conn::serve` holds a wire mutex across `write_all`, so
-//! one peer with a closed TCP receive window can freeze the world for
-//! everybody for up to `conn::WRITE_TIMEOUT`. That is
-//! `docs/port-tracker.md` §26's known inversion, and it now has **two** call
-//! sites rather than the one §26.3 audited.
-//!
-//! `docs/reference/world-state.md` §4 rule 4 -- never hold a lock across a socket write
-//! -- is enforced structurally for a *dispatch arm*, which can only ask for a
-//! push via [`crate::dispatch::Reply`]. It is not enforced for the two sites
-//! above. `docs/reference/threads-and-locks.md` has the whole inventory.
+//! **Under the world lock, only queue.** [`Writers::post`] puts a frame in the
+//! connection's outbox, whose own small lock nothing does I/O under. The
+//! socket is written by the writer threads and by a connection's own thread,
+//! with no world lock held. `docs/reference/world-state.md` §4 rule 4 and
+//! `docs/reference/threads-and-locks.md` have the whole inventory.
 
 use crate::capture::{Capture, Direction};
 use crate::conn::ConnEnd;
@@ -1695,11 +1680,11 @@ pub(crate) fn session_changes_due(w: &mut crate::service::Registry) -> Vec<DueSe
 /// **[A]** five seconds (C7 §5.4, owner decision O1). Since CP52 this is the
 /// **only** periodic save: payload turns mark the world dirty and leave it
 /// here, so RAM may lead disk by up to this much and a kill loses at most
-/// that (`docs/reference/world-state.md` §4 rule 3, as revised). The save renders the
-/// snapshot under the world lock and the store (`crate::store::Saver`)
+/// that (`docs/reference/world-state.md` §4 rule 3, as revised). The save clones the
+/// world under the lock and the store (`crate::store::Saver`) renders and
 /// writes it on its own thread, through IP11's tainted and downgrade
 /// diverts. Falsified by a kill losing more than a player accepts (shorten
-/// it), or by `[turns]` `save_max` (now the render, under the lock) at a
+/// it), or by `[turns]` `save_max` (now the clone, under the lock) at a
 /// size players feel every 5 s (then the ledger log, E4).
 pub const SAVE_EVERY: Duration = Duration::from_secs(5);
 
@@ -2448,16 +2433,16 @@ fn spawn_world_ticker_every(
                     gate.as_deref(),
                     |w, ft, pending0| {
                         // **The clock's save** (V3 R5, CP52): every `save_every`,
-                        // if anything durable changed. The snapshot is rendered
-                        // under this lock; the store writes it on its saver
-                        // thread, through its own diverts. After the stages, so
-                        // it carries what they just did.
+                        // if anything durable changed. The snapshot is cloned
+                        // under this lock; the store renders and writes it on
+                        // its saver thread, through its own diverts. After the
+                        // stages, so it carries what they just did.
                         if now.saturating_duration_since(last_save) >= save_every {
                             last_save = now;
                             if w.take_dirty() {
-                                // Timed apart for `[save]` (E1): the clone and
-                                // the render here, under the lock; the saver's
-                                // write arrives with the report (below).
+                                // Timed apart for `[save]` (E1): the clone here,
+                                // under the lock; the saver's render and write
+                                // arrive with the report (below).
                                 let start = Instant::now();
                                 let snapshot = w.to_snapshot();
                                 let cloned = start.elapsed();

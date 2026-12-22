@@ -1,11 +1,9 @@
 //! The seam between framing and meaning.
 //!
 //! The listener's job stops at "here is one complete payload". What happens to
-//! that payload is a [`Dispatch`], and there are two of them for a reason: the
-//! handshake is fully specified and implementable today, while the machoNet
-//! traffic that follows it is not, because the object-wrapper type codes
-//! (`0x17`/`0x22`/`0x23`) are still unknown. Keeping those apart means the part
-//! we understand can run at full strength without pretending the rest works.
+//! that payload is a [`Dispatch`]. The real one is [`GpsSession`]: it runs the
+//! handshake, then decodes each machoNet packet, takes the world lock, calls
+//! the service (`crate::service`) and builds the reply and its pushes.
 
 use crate::handshake::{Handshake, HandshakeError};
 use crate::service::{Caller, Registry, Request, RoValue, ServiceError};
@@ -2576,7 +2574,7 @@ impl Dispatch for GpsSession {
         // dirty payload: at 50 mining bots that was most turns, and the
         // biggest single cost on the lock. Now a mutation only marks the
         // world dirty, and the clock saves it every `push::SAVE_EVERY`,
-        // rendering under the lock and writing on the saver thread
+        // cloning under the lock and rendering and writing on the saver thread
         // (`crate::store::Saver`). RAM may lead disk by up to `SAVE_EVERY`;
         // that is the decided revision of `docs/reference/world-state.md` §4 rule 3,
         // and shutdown writes the rest ([`flush_world`]).
@@ -2814,7 +2812,7 @@ impl GpsSession {
     }
 }
 
-/// **Shutdown's save** (CP52): the world's last dirty state, rendered under
+/// **Shutdown's save** (CP52): the world's last dirty state, cloned under
 /// the world lock, then [`crate::store::Store::close`], which writes it and
 /// everything queued before it and releases the world's lock file.
 ///
