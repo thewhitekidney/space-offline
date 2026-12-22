@@ -14,6 +14,7 @@
 //! match tag names the way the client writes and reads them. `xmlns` is an
 //! ordinary attribute here.
 
+use std::collections::HashSet;
 use std::fmt;
 
 /// One element: its name, attributes in document order, element children,
@@ -140,7 +141,7 @@ pub enum XmlError {
     Rejected(&'static str),
     /// Not well-formed XML.
     Malformed(String),
-    /// More buffered bytes than [`Framer::LIMIT`] without a complete stanza.
+    /// An item longer than [`Framer::LIMIT`].
     TooLarge,
 }
 
@@ -177,22 +178,107 @@ type Step<T> = Result<Option<(T, usize)>, XmlError>;
 /// An incremental stream framer: bytes in, [`Event`]s out.
 ///
 /// Feed it whatever `read` returned, then call [`Framer::next_event`] until
-/// it says `None`. Splitting the input at any byte gives the same events;
-/// the tokenizer re-reads an incomplete item from its start next time rather
-/// than keeping a half-parsed state, which at stanza sizes costs nothing and
-/// leaves no state machine to get wrong.
+/// it says `None`. Splitting the input at any byte gives the same events.
+///
+/// Each byte is looked at twice, however it arrives: once by a scan that
+/// only finds where an item (the header, a stanza, an end tag) ends, and
+/// once by the parser, which then has the whole item. The scan keeps no
+/// data and judges nothing: it also hands over early what no more bytes can
+/// make well-formed, and the parser says why.
 #[derive(Debug, Default)]
 pub struct Framer {
     buf: Vec<u8>,
+    /// Where the item being scanned starts in `buf`.
+    start: usize,
+    /// How much of it has been scanned, and to what state.
+    scanned: usize,
+    scan: Scan,
     open: bool,
 }
 
 /// Elements nested deeper than this are refused. XMPP stanzas use four.
 const MAX_DEPTH: usize = 32;
 
+/// The most attributes one tag may have. The client writes at most five.
+pub const MAX_ATTRS: usize = 64;
+
+/// Where the scan is in an item.
+#[derive(Debug, Default, Clone, Copy)]
+enum At {
+    #[default]
+    Text,
+    /// After a `<`.
+    Lt,
+    /// In a start tag; whether the last byte was `/`.
+    Tag { slash: bool },
+    /// In an attribute value, up to this quote.
+    Quote(u8),
+    /// In an end tag.
+    End,
+    /// After `<!`, and how many bytes since: two tell which kind it is.
+    Decl(u8),
+    /// In the `<?xml ...?>` before a header; whether the last byte was `?`.
+    Pi(bool),
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Scan {
+    at: At,
+    depth: usize,
+}
+
+impl Scan {
+    /// Take one byte. True when the item ends with it, or can no longer be
+    /// well-formed: time to parse. `open`: inside a stream, else before its
+    /// header.
+    fn step(&mut self, c: u8, open: bool) -> bool {
+        let (at, done) = match self.at {
+            At::Text => match c {
+                b'<' => (At::Lt, false),
+                b' ' | b'\t' | b'\r' | b'\n' => (At::Text, false),
+                _ => (At::Text, self.depth == 0),
+            },
+            At::Lt => match c {
+                b'/' => (At::End, false),
+                b'!' => (At::Decl(0), false),
+                b'?' => (At::Pi(true), open),
+                b'<' | b'>' => (At::Text, true),
+                _ => (At::Tag { slash: false }, false),
+            },
+            At::Tag { slash } => match c {
+                b'>' if slash => (At::Text, !open || self.depth == 0),
+                b'>' => {
+                    self.depth += 1;
+                    (At::Text, !open || self.depth > MAX_DEPTH)
+                }
+                b'<' => (At::Text, true),
+                _ if slash => (At::Text, true),
+                b'/' => (At::Tag { slash: true }, false),
+                b'\'' | b'"' => (At::Quote(c), false),
+                _ => (At::Tag { slash: false }, false),
+            },
+            At::Quote(q) if c == q => (At::Tag { slash: false }, false),
+            At::Quote(q) => (At::Quote(q), c == b'<'),
+            At::End => match c {
+                b'>' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    (At::Text, self.depth == 0)
+                }
+                c => (At::End, c == b'<'),
+            },
+            At::Decl(n) => (At::Decl(1), n == 1 || c == b'>'),
+            At::Pi(true) if c == b'>' => (At::Text, false),
+            At::Pi(_) => (At::Pi(c == b'?'), false),
+        };
+        self.at = at;
+        done
+    }
+}
+
 impl Framer {
-    /// The most a peer may buffer without completing a stanza. A 4096-byte
-    /// chat body escaped five-for-one still fits, with room for its envelope.
+    /// The longest item a peer may send, and so the most it can make us
+    /// hold. A 4096-byte chat body escaped five-for-one still fits, with room
+    /// for its envelope.
     pub const LIMIT: usize = 64 * 1024;
 
     pub fn new() -> Self {
@@ -200,6 +286,8 @@ impl Framer {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.buf.drain(..self.start);
+        self.start = 0;
         self.buf.extend_from_slice(bytes);
     }
 
@@ -209,6 +297,8 @@ impl Framer {
     /// and the next thing on the wire is a fresh `<?xml?>` and header.
     pub fn reset(&mut self) {
         self.open = false;
+        self.scanned = 0;
+        self.scan = Scan::default();
     }
 
     /// Whether a stream header has been read and not yet closed.
@@ -216,102 +306,124 @@ impl Framer {
         self.open
     }
 
-    pub fn next_event(&mut self) -> Result<Option<Event>, XmlError> {
-        let step = if self.open {
-            self.stanza()
-        } else {
-            self.header()
-        };
-        match step? {
-            Some((event, used)) => {
-                self.buf.drain(..used);
-                match event {
-                    Event::Open(_) => self.open = true,
-                    Event::Close => self.open = false,
-                    Event::Stanza(_) => {}
-                }
-                Ok(Some(event))
-            }
-            None if self.buf.len() > Self::LIMIT => Err(XmlError::TooLarge),
-            None => Ok(None),
-        }
+    /// Bytes held: fed and not yet part of an event. Once
+    /// [`Framer::next_event`] has said `None`, at most [`Framer::LIMIT`].
+    pub fn buffered(&self) -> usize {
+        self.buf.len() - self.start
     }
 
-    fn header(&self) -> Step<Event> {
-        let b = &self.buf;
-        let mut pos = skip_ws(b, 0);
+    pub fn next_event(&mut self) -> Result<Option<Event>, XmlError> {
+        if self.scanned == 0 {
+            // Whitespace between items is legal XMPP from a peer (it is only
+            // *our* output that must never carry any), and is not kept.
+            self.start = skip_ws(&self.buf, self.start);
+        }
+        loop {
+            let Some(&c) = self.buf.get(self.start + self.scanned) else {
+                return Ok(None);
+            };
+            if self.scanned >= Self::LIMIT {
+                return Err(XmlError::TooLarge);
+            }
+            self.scanned += 1;
+            if self.scan.step(c, self.open) {
+                break;
+            }
+        }
+        let item = &self.buf[self.start..self.start + self.scanned];
+        let step = if self.open {
+            stanza(item)
+        } else {
+            header(item)
+        };
+        // The scan stopped where nothing after it can help.
+        let (event, used) = step?.ok_or_else(|| malformed("a tag inside a tag"))?;
+        self.start += used;
+        self.scanned = 0;
+        self.scan = Scan::default();
+        match event {
+            Event::Open(_) => self.open = true,
+            Event::Close => self.open = false,
+            Event::Stanza(_) => {}
+        }
+        Ok(Some(event))
+    }
+}
+
+/// The stream header, after an optional XML declaration.
+fn header(b: &[u8]) -> Step<Event> {
+    let mut pos = skip_ws(b, 0);
+    if pos >= b.len() {
+        return Ok(None);
+    }
+    if b[pos] != b'<' {
+        return Err(malformed("text before the stream header"));
+    }
+    if pos + 1 >= b.len() {
+        return Ok(None);
+    }
+    if b[pos + 1] == b'?' {
+        let Some(end) = find(b, pos, b"?>") else {
+            return Ok(None);
+        };
+        let pi = &b[pos..end];
+        let is_decl =
+            pi.len() > 5 && &pi[..5] == b"<?xml" && matches!(pi[5], b' ' | b'\t' | b'\r' | b'\n');
+        if !is_decl {
+            return Err(XmlError::Rejected("processing instruction"));
+        }
+        pos = skip_ws(b, end + 2);
         if pos >= b.len() {
             return Ok(None);
         }
         if b[pos] != b'<' {
             return Err(malformed("text before the stream header"));
         }
-        if pos + 1 >= b.len() {
-            return Ok(None);
-        }
-        if b[pos + 1] == b'?' {
-            let Some(end) = find(b, pos, b"?>") else {
+    }
+    reject_markup_decl(b, pos)?;
+    let Some(((name, attrs, empty), next)) = start_tag(b, pos)? else {
+        return Ok(None);
+    };
+    if name != "stream:stream" {
+        return Err(malformed(format!("expected stream:stream, got {name}")));
+    }
+    if empty {
+        return Err(malformed("an empty stream:stream"));
+    }
+    Ok(Some((
+        Event::Open(Element {
+            name,
+            attrs,
+            ..Element::default()
+        }),
+        next,
+    )))
+}
+
+/// One depth-1 element, or the end of the stream.
+fn stanza(b: &[u8]) -> Step<Event> {
+    let pos = skip_ws(b, 0);
+    if pos >= b.len() {
+        return Ok(None);
+    }
+    if b[pos] != b'<' {
+        return Err(malformed("character data at stream level"));
+    }
+    if pos + 1 >= b.len() {
+        return Ok(None);
+    }
+    match b[pos + 1] {
+        b'/' => {
+            let Some((name, next)) = end_tag(b, pos)? else {
                 return Ok(None);
             };
-            let pi = &b[pos..end];
-            let is_decl = pi.len() > 5
-                && &pi[..5] == b"<?xml"
-                && matches!(pi[5], b' ' | b'\t' | b'\r' | b'\n');
-            if !is_decl {
-                return Err(XmlError::Rejected("processing instruction"));
-            }
-            pos = skip_ws(b, end + 2);
-            if pos >= b.len() {
-                return Ok(None);
+            if name == "stream:stream" {
+                Ok(Some((Event::Close, next)))
+            } else {
+                Err(malformed(format!("stray end tag {name}")))
             }
         }
-        reject_markup_decl(b, pos)?;
-        let Some(((name, attrs, empty), next)) = start_tag(b, pos)? else {
-            return Ok(None);
-        };
-        if name != "stream:stream" {
-            return Err(malformed(format!("expected stream:stream, got {name}")));
-        }
-        if empty {
-            return Err(malformed("an empty stream:stream"));
-        }
-        Ok(Some((
-            Event::Open(Element {
-                name,
-                attrs,
-                ..Element::default()
-            }),
-            next,
-        )))
-    }
-
-    fn stanza(&self) -> Step<Event> {
-        let b = &self.buf;
-        // Whitespace between a peer's stanzas is legal XMPP and we tolerate
-        // it inbound. It is only *our* output that must never carry any.
-        let pos = skip_ws(b, 0);
-        if pos >= b.len() {
-            return Ok(None);
-        }
-        if b[pos] != b'<' {
-            return Err(malformed("character data at stream level"));
-        }
-        if pos + 1 >= b.len() {
-            return Ok(None);
-        }
-        match b[pos + 1] {
-            b'/' => {
-                let Some((name, next)) = end_tag(b, pos)? else {
-                    return Ok(None);
-                };
-                if name == "stream:stream" {
-                    Ok(Some((Event::Close, next)))
-                } else {
-                    Err(malformed(format!("stray end tag {name}")))
-                }
-            }
-            _ => Ok(element(b, pos, 1)?.map(|(e, n)| (Event::Stanza(e), n))),
-        }
+        _ => Ok(element(b, pos, 1)?.map(|(e, n)| (Event::Stanza(e), n))),
     }
 }
 
@@ -388,6 +500,7 @@ fn start_tag(b: &[u8], pos: usize) -> Step<StartTag> {
         return Ok(None);
     };
     let mut attrs = Vec::new();
+    let mut names: HashSet<&[u8]> = HashSet::new();
     loop {
         p = skip_ws(b, p);
         let Some(&c) = b.get(p) else {
@@ -426,7 +539,10 @@ fn start_tag(b: &[u8], pos: usize) -> Step<StartTag> {
                 if raw.contains(&b'<') {
                     return Err(malformed(format!("'<' in attribute {key}")));
                 }
-                if attrs.iter().any(|(k, _)| *k == key) {
+                if attrs.len() >= MAX_ATTRS {
+                    return Err(malformed(format!("over {MAX_ATTRS} attributes")));
+                }
+                if !names.insert(&b[p..p + key.len()]) {
                     return Err(malformed(format!("attribute {key} given twice")));
                 }
                 attrs.push((key, decode(raw)?));
@@ -694,5 +810,73 @@ mod tests {
         assert!(matches!(f.next_event(), Ok(Some(Event::Open(_)))));
         f.feed(&vec![b'a'; Framer::LIMIT + 1]);
         assert_eq!(f.next_event(), Err(XmlError::TooLarge));
+    }
+
+    #[test]
+    fn a_tag_has_at_most_64_attributes_and_none_twice() {
+        let tag = |n: usize, last: &str| {
+            let mut t = String::from("<stream:stream><a");
+            for i in 0..n {
+                t.push_str(&format!(" k{i}='v'"));
+            }
+            t + last + "/>"
+        };
+        let second = |t: String| {
+            let mut f = Framer::new();
+            f.feed(t.as_bytes());
+            assert!(matches!(f.next_event(), Ok(Some(Event::Open(_)))));
+            f.next_event()
+        };
+        let Ok(Some(Event::Stanza(e))) = second(tag(MAX_ATTRS, "")) else {
+            panic!("the most allowed is allowed")
+        };
+        assert_eq!(e.attrs.len(), MAX_ATTRS);
+        assert_eq!(e.attrs[MAX_ATTRS - 1].0, format!("k{}", MAX_ATTRS - 1));
+        assert!(matches!(
+            second(tag(MAX_ATTRS + 1, "")),
+            Err(XmlError::Malformed(_))
+        ));
+        let Err(XmlError::Malformed(why)) = second(tag(3, " k1=''")) else {
+            panic!("a repeated attribute is refused")
+        };
+        assert!(why.contains("k1 given twice"), "{why}");
+    }
+
+    /// The work on an item is one scan and one parse, however many reads it
+    /// takes: a stanza of thousands of small elements, a byte at a time.
+    #[test]
+    fn many_small_reads_do_not_reread_the_buffer() {
+        let mut f = Framer::new();
+        f.feed(b"<stream:stream><a>");
+        assert!(matches!(f.next_event(), Ok(Some(Event::Open(_)))));
+        let started = std::time::Instant::now();
+        let children = (Framer::LIMIT - 16) / 4;
+        for _ in 0..children {
+            for b in b"<b/>" {
+                f.feed(std::slice::from_ref(b));
+                assert_eq!(f.next_event(), Ok(None));
+            }
+        }
+        f.feed(b"</a>");
+        let Ok(Some(Event::Stanza(e))) = f.next_event() else {
+            panic!("the stanza is whole")
+        };
+        assert_eq!(e.children.len(), children);
+        // Milliseconds; a parse per read would be minutes in a debug build.
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn whitespace_between_stanzas_is_not_kept() {
+        let mut f = Framer::new();
+        f.feed(b"<stream:stream>");
+        assert!(matches!(f.next_event(), Ok(Some(Event::Open(_)))));
+        for _ in 0..100 {
+            f.feed(&[b' '; 4096]);
+            assert_eq!(f.next_event(), Ok(None));
+            assert!(f.buf.len() <= 2 * 4096);
+        }
+        f.feed(b"<a/>");
+        assert_eq!(f.next_event(), Ok(Some(Event::Stanza(Element::new("a")))));
     }
 }

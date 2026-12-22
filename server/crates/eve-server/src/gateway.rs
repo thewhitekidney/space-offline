@@ -2491,24 +2491,24 @@ fn log_header_names(names: Option<&[Vec<u8>]>) {
     crate::outln!("[gateway] request header names: {}", shown.join(", "));
 }
 
-/// Who may hold a gateway connection: at most `total` at once, and at most
+/// Who may hold a connection (here, and at the chat's login): at most `total` at once, and at most
 /// `per_peer` from one address (loopback is exempt when `exempt_loopback`).
 #[derive(Clone, Copy, Debug)]
-struct Admit {
-    total: usize,
-    per_peer: usize,
-    exempt_loopback: bool,
+pub(crate) struct Admit {
+    pub(crate) total: usize,
+    pub(crate) per_peer: usize,
+    pub(crate) exempt_loopback: bool,
 }
 
 /// The connections held now, in all and per address.
 #[derive(Default)]
-struct Held {
+pub(crate) struct Held {
     total: usize,
     per_peer: HashMap<IpAddr, usize>,
 }
 
 /// One admitted connection's place in [`Held`], given back when dropped.
-struct Ticket {
+pub(crate) struct Ticket {
     held: Arc<Mutex<Held>>,
     peer: Option<IpAddr>,
 }
@@ -2529,7 +2529,7 @@ impl Drop for Ticket {
 }
 
 /// Admit a connection from `peer` under `rule`, or `None` when a cap is full.
-fn admit(held: &Arc<Mutex<Held>>, rule: Admit, peer: Option<IpAddr>) -> Option<Ticket> {
+pub(crate) fn admit(held: &Arc<Mutex<Held>>, rule: Admit, peer: Option<IpAddr>) -> Option<Ticket> {
     let peer = peer.map(crate::gateway_auth::peer_class);
     let counted = peer.filter(|p| !(rule.exempt_loopback && p.is_loopback()));
     let mut h = held.lock().unwrap_or_else(|e| e.into_inner());

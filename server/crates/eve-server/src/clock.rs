@@ -413,6 +413,12 @@ pub const SANCTIONED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "chat.rs",
+        "set_read_timeout(",
+        1,
+        "kept real: the deadline of a chat login (a client-facing socket)",
+    ),
+    (
+        "chat.rs",
         "set_write_timeout(",
         1,
         "kept real: the per-socket write budget",

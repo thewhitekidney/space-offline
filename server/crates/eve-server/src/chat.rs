@@ -44,10 +44,14 @@
 //! world says the character has gone (`[A]`, see the park note in
 //! `docs/lanes/chat.md`).
 
+use crate::gateway::{Admit, Held, Ticket, admit};
+use crate::logline::printable;
 use crate::push::{Drain, Drained, STALL_LIMIT, WRITE_BUDGET, Writers};
 use crate::service::Registry;
 use eve_xmpp::{Element, Event, Framer};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
@@ -81,6 +85,29 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// `service.rs` uses for `CHARACTER_TYPE_ID`). Read with `int()` from
 /// `eve_user_data` (§4.1).
 const CHARACTER_TYPE_ID: i64 = 1373;
+
+/// How long a connection has, from its accept, to finish the login (§2, to
+/// the presence echo). One deadline over every read, so bytes that trickle in
+/// do not move it. After the login nothing here limits silence: the client
+/// sends no keepalive (§3 rule 1), so a quiet pilot looks like a dead one.
+/// **[A]** 30 s, as `dispatch::PREAUTH_TIMEOUT`: the login is four round
+/// trips, and [`AUTH_ONLINE_POLLS`] adds 1.5 s at most. Falsified by: a real
+/// client on a slow link whose chat ends with "not logged in within".
+const LOGIN_LIMIT: Duration = Duration::from_secs(30);
+/// Connections from one address that may be at the login at once, loopback
+/// aside (the tunnel and the bots put everyone there). A logged-in one does
+/// not count. **[A]** 16: a client opens one, is through in a second and
+/// dials again 5 s after a loss. Falsified by: "refused: its address" in the
+/// log for a group behind one NAT, or for bots that dial chat over a LAN.
+const WAITING: Admit = Admit {
+    total: usize::MAX,
+    per_peer: 16,
+    exempt_loopback: true,
+};
+/// Log lines one connection gets for stanzas we have no answer for, and the
+/// characters of each.
+const UNEXPECTED_LINES: u32 = 32;
+const UNEXPECTED_CHARS: usize = 512;
 
 const NS_SASL: &str = "urn:ietf:params:xml:ns:xmpp-sasl";
 const NS_BIND: &str = "urn:ietf:params:xml:ns:xmpp-bind";
@@ -1402,6 +1429,8 @@ pub struct ChatHub {
     writers: OnceLock<Arc<Writers>>,
     /// What the world published for chat (`crate::chat_dir`): a leaf lock.
     dir: crate::chat_dir::Published,
+    /// The connections that have not logged in yet, by address ([`WAITING`]).
+    waiting: Arc<Mutex<Held>>,
 }
 
 impl std::fmt::Debug for ChatHub {
@@ -2335,6 +2364,7 @@ impl ChatHub {
             advertise: config.advertise,
             writers: OnceLock::new(),
             dir: crate::chat_dir::Published::default(),
+            waiting: Arc::default(),
         })
     }
 
@@ -2629,14 +2659,45 @@ struct Conn<'a> {
     hub: &'a ChatHub,
     phase: Phase,
     charid: Option<i64>,
+    /// Its place in [`ChatHub::waiting`], given back at [`Phase::Ready`].
+    waiting: Option<Ticket>,
+    log: LogBudget,
+}
+
+/// What one connection may still write to the log about stanzas it chose.
+struct LogBudget(Cell<u32>);
+
+impl LogBudget {
+    /// The line to print, cut and escaped; `None` once the budget is spent.
+    fn line(&self, what: fmt::Arguments<'_>) -> Option<String> {
+        let left = self.0.get().checked_sub(1)?;
+        self.0.set(left);
+        let mut line = printable(&what.to_string(), UNEXPECTED_CHARS);
+        if left == 0 {
+            line.push_str(" (the last such line for this connection)");
+        }
+        Some(line)
+    }
 }
 
 /// Serve one chat connection to its end. `pub(crate)` for the capped accept
 /// loops in `server.rs`, one per listener.
 pub(crate) fn serve(stream: TcpStream, hub: &ChatHub) {
-    let peer = stream
-        .peer_addr()
-        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+    serve_within(stream, hub, LOGIN_LIMIT, WAITING);
+}
+
+/// [`serve`] with the login's time limit and admission rule given.
+fn serve_within(stream: TcpStream, hub: &ChatHub, limit: Duration, rule: Admit) {
+    let by = crate::game_clock::clock::wall() + limit;
+    let addr = stream.peer_addr().ok();
+    let peer = addr.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let Some(ticket) = admit(&hub.waiting, rule, addr.map(|a| a.ip())) else {
+        println!(
+            "[chat] {peer} refused: its address has {} connections not logged in",
+            rule.per_peer
+        );
+        return;
+    };
     let _ = stream.set_nodelay(true);
     let Ok(write_half) = stream.try_clone() else {
         return;
@@ -2650,9 +2711,15 @@ pub(crate) fn serve(stream: TcpStream, hub: &ChatHub) {
         hub,
         phase: Phase::Header,
         charid: None,
+        waiting: Some(ticket),
+        log: LogBudget(Cell::new(UNEXPECTED_LINES)),
     };
-    let end = c.run(&stream);
-    println!("[chat] {peer} ({}) ended: {end}", c.who());
+    let end = c.run(&stream, by, limit);
+    println!(
+        "[chat] {peer} ({}) ended: {}",
+        c.who(),
+        printable(&end, UNEXPECTED_CHARS)
+    );
     if let Some(ch) = c.charid
         && c.phase == Phase::Ready
     {
@@ -2686,15 +2753,51 @@ impl Conn<'_> {
         self.tx.send(Out::Close);
     }
 
-    fn run(&mut self, stream: &TcpStream) -> String {
+    /// Log a stanza we have no answer for, within the connection's budget.
+    fn unexpected(&self, what: fmt::Arguments<'_>) {
+        if let Some(line) = self.log.line(what) {
+            println!("[chat] {line}");
+        }
+    }
+
+    /// Read and answer until the connection ends; the reason. The login must
+    /// be done `by` then (`limit` after the accept).
+    fn run(&mut self, stream: &TcpStream, by: Instant, limit: Duration) -> String {
         let mut framer = Framer::new();
         let mut buf = [0u8; 4096];
         let mut first = true;
         let mut reader = stream;
+        let mut leashed = true;
         loop {
+            if leashed {
+                let left = by.saturating_duration_since(crate::game_clock::clock::wall());
+                let wait = match self.phase {
+                    Phase::Ready => None,
+                    _ if left.is_zero() => {
+                        self.close();
+                        return format!("not logged in within {limit:?}");
+                    }
+                    _ => Some(left),
+                };
+                if let Err(e) = stream.set_read_timeout(wait) {
+                    return format!("read timeout not set: {e}");
+                }
+                leashed = wait.is_some();
+            }
             let n = match reader.read(&mut buf) {
                 Ok(0) => return "closed by peer".to_owned(),
                 Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // Out of time: said at the top.
+                Err(e)
+                    if leashed
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    continue;
+                }
                 Err(e) => return format!("read error: {e}"),
             };
             if first {
@@ -2778,6 +2881,7 @@ impl Conn<'_> {
                 self.send(&presence_echo(c));
                 self.hub.register(c, self.conn, self.tx.clone());
                 self.phase = Phase::Ready;
+                self.waiting = None;
                 println!("[chat] {c} logged in from {}", self.peer);
                 Ok(())
             }
@@ -2791,7 +2895,7 @@ impl Conn<'_> {
                 Ok(())
             }
             (phase, other) => {
-                println!("[chat] UNANSWERED in {phase:?}: {other:?}");
+                self.unexpected(format_args!("UNANSWERED in {phase:?}: {other:?}"));
                 Ok(())
             }
         }
@@ -2869,7 +2973,7 @@ impl Conn<'_> {
                                 password,
                             )
                         }
-                        None => println!("[chat] UNANSWERED join to {to}"),
+                        None => self.unexpected(format_args!("UNANSWERED join to {to}")),
                     }
                 }
                 (Some(to), Some("unavailable")) => {
@@ -2877,17 +2981,17 @@ impl Conn<'_> {
                         self.hub.lock().leave(c, &room);
                     }
                 }
-                _ => println!("[chat] UNANSWERED {c}: {e}"),
+                _ => self.unexpected(format_args!("UNANSWERED {c}: {e}")),
             },
             "message" => self.message(c, e),
             "iq" => self.iq(c, e),
-            _ => println!("[chat] UNANSWERED {c}: {e}"),
+            _ => self.unexpected(format_args!("UNANSWERED {c}: {e}")),
         }
     }
 
     fn message(&mut self, c: i64, e: &Element) {
         let Some(room) = e.attr("to").and_then(room_of) else {
-            println!("[chat] UNANSWERED {c}: {e}");
+            self.unexpected(format_args!("UNANSWERED {c}: {e}"));
             return;
         };
         let id = e.attr("id");
@@ -2897,7 +3001,7 @@ impl Conn<'_> {
                 let Some(body) = e.child("body") else {
                     // A subject (MOTD) change: the owner of a player channel.
                     let Some(subject) = e.child("subject") else {
-                        println!("[chat] UNANSWERED {c}: {e}");
+                        self.unexpected(format_args!("UNANSWERED {c}: {e}"));
                         return;
                     };
                     if !hub.set_subject(c, &room, &subject.text) {
@@ -2920,7 +3024,7 @@ impl Conn<'_> {
                     .child("x")
                     .filter(|x| x.attr("xmlns") == Some(NS_MUC_USER))
                 else {
-                    println!("[chat] UNANSWERED {c}: {e}");
+                    self.unexpected(format_args!("UNANSWERED {c}: {e}"));
                     return;
                 };
                 if let Some(inv) = x.child("invite") {
@@ -2932,10 +3036,10 @@ impl Conn<'_> {
                         hub.send(to, &decline(&room, to, c, reason));
                     }
                 } else {
-                    println!("[chat] UNANSWERED {c}: {e}");
+                    self.unexpected(format_args!("UNANSWERED {c}: {e}"));
                 }
             }
-            _ => println!("[chat] UNANSWERED {c}: {e}"),
+            _ => self.unexpected(format_args!("UNANSWERED {c}: {e}")),
         }
     }
 
@@ -3031,7 +3135,9 @@ impl Conn<'_> {
                 }
             }
             (_, NS_MUC_ADMIN | NS_MUC_OWNER | NS_EXPIRING | NS_EVE_USER_DATA) => {
-                println!("[chat] refused {c}: {kind} {ns} (moderation is out of scope)");
+                self.unexpected(format_args!(
+                    "refused {c}: {kind} {ns} (moderation is out of scope)"
+                ));
                 self.send(&iq_error(id, error_el(405, "cancel", "not-allowed")));
             }
             _ => self.unanswered_iq(e),
@@ -3157,7 +3263,7 @@ impl Conn<'_> {
         match result {
             Ok(body) => self.send(&iq_result(id, body)),
             Err(code) => {
-                println!("[chat] refused {c}: {kind} {ns} in {room} ({code})");
+                self.unexpected(format_args!("refused {c}: {kind} {ns} in {room} ({code})"));
                 let err = match code {
                     400 => error_el(400, "modify", "bad-request"),
                     404 => error_el(404, "cancel", "item-not-found"),
@@ -3173,7 +3279,7 @@ impl Conn<'_> {
 
     /// Rule 8's default: an iq we do not implement still gets an answer.
     fn unanswered_iq(&self, e: &Element) {
-        println!("[chat] UNANSWERED {} iq: {e}", self.who());
+        self.unexpected(format_args!("UNANSWERED {} iq: {e}", self.who()));
         let id = e.attr("id").unwrap_or_default();
         self.send(&iq_error(
             id,
@@ -5298,5 +5404,124 @@ mod tests {
             (t1 - t0) as f64 / N as f64,
             r1 - r0
         );
+    }
+
+    // ---- limits before the login is done ---------------------------------
+
+    /// [`world`] whose connections have `limit` for the login, under `rule`.
+    fn world_within(limit: Duration, rule: Admit) -> World {
+        let mut w = world();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        w.addr = listener.local_addr().unwrap();
+        let hub = Arc::clone(&w.hub);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let hub = Arc::clone(&hub);
+                std::thread::spawn(move || serve_within(stream, &hub, limit, rule));
+            }
+        });
+        w
+    }
+
+    /// Whether the server closes `s` within ten seconds; `each` runs between
+    /// the reads, 20 ms apart.
+    fn closes(s: &mut TcpStream, mut each: impl FnMut(&mut TcpStream)) -> bool {
+        s.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let start = Instant::now();
+        let mut buf = [0u8; 4096];
+        while start.elapsed() < Duration::from_secs(10) {
+            match s.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return true,
+                Err(_) => each(s),
+            }
+        }
+        false
+    }
+
+    const HEADER: &[u8] = b"<?xml version='1.0'?><stream:stream to='eveoffline' version='1.0'>";
+
+    #[test]
+    fn a_login_that_trickles_in_ends_at_one_deadline() {
+        let limit = Duration::from_millis(500);
+        let w = world_within(limit, WAITING);
+        // Silent; a byte at a time; and stanzas that are answered.
+        let mut silent = TcpStream::connect(w.addr).unwrap();
+        assert!(closes(&mut silent, |_| {}));
+        let mut slow = TcpStream::connect(w.addr).unwrap();
+        slow.write_all(b"<stream:stream a='").unwrap();
+        let start = Instant::now();
+        assert!(closes(&mut slow, |s| {
+            let _ = s.write_all(b"x");
+        }));
+        assert!(start.elapsed() >= limit / 2);
+        let mut busy = TcpStream::connect(w.addr).unwrap();
+        busy.write_all(HEADER).unwrap();
+        assert!(closes(&mut busy, |s| {
+            let _ = s.write_all(b"<iq id='1' type='get'/>");
+        }));
+    }
+
+    #[test]
+    fn a_logged_in_connection_may_be_silent_past_the_login_limit() {
+        let limit = Duration::from_millis(500);
+        let w = world_within(limit, WAITING);
+        let mut a = w.joined(A, &local(SYS1));
+        std::thread::sleep(limit * 2);
+        let id = a.iq("get", None, "<query xmlns='invented'/>").unwrap();
+        a.wait_for(|e| e.attr("id") == Some(id.as_str())).unwrap();
+    }
+
+    #[test]
+    fn an_address_has_a_cap_on_connections_not_logged_in() {
+        let rule = Admit {
+            per_peer: 2,
+            exempt_loopback: false,
+            ..WAITING
+        };
+        let w = world_within(Duration::from_secs(20), rule);
+        let greeted = || {
+            let mut s = TcpStream::connect(w.addr).unwrap();
+            let _ = s.write_all(HEADER);
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut b = [0u8; 16];
+            matches!(s.read(&mut b), Ok(n) if n > 0).then_some(s)
+        };
+        // Logged-in connections do not count.
+        let _in: Vec<_> = [A, B, C].map(|c| w.login(c)).into();
+        let first = greeted().expect("first");
+        let _second = greeted().expect("second");
+        assert!(greeted().is_none(), "a third is closed unread");
+        drop(first);
+        let start = Instant::now();
+        while greeted().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never freed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Loopback has no cap under the rule the server uses.
+        let w = world();
+        let _waiting: Vec<_> = (0..WAITING.per_peer * 2)
+            .map(|_| TcpStream::connect(w.addr).unwrap())
+            .collect();
+        w.login(A);
+    }
+
+    #[test]
+    fn unexpected_stanzas_get_short_lines_and_not_many() {
+        let log = LogBudget(Cell::new(UNEXPECTED_LINES));
+        let e = Element::new("a").with_text("x\n[forged] ".repeat(5_000));
+        let lines: Vec<String> = (0..1_000)
+            .filter_map(|_| log.line(format_args!("UNANSWERED {e}")))
+            .collect();
+        assert_eq!(lines.len(), UNEXPECTED_LINES as usize);
+        for l in &lines {
+            assert!(
+                !l.contains('\n') && l.starts_with("UNANSWERED <a>x\\n"),
+                "{l}"
+            );
+            assert!(l.len() < 2 * UNEXPECTED_CHARS, "{}", l.len());
+        }
+        assert!(lines[lines.len() - 1].contains("the last such line"));
     }
 }
