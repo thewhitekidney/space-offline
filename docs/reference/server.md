@@ -13,26 +13,23 @@ Contents: 1 What works, 2 What does not, 3 The handshake, 4 `signedFunc`,
 
 ## 1. What works
 
-A `std`-only TCP listener that accepts a connection from the real EVE client
+A TCP listener that accepts a connection from the real EVE client
 and runs the **complete GPS low-level version check and authentication
 handshake** — the ten payloads H1..H10 of the unpublished login-path note §4 — then logs
 everything that follows.
 
-No external crates — including the DEFLATE decompressor. The client compresses
-payloads once they grow past a few hundred bytes, so inflating them is not
-optional, and `eve-inflate` implements RFC 1950/1951 directly: a closed,
-fully specified format with a published test surface, about three hundred
-lines, no `unsafe`, pinned against vectors from the reference implementation
-and against the first real client's own compressed frame.
+The client compresses payloads once they grow past a few hundred bytes, so
+inflating them is not optional. `eve-inflate` does it: RFC 1950/1951, partly
+transcribed from zlib's `puff` (`NOTICE`), no `unsafe`, pinned against vectors
+from the reference implementation and against the first real client's own
+compressed frame.
 
-`std::net` and one thread per connection. For one player,
-or ten, that is not a compromise: an async runtime would pull in a large
-dependency tree -- dozens of packages resolved from a registry, by authors
-nobody here has read -- in exchange for concurrency we will never need. The
-premise is **not** that we only ship our own code; it is that we keep the
-supply-chain surface at zero. Vendored source we have read does not count
-against it. `tools/check_deps.py` enforces
-the empty allowlist.
+`std::net` and one thread per connection, with no async runtime. A thread that
+waits for its player holds no lock, and a server full of bots runs this way too
+([architecture.md](architecture.md) has the whole picture). The server uses one
+outside crate, `getrandom`, and what it pulls in: crates come in only through
+`server/deps.allow`, by owner decision ([dependencies.md](dependencies.md)), and
+`tools/check_deps.py` enforces the list.
 
 The layers, bottom up, each already covered by its own document:
 

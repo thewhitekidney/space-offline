@@ -38,8 +38,9 @@ rest of this page is the precise version.
    +----------------------------------------------------------+
         ^                                    |
         |                                    v
-   WRITE CLOCK, every 250 ms:           the real EVE client
-   empty every queue
+   WRITER THREADS, every 250 ms:        the real EVE client
+   empty every queue (each has
+   its own share of the players)
 
    lock order, outermost first:  world > writers > wire > outbox  (§0)
 ```
@@ -52,7 +53,7 @@ flowchart TB
   WORLD[("THE WORLD<br/>one copy, one lock")]
   WC["WORLD CLOCK<br/>every 250 ms"]
   WIRE["WIRE: one per connection<br/>that socket + its outbox, a queue with its own lock"]
-  PT["WRITE CLOCK<br/>every 250 ms"]
+  PT["WRITER THREADS<br/>every 250 ms, each with its share of the connections"]
   CLIENT(["the real EVE client"])
 
   CONN -->|"take the world, change it, let go"| WORLD
@@ -81,20 +82,20 @@ the thread takes the world, changes it, lets go, and answers.
 
 > Where that stops being simple: "takes the world, lets go" is one whole
 > request, not a moment. The lock is taken once at the top of the turn and held
-> through every handler *and* through the save to disk, so one player's save
-> blocks every other player's turn for the length of an fsync. That is
-> deliberate, and §8.2 is the argument for it.
+> through every handler. It is **not** held for the save: a turn only marks the
+> world dirty, and a thread of its own writes the file (§8.2). Some calls that
+> only read take the lock shared, so they can run side by side (§4, read turns).
 
-**3. There are two clocks, and they are background threads.** Both wake every
-250 ms, for ever; neither has any path that could stop it, and process exit is
-what ends them (§2.3, §2.4).
+**3. There are two kinds of clock, and they are background threads.** Both wake
+every 250 ms, for ever; neither has any path that could stop it, and process
+exit is what ends them (§2.3, §2.4).
 
-- the **write clock** (`push-ticker`, §2.3) empties the queues — it is the thing
-  that actually puts bytes on sockets on everybody else's behalf. Its whole
-  safety argument rests on it taking no lock but one connection's wire, so work
-  that needs the world does not belong in it.
+- the **writer threads** (`push-writer-K`, §2.3) empty the queues — they are what
+  actually puts bytes on sockets on everybody else's behalf. Their whole
+  safety argument rests on taking no lock but one connection's wire, so work
+  that needs the world does not belong in them.
 - the **world clock** (`world-ticker`, §2.4) lets the world act when nobody has
-  said anything — a ship arriving from warp is the one live example (§5).
+  said anything: a ship arriving from warp, combat, mining, NPCs (§5).
   Without it the server could only ever *reply*, and a universe that only
   replies is not a universe.
 
@@ -168,7 +169,8 @@ It was written by reading the code, not the other documents, and the audit in
   replaced it;
 - **no live defect in the lock design that this audit knows of.** §12 has the
   measured numbers (V3): at 100 bots the world lock is about 4% occupied, and
-  its tail was one call, which RIDX has since cut by a factor of three.
+  its tail was one call, which RIDX has since cut by a factor of three. Those
+  numbers are old; §12 says so.
 
 **This page has drifted from the tree twice, and both times it was the §10
 failure mode landing inside §10.** First, the audit was committed together
@@ -185,8 +187,14 @@ world) and CP15 (`756ab56`: the clock saves every 30 s and taints too; tick
 health times wait apart from hold). Current as of `dispatch.rs` 2159 lines,
 `push.rs` 1397, `server.rs` 1315, `conn.rs` 238, `chat.rs` 2103. Paths are under
 `server/crates/eve-server/src/` unless they say otherwise. **Every `file:line`
-below was re-checked at that commit.** Line numbers rot: if one does not land
-on the thing its sentence names, grep for the name and fix the number here.
+below is from that commit, and the files have grown a lot since: grep for the
+name in the sentence, not for the line.**
+
+Corrected 2026-12-22 for what changed after that refresh: the writer pool
+(§2.3), the clock's slices and its gate (§2.4), the save off the lock (§8.2),
+read turns (§3, §4), and the threads §2 did not list. §10 (the audit) and §12
+(the measurements) are kept as the history they are, and still say
+`push-ticker`, the one writer thread of that time.
 
 ---
 
@@ -231,8 +239,8 @@ has itself gone stale since the outbox split; see the stale list in §10.
 ```
  =============================  ONE eve-server PROCESS  =============================
 
-   main + accept-N                                   push-ticker     world-ticker
-   Server::run: one accept                           push.rs:589     push.rs:719
+   main + accept-N                                   push-writer-K   world-ticker
+   Server::run: one accept                           (a pool)        (one)
    thread per listener                               sleep 250 ms    250 ms deadline
         |                                            forever         forever
         | (A)                                             |               |
@@ -289,7 +297,7 @@ has itself gone stale since the outbox split; see the stale list in §10.
   |   closed    bool                         |
   |   outbox    a handle to the box above    |
   |   poison: REFUSE on the conn thread,     |
-  |           SKIP on push-ticker            |
+  |           SKIP on push-writer-K          |
   +------------------------------------------+
                     |
                     | write_all(): one framed buffer per frame, with the
@@ -303,7 +311,8 @@ has itself gone stale since the outbox split; see the stale list in §10.
                    the listener's cap the stream is closed instead
  (B) a lock        world.write(), ONE acquisition for the whole payload turn,
                    AFTER the payload is decoded with no lock held, and held
-                   across the arms, the push drain and the fsync
+                   across the arms and the push drain. A read turn takes
+                   world.read() instead (§4)
  (C) an enqueue    a frame for SOMEBODY ELSE: Writers::post(client_id, due,
                    frame) -- the writers mutex to find the row, released,
                    then the outbox lock. Still under the world lock, and
@@ -311,8 +320,9 @@ has itself gone stale since the outbox split; see the stale list in §10.
                    lock the WIRE, which was finding F2.)
  (D) a lock        live(): every live wire, dead slots swept, strong handles
                    dropped before the next sleep
- (E) a lock        world.write(): the clock stages, take_due(now), resolve
-                   each audience to client ids, THEN drop the guard
+ (E) a lock        world.write(), once per slice of the clock stages; the last
+                   slice also does take_due(now) and resolves each audience to
+                   client ids, THEN drops the guard
  (F) an enqueue    Writers::post(client_id, now, frame), with NO world lock
                    held, and no wire lock either (this was finding F3)
  (G) a lock        try_lock + flush_due(now) -- SKIP, never wait
@@ -330,7 +340,7 @@ flowchart TB
   subgraph threads["Threads"]
     MAIN["main + accept-N<br/>Server::run<br/>one accept thread per listener"]
     CONN["conn-N (one per connection)<br/>server::serve_one -> conn::serve<br/>blocks in read() up to 600 s"]
-    PT["push-ticker<br/>push.rs:589<br/>sleep 250 ms, forever"]
+    PT["push-writer-K (a pool)<br/>each owns a share of the connections<br/>250 ms, forever"]
     WT["world-ticker<br/>push.rs:719<br/>250 ms deadline, forever"]
   end
 
@@ -338,7 +348,7 @@ flowchart TB
     WORLD["WORLD: Arc&lt;RwLock&lt;Registry&gt;&gt;<br/>pending (payload turn)<br/>scheduled (the clock)<br/>sessions / items / roster<br/>last_destiny_stamp, tainted<br/>poison: recover (+ taint on the payload turn and the clock)"]
     WRITERS["WRITERS: Arc&lt;Writers&gt;<br/>Mutex&lt;Vec&lt;Row&gt;&gt;: client_id, Weak&lt;Wire&gt;, Arc&lt;Outbox&gt;<br/>poison: recover"]
     OUTBOX["OUTBOX (one per connection): Arc&lt;Mutex&lt;Outbox&gt;&gt;<br/>queue + closed<br/>no I/O under it; poison: skip"]
-    WIRE["WIRE (one per connection): Arc&lt;Mutex&lt;Wire&gt;&gt;<br/>stream + capture + closed<br/>poison: refuse on conn thread, skip on push-ticker"]
+    WIRE["WIRE (one per connection): Arc&lt;Mutex&lt;Wire&gt;&gt;<br/>stream + capture + closed<br/>poison: refuse on conn thread, skip on push-writer-K"]
   end
 
   CLIENT(["the real EVE client"])
@@ -348,7 +358,7 @@ flowchart TB
   CONN -->|"Writers::post: find the row, release"| WRITERS
   WRITERS -->|"then lock only the outbox: an enqueue, still under the world lock, no I/O"| OUTBOX
   CONN -->|"send_all(): the reply + its zero-delay pushes, one flush"| WIRE
-  WT -->|"world.write(): stages + take_due + resolve audience, then drop the guard"| WORLD
+  WT -->|"world.write(), a slice at a time: stages, then take_due + resolve audience, then drop the guard"| WORLD
   WT -->|"Writers::post, no world lock held"| WRITERS
   PT -->|"live(): lock acquisition, strong handles dropped each iteration"| WRITERS
   PT -->|"try_lock + flush_due(now): skip if busy"| WIRE
@@ -362,17 +372,23 @@ flowchart TB
 
 ## 2. Every thread in the process
 
-Six kinds on the game path and four more for chat, and **none of the
-long-lived ones ends on purpose.** Process exit is what ends them.
+The game path, chat, and the helpers around them. The clocks and the accept
+loops do not end on purpose: process exit is what ends them. A connection's
+thread ends with its connection.
 
 | thread | spawned at | how many |
 |---|---|---|
 | `main` (accepting on the first listener) | the caller of `Server::run` | one |
 | `accept-{i}` | `server.rs:648-650` | one per further listener |
 | `conn-{ordinal}` | `server.rs:678-686` | one per live game connection |
-| `push-ticker` | `push.rs:590-591` | one |
+| `push-writer-{K}` | `push::spawn_writers` | a pool: `--writers N`, by default a quarter of the cores, 1 to 8 |
 | `world-ticker` | `push.rs:739-740` | one |
 | `world-saver` | `store::Saver::spawn` | one, with `--world`; ends at `Server` drop (CP52) |
+| `ledger-writer` | `ledger::Log::spawn` | one, when the ledger log is attached; appends the daily ledger files |
+| `log-writer` | `logline.rs` | one, unless `--log-sync`; prints the server's log lines so no caller waits on the terminal |
+| `gateway-accept`, `gateway-conn`, `gateway-write` | `gateway.rs` | with `--gateway`: one accept thread per address, two threads per connection |
+| `admin-web`, `admin-conn`, `admin-relay` | `admin_web.rs`, `admin_actions.rs` | with `--admin`: the page's listener, one thread per request connection, one per relayed action |
+| `images`, `images-conn` | `images.rs` | with `--image-server`: the portrait listener and one thread per connection |
 | `chat-reconcile` | `server.rs:543-550` | one, when chat is on |
 | `chat-accept` | `server.rs:757-758` | one per chat listener |
 | `chat-conn` | `server.rs:773-774` | one per chat connection |
@@ -443,11 +459,13 @@ players saw online (V2 F3). Explicit rather than left to the `Arc`, because
 "the ticker cannot write to a dead connection" should be a statement about a
 function and not about reference-count timing.
 
-### 2.3 `push-ticker` — the write clock
+### 2.3 `push-writer-K` — the writer pool
 
-`push::spawn_ticker` (`push.rs:589`), called from `Server::bind`
-(`server.rs:456`). **One for the process**, started before the world is even
-built.
+`push::spawn_writers`, called from `Server::bind`. **One pool for the process**,
+started before the world is even built. A connection belongs to exactly one
+thread of it, `client_id % N`, so one connection's frames keep their order and
+the threads run side by side. It replaced a single `push-ticker` thread that did
+every write.
 
 **Never ends, and no path exists that could tell it to.** That is the choice:
 the unpublished push-path note §1.3 and §1.4 argue it, and the short form is that a
@@ -458,12 +476,15 @@ path.
 **Owns:** nothing. **Shares:** `Arc<Writers>`, and transiently one wire at a
 time.
 
-Its loop is a few lines and the point is that it stays that way
-(`push.rs:593-618`): sleep, `writers.live()`, and for each live wire
-`try_lock` + `flush_due`. **It takes no lock but the wire's** (and, inside
-`flush_due`, that connection's outbox for the length of a drain). `live()`
-releases the writers mutex before it returns, and every other safety argument
-in `push.rs` rests on that. See §8.4.
+Each tick is a few lines and the point is that it stays that way
+(`push::sweep_shard`): `writers.live_shard()`, and for each live wire of its share
+`try_lock` + `flush_due`. A write takes at most `WRITE_BUDGET` (150 ms) a pass;
+what the socket did not take waits in the `Wire`, and a peer that takes nothing
+for `STALL_LIMIT` (10 s) is hung up. **It takes no lock but the wire's** (and,
+inside `flush_due`, that connection's outbox for the length of a drain).
+`live_shard()` releases the writers mutex before it returns, and every other
+safety argument in `push.rs` rests on that. See §8.4. Between ticks the same
+threads write chat, when a chat connection wakes them (§2.5).
 
 ### 2.4 `world-ticker` — the world's own clock
 
@@ -472,19 +493,18 @@ in `push.rs` rests on that. See §8.4.
 **One for the process. Never ends, same reasoning.** It runs on a deadline
 rather than a sleep (`push.rs:742-768`), so lateness is measurable.
 
-A *second* thread rather than work added to `push-ticker`, and that is load
-bearing: `push-ticker` must keep the property that it holds no lock but the
+A *second* thread rather than work added to `push-writer-K`, and that is load
+bearing: `push-writer-K` must keep the property that it holds no lock but the
 wire's, and this one must take the world lock. Keeping them apart means an edit
 here cannot quietly weaken the argument there.
 
-Its loop is two halves that **do not overlap** (`push.rs:769-911`):
+Its loop is two halves that **do not overlap**:
 
-1. take the world write lock (recovering, and tainting a poisoned world,
-   `push.rs:790-804`); run `targeting::sweep_out_of_range` and the
-   `tick::STAGES` table (`push.rs:816-823`); `take_due(now)`; resolve each
-   push's audience to client ids *while still holding it*; drain the queued
-   session changes; **every `SAVE_EVERY` = 5 s, render the world if it is
-   dirty and hand the text to `world-saver`** (CP15, CP52); run
+1. take the world write lock (recovering, and tainting a poisoned world); run
+   `targeting::sweep_out_of_range` and the `tick::STAGES` table; `take_due(now)`;
+   resolve each push's audience to client ids *while still holding it*; drain
+   the queued session changes; **every `SAVE_EVERY` = 5 s, clone the world into
+   a snapshot if it is dirty and hand it to `world-saver`** (CP15, CP52); run
    `shutdown::tick` (schedules a due countdown notice, decides whether the
    countdown ran out, clones the `Stop` handle); drop the guard;
 2. with no world lock at all, `shutdown::Due::act` (stat the stop file;
@@ -492,10 +512,23 @@ Its loop is two halves that **do not overlap** (`push.rs:769-911`):
    lock), then encode each frame and `Writers::post` it
    (`push.rs:897`, `:910`).
 
+**Half one takes the lock in slices** (PA-3): the stage table is cut at
+`tick::SLICE_STARTS` into seven groups, and the lock is released between them, so
+a payload turn waits for the longest slice and not for the whole tick. The
+drain, the session changes and the save run in the last slice.
+`EVE_CLOCK_SLICES=0` takes one hold for the whole tick. A cut must not split
+stages that hand work to each other; `tick.rs` says which do.
+
+**When the clock has to wait for the lock it asks for priority**
+(`push::ClockGate`): while the gate is raised, a payload turn that has not yet
+asked for the lock waits, for at most one tick (`GATE_CAP`), and the clock runs
+its slices back to back. A calm world never raises it. `EVE_CLOCK_GATE=0` turns
+it off.
+
 Half one resolves the audience inside the lock because the session table lives
 in the world, and a second acquisition to look it up is exactly the re-entry
 that becomes a cycle. Half two only ever posts to an outbox, so the
-`write_all` happens on `push-ticker`'s thread within one `TICK`.
+`write_all` happens on `push-writer-K`'s thread within one `TICK`.
 
 ### 2.5 Chat
 
@@ -507,9 +540,9 @@ and the `push-writer-K` shard `conn % writers` drains it (`push::Writers::wake`,
 `Drain`), woken at once rather than on the tick, with the same bounded write
 and stall hang-up as machoNet frames. **Nothing in chat writes a socket under a
 lock**: a stanza is enqueued under the hub's lock and written by the shard with
-no lock held (`chat.rs:13-17`). The chat threads touch the
-world only through `world.read()` (§3.1) and drop it before they take the hub;
-the module header (`chat.rs:22-28`) is the authority on that order.
+no lock held (`chat.rs:13-17`). The chat
+threads do not take the world at all: they read the published chat directory
+(§3.5).
 
 ### 2.6 Not in this process
 
@@ -536,16 +569,22 @@ it is fixed. The recovering policy has one place that *states* it,
 `service::world_write` (`service.rs:4335-4365`), whose doc comment is the
 argument in full. `dispatch` and `world-ticker` spell the same recovery out
 inline, and **both copies also taint the world** (IP9 for the payload turn,
-CP15 for the clock; §3.1). So: **two policies, one helper, eight acquisitions of the world** —
-four `write()` and four `read()`. If you are grepping for a third policy you are
-hunting a ghost.
+CP15 for the clock; §3.1). So: **two policies, and no third one to hunt for.**
+The acquisitions, by who makes them:
+
+- **`write()`**: the payload turn, the clock (once per slice), the session's
+  open and close, a login's account work, the gateway's requests that change
+  something, and shutdown's last save;
+- **`read()`**: the read turns (§4), the gateway's other requests, and a login's
+  lookups. A read turn that finds the lock poisoned falls back to the write
+  path, which taints.
 
 | Thing | Lock | Held by | For how long | On poison |
 |---|---|---|---|---|
-| the world | `RwLock<Registry>` (`server.rs:515`) | every conn thread and the world-ticker (`write`); no chat thread (PA-11) | one whole payload turn; the clock's tick, incl. a render every 5 s | **recover**, at all eight; the payload turn and the world ticker also **taint** (`dispatch.rs:1828-1842`, `push.rs:790-804`) |
-| the writers registry | `Mutex<Vec<Row>>` (`push.rs:288`) | every conn thread, both tickers | microseconds; released before any outbox or wire is locked | **recover** (`push.rs:384-386`) |
-| one connection's wire + its capture | `Mutex<Wire>` (`server.rs:889`) | that conn thread, `push-ticker`, `SessionGuard` | across `write_all`, so up to 30 s | **refuse** (conn thread) / **skip** (`push-ticker`, `SessionGuard`) |
-| one connection's outbox | `Mutex<Outbox>` (`push.rs:152`) | anyone queueing; `push-ticker` inside `flush_due` | one `VecDeque` operation, never across I/O | **skip**: `Writers::post` returns `false` (`push.rs:342-345`), `flush_due` does nothing (`push.rs:227-230`) |
+| the world | `RwLock<Registry>` (`server.rs:515`) | every conn thread (`write`, or `read` for a read turn), the world-ticker (`write`), gateway threads (either); no chat thread (PA-11) | one whole payload turn; one slice of the clock's tick, the last one incl. a snapshot clone every 5 s | **recover**; the payload turn and the world ticker also **taint** (`dispatch.rs:1828-1842`, `push.rs:790-804`) |
+| the writers registry | `Mutex<Vec<Row>>` (`push.rs:288`) | every conn thread, the writer pool, the world ticker | microseconds; released before any outbox or wire is locked | **recover** (`push.rs:384-386`) |
+| one connection's wire + its capture | `Mutex<Wire>` (`server.rs:889`) | that conn thread, `push-writer-K`, `SessionGuard` | across `write_all`, so up to 30 s | **refuse** (conn thread) / **skip** (`push-writer-K`, `SessionGuard`) |
+| one connection's outbox | `Mutex<Outbox>` (`push.rs:152`) | anyone queueing; `push-writer-K` inside `flush_due` | one `VecDeque` operation, never across I/O | **skip**: `Writers::post` returns `false` (`push.rs:342-345`), `flush_due` does nothing (`push.rs:227-230`) |
 | the chat hub | `Mutex<Hub>` (`chat.rs:600`) | conn threads under the world; chat threads with no world | one stanza's work | **recover** (`chat.rs:884-889`) |
 | the store's guard | `Mutex<Guard>` (`store.rs`) | `world-saver`, with no world lock (CP52) | one disk write | **recover** |
 | the saver's sender and thread | `Mutex<Option<..>>` (`store::Saver`) | the world ticker (clone the sender), shutdown (take it) | a clone or a take, never across I/O | **recover** |
@@ -557,7 +596,8 @@ hunting a ghost.
 handed to every connection. It used to be per-connection, so two clients were
 two universes and a reconnect threw away everything the player had done.
 
-Taken **exactly once per payload**, in `dispatch::on_payload`
+Taken **exactly once per payload** (a read turn that falls back asks again,
+after letting go), in `dispatch::on_payload`
 (`dispatch.rs:1828`), and passed down to the arms as `&mut Registry`. Since IP9
 the payload is decoded **before** that, with no lock held
 (`dispatch.rs:1815-1818`), so a large payload's inflate and decode is no longer
@@ -583,11 +623,10 @@ thread left half-written.
 or the world ticker finds the lock poisoned it calls `Registry::taint`
 (sticky; logged once), and a tainted world's saves go to `<world>.tainted`
 instead of over the good file (`store.rs:544-558`). `service::world_write` and
-chat's reads recover without tainting, and that is enough: the two places that
-save — the payload turn (`dispatch.rs:1881-1887`) and the clock's 30 s save
-(`push.rs:858-867`) — are the two that taint, and the poison flag never
-clears, so whichever of them runs first after any panic anywhere taints before
-it saves. Pinned by
+the read paths recover without tainting, and that is enough: only the clock's
+save (every `SAVE_EVERY` = 5 s) and shutdown's (`dispatch::flush_world`) save, both
+taint a poisoned world first, and the poison flag never clears. The payload turn
+taints too. Pinned by
 `dispatch::tests::a_recovered_poison_taints_the_world` (`dispatch.rs:2130`).
 
 **PA-11 update: chat no longer takes the world at all.** The paragraph below
@@ -598,11 +637,9 @@ lock (a source-scan test pins it).
 **Note two things a reader will get wrong.** First, **the read lock was taken
 before PA-11**, and only by chat: `ChatHub::reconcile` (`chat.rs:943`), the presence
 path (`:1257`), the login check (`:1297`) and the user-data query (`:1445`).
-Each runs on a chat thread that never holds the write lock, reads, drops the
-guard, and only then takes the hub. The four `write()` acquisitions are
-`dispatch.rs:1828`, `push.rs:790`, and `server.rs:910` (`session_opened`) and
-`server.rs:802` (`SessionGuard::drop`), the last two through
-`service::world_write`. That is F9, a narrower trap than it was. Second,
+Each ran on a chat thread that never held the write lock, read, dropped the
+guard, and only then took the hub. That is F9. Today's readers are listed at the
+top of §3. Second,
 `serve_one` used *not* to follow the recover policy, and that was the most
 serious finding in this document; it is fixed (F4). Read F4 anyway before you
 add an acquisition with a policy of its own: the whole content of that finding
@@ -665,7 +702,7 @@ somebody else's session. A bool makes that unrepresentable rather than unlikely.
   may be mid-frame: there is no byte we can write after that which the client can
   parse, and pretending otherwise produces a framing error on the client with
   nothing in it that names us.
-- **`push-ticker` skips, permanently** (`push.rs:610`; `try_lock` returns `Err`
+- **`push-writer-K` skips, permanently** (`push.rs:610`; `try_lock` returns `Err`
   for a poisoned mutex too). Same reason, from the other side.
 - **`SessionGuard` skips the close** (`server.rs:812-814`): a poisoned wire is a
   panic mid-write, and there is nothing to close safely.
@@ -705,7 +742,7 @@ while holding an outbox.
 emptied, and the socket is shut down through a second handle the outbox keeps
 for that alone, taken out under the lock and shut after it is released. The
 connection's own read then returns, and `SessionGuard` ends the session like
-any other disconnect. `push-ticker` prints `[push] outbox peak` when the
+any other disconnect. `push-writer-K` prints `[push] outbox peak` when the
 high-water mark rises.
 
 ### 3.5 The two leaves: the chat hub and the store guard
@@ -730,10 +767,9 @@ neither is ever held while asking for anything else.
   reconcile pass reads the directory *inside* the hub critical section, so an
   older directory can never undo a newer `sync_character`.
 - **The store's guard**, `Mutex<Guard>` (`store.rs:379`), taken by
-  `FileStore::save` (`store.rs:541-543`) inside the world lock, on the payload
-  turn or in the clock's 30 s save.
-  It serialises the save's bookkeeping (taint and downgrade refusals); the
-  world lock already serialises the saves themselves. Recovers from poison
+  `FileStore::save` on the `world-saver` thread, with no world lock (CP52).
+  It covers the save's bookkeeping (taint and downgrade refusals); there is one
+  saver thread, so the saves are already one at a time. Recovers from poison
   (`store.rs:428-431`).
 
 ### 3.6 The things that are *not* locked, and why that is fine
@@ -745,9 +781,9 @@ neither is ever held while asking for anything else.
   (`server.rs:215-231`), `AcqRel`. The cap is a `fetch_update`, so two accepts
   cannot both take the last place.
 - `Arc<dyn Store>` (`server.rs:409`): `Store: Send + Sync` (`store.rs:352`) and
-  `FileStore::save` takes `&self`. The saves are serialised by the world write
-  lock the caller already holds (§8.2); the store's own guard (§3.5) covers
-  only its bookkeeping.
+  `FileStore::save` takes `&self`. The saves are serialised by the one
+  `world-saver` thread (§8.2); the store's own guard (§3.5) covers only its
+  bookkeeping.
 - The `GpsSession`, the handshake, the bound-object map: per connection, touched
   by one thread, never shared.
 
@@ -812,9 +848,8 @@ finish. Line references are `conn.rs` unless noted.
      to `reply.pushes`; every *other* connection of that character →
      `deliver_elsewhere` (`dispatch.rs:1620`), which encodes and queues with
      `Writers::post` (`dispatch.rs:1664`). Same reasoning, same history.
-   - If the world is dirty, `store.save(&w.to_snapshot())` — **an fsync, inside
-     the write lock** (`dispatch.rs:1881-1887`). Deliberate: `docs/reference/world-state.md`
-     §4 rule 3 wants the RAM mutation and the disk write to happen together. §8.2.
+   - **Nothing is saved here.** A mutation only marks the world dirty, and the
+     clock's next save picks it up (§8.2).
    - **The guard drops when `on_payload` returns.** Everything after this point
      runs with no world lock.
 5. **One flush, under one wire lock** (`conn.rs:170-183`). This is the ordering
@@ -936,7 +971,7 @@ Commit history (maintainer record) has the increment that added it.
    then `writers.post(client_id, now, payload)` (`push.rs:897`). A `false` from
    `post` means the player closed the client between the schedule and the due
    time — normal, and correctly not an error (but see F8).
-8. **`push-ticker` writes it**, within one `TICK` = 250 ms, on its own thread:
+8. **`push-writer-K` writes it**, within one `TICK` = 250 ms, on its own thread:
    it drains the outbox under the outbox lock, releases it, and writes under
    the wire mutex and no other.
 
@@ -1034,19 +1069,18 @@ with the world file.
 **Since CP52** (owner decision O1, `docs/reference/world-state.md` §4 rule 3 as revised):
 
 - a payload turn never saves; it marks the world dirty;
-- every `SAVE_EVERY` = 5 s **[A]**, `world-ticker` renders the snapshot to text
-  under the lock (CPU only) and sends it to the `world-saver` thread
+- every `SAVE_EVERY` = 5 s **[A]**, `world-ticker` clones the world into a
+  snapshot under the lock (memory only) and sends it to the `world-saver` thread
   (`store::Saver`) over an `mpsc` channel;
-- `world-saver` writes it through `FileStore`'s diverts and `write_atomic`
-  (tmp + `sync_all()` + rename + directory fsync) with **no** lock but the
-  store's own guard. Texts queued faster than the disk takes them are
-  coalesced: only the newest is written. Each write is added to the
+- `world-saver` renders it to text and writes it through `FileStore`'s diverts
+  and `write_atomic` (tmp + `sync_all()` + rename + directory fsync) with **no**
+  lock but the store's own guard. Snapshots queued faster than the disk takes
+  them are coalesced: only the newest is written. Each write is added to the
   saver's tally, which the ticker takes once a report window into the one
-  `[save]` line (E1b): bytes, snapshot and render under the lock, writes,
-  write time, coalesced and generation;
+  `[save]` line (E1b);
 - `world-saver` owns the `--world` file's lock (`<file>.lock`, ACC2) and drops
   it only after its last write. `Server`'s `Drop` runs
-  `dispatch::flush_world`: render the last dirty world, then `Store::close`,
+  `dispatch::flush_world`: hand over the last dirty world, then `Store::close`,
   which writes what is queued and joins the thread. A save after that is
   dropped (logged once), never written unlocked.
 
@@ -1057,8 +1091,8 @@ stop file (`--stop-file`, default `<world>.stop`), which `tools/up.sh`,
 
 RAM may lead disk by up to `SAVE_EVERY`; a kill loses at most that, and the
 allocator leap on load keeps the lost window's ids from being reissued. The
-`[turns]` line's `save_max` is now the render's time under the lock, not the
-disk's.
+`[turns]` line's `save_max` is now the time a save held the lock, which is the
+clone, not the render or the disk.
 
 `Capture::write` also flushes per frame under the *wire* mutex
 (`capture.rs:95-105`) — a `write` syscall, not an fsync, and worth it: if the
@@ -1074,7 +1108,7 @@ The *mechanism* is `Writers::post` versus `Wire::send_all`. `post`
 (`push.rs:334-346`) finds the row under the writers mutex, releases it, and
 does a `VecDeque::push_back` under the outbox lock; `send_all` touches the
 socket. Every path that runs with the world lock held queues through `post`,
-and only `post`. The `write_all` then happens on `push-ticker`'s thread, or on
+and only `post`. The `write_all` then happens on `push-writer-K`'s thread, or on
 the owner's connection thread in its own flush, holding the wire mutex — and
 `flush_due` releases the outbox lock before it writes (`push.rs:226-235`). **So
 no thread that holds the world can wait on a socket, by construction.**
@@ -1089,12 +1123,12 @@ the **world write lock**, every other player stopped until the write gave up.
 Nothing had to be wrong for this to bite. A laptop lid closing was enough.
 
 What the 30 s now bounds is one connection's own stall: its conn thread blocked
-in `send_all`, and `push-ticker` skipping it meanwhile (§8.4). Frames for it
+in `send_all`, and `push-writer-K` skipping it meanwhile (§8.4). Frames for it
 keep queueing in its outbox, up to its cap (§3.4).
 
-### 8.4 One ticker uses `try_lock` and skips — and the argument for that, carefully
+### 8.4 The writer pool uses `try_lock` and skips — and the argument for that, carefully
 
-`push-ticker` does `let Ok(mut w) = wire.try_lock() else { continue };`
+`push-writer-K` does `let Ok(mut w) = wire.try_lock() else { continue };`
 (`push.rs:610`). One connection stuck in `write_all` against a client whose
 receive window is full must not stop every *other* connection's tick.
 
@@ -1150,26 +1184,25 @@ peer. The world lock was never held there, before or after.
 - **No deadlock cycle.** For a cycle you need a thread holding a lock to the
   right in the order and waiting on one to the left. Inventory of every thread
   that holds a wire: `conn::serve` (wants only its outbox, inside `Wire::post`),
-  `push-ticker` (only the outbox, inside `flush_due`), `SessionGuard::drop`
+  `push-writer-K` (only the outbox, inside `flush_due`), `SessionGuard::drop`
   (takes the wire only after it has released the world; the outbox inside
   `close`), `Writers::register` (releases the wire before taking the writers
   mutex) and the dev-only `probe` (`server.rs:960-986`, wire then outbox).
   Nothing takes the world, the writers mutex or the hub while holding a wire or
   an outbox. Every thread that holds the world takes the others in order:
   `writers` then, after releasing it, an outbox (`Writers::post`), and the hub
-  or the store guard as leaves. The chat threads take the world for reading,
-  drop it, and only then take the hub. §3.2's property (the writers mutex is
+  as a leaf. The chat threads never take the world. §3.2's property (the writers mutex is
   released before anything else is locked) removes the `writers`↔`wire` and
   `writers`↔`outbox` edges entirely.
 - **No reentrant world acquisition on a connection thread**, because there is
   exactly one `world.write()` per payload and the arms are handed `&mut Registry`.
   Adding a `self.world.read()` anywhere inside an arm is an instant self-deadlock;
-  there is no second acquisition on a connection thread in the tree today. The
-  four `read()`s are all on chat threads (§3.1).
+  a read turn (§4) is a `read()` *instead of* the write, let go before any
+  fallback, never inside it.
 - **No `Arc` upgrade held across a sleep.** The warning at `push.rs:370-372`
   — "drop the result before sleeping", because a strong handle held across a
   sleep keeps a finished connection's write fd open for a tick — **is still
-  true.** `push-ticker` consumes `writers.live()`'s `Vec` in the `for` loop
+  true.** `push-writer-K` consumes `writers.live()`'s `Vec` in the `for` loop
   (`push.rs:598`) and the `Vec` dies at the end of the iteration, before the
   next `sleep`; `world-ticker` holds no wire handle at all since F3's fix.
   Checked, not assumed.
@@ -1186,8 +1219,8 @@ not have.
 1. **Lock order is `world > writers > wire > outbox`, with the chat hub and the
    store guard taken last under the world.** Never take the world while holding
    anything else; never take a wire while holding an outbox. (§0, §8.6)
-2. **Exactly one `world.write()` per payload, in `on_payload`, after the
-   decode.** An arm takes `&mut Registry`; it does not reach for `self.world`. A
+2. **At most one `world.write()` per payload, in `on_payload`, after the
+   decode; a read turn has a `world.read()` instead.** An arm takes `&mut Registry`; it does not reach for `self.world`. A
    second acquisition is a self-deadlock the client shows as a black screen.
    (§3.1)
 3. **An arm may only *ask* for a push.** If your change gives an arm something
@@ -1208,7 +1241,7 @@ not have.
    this today. **Add a new one to `destiny::every_stamped_push_can_be_restamped`
    (`destiny.rs:4012`) by hand**: that test is a list, not an exhaustive
    `match`, so a stamped push that is left out still compiles. (§5, F5)
-8. **`push-ticker` takes no lock but the wire's** (and the outbox's, inside
+8. **`push-writer-K` takes no lock but the wire's** (and the outbox's, inside
    `flush_due`). Every `try_lock`-and-skip argument rests on it. Work that needs
    the world goes in `world-ticker` or in a third thread, not in that loop.
    (§2.3)
@@ -1496,6 +1529,10 @@ since a poisoned outbox needs a panic inside a `VecDeque` operation.
 
 ### F9 — the world is an `RwLock`, and only chat read-locks it. Not a bug; a trap, narrower than it was.
 
+*Out of date since PA-11 and PA-12a: chat no longer reads the world, and read
+turns, the gateway and the login lookups do (§3). The first point below still
+holds for every one of them. Kept as written.*
+
 This finding used to say the `RwLock` was never read-locked. Since chat landed
 it is, at four production sites, all in `chat.rs` (`chat.rs:943`, `:1257`, `:1297`,
 `:1445`) and all on chat threads that never hold the write lock (§3.1). Those
@@ -1599,6 +1636,11 @@ Found by this audit and its refreshes. Each is a claim a reader would trust.
 ---
 
 ## 12. Measured, not argued: the world lock under load
+
+> **History.** These numbers are from 2026-10-25, before the save left the lock,
+> the clock's slices, read turns, the writer pool and most of the work on large
+> fights. Do not quote them for today's server; measure again with the `[turns]`,
+> `[save]` and `[world]` lines ([bench-ramp.md](../guides/bench-ramp.md)).
 
 Everything above is about *whether* a thread can wait. This is *how long* it
 does. From an internal review (runtime, §2.1): measured on 2026-10-25 at

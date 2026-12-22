@@ -317,9 +317,9 @@ one of them.
    whole world.** *Revised by owner decision O1 (CP52, wave E); this rule used
    to read "RAM mutation and store write happen together, under the write
    lock".* A mutation only marks the world dirty. Every `SAVE_EVERY` (5 s
-   **[A]**, `push.rs`) the world ticker renders the snapshot to text *under*
-   the write lock (CPU only) and hands it to the `world-saver` thread
-   (`store::Saver`), which writes, fsyncs and renames with no lock held.
+   **[A]**, `push.rs`) the world ticker clones the world into a snapshot *under*
+   the write lock (memory only) and hands it to the `world-saver` thread
+   (`store::Saver`), which renders, writes, fsyncs and renames with no lock held.
    - Why it changed: at 50 bots almost every turn was dirty, so the server
      rewrote the whole world with an fsync inside the lock 1-4 times a
      second, and the file grows with the bot economy (`R-ECON` §1.3).
@@ -328,7 +328,7 @@ one of them.
      means no id handed out in the lost window is reissued. RAM and disk
      still never *disagree* about a past state: the disk is always some
      whole earlier RAM state.
-   - A clean shutdown (`Server` drop) renders the last dirty world and
+   - A clean shutdown (`Server` drop) hands over the last dirty world and
      closes the saver, which writes it before releasing the `--world` lock;
      the saver owns that lock, so no write ever lands unlocked.
 4. **Never hold a lock across a socket write, and never do store I/O on the

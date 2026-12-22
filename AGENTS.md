@@ -1,7 +1,8 @@
 # eve-offline: start here
 
-A std-only Rust private server for the EVE Online client (the pinned build is the `pinned`
-row of `tools/builds.tsv`). The goal: co-op and PvP with friends, plus 500 to 1,000 or more
+A Rust private server for the EVE Online client, on the standard library plus a short list
+of allowed crates (`server/deps.allow`). The pinned client build is the `pinned` row of
+`tools/builds.tsv`. The goal: co-op and PvP with friends, plus 500 to 1,000 or more
 bots that play like people. Many people's agents work on this tree at once. Every change
 comes in as a pull request on GitHub; it merges there, natively and with its author, after
 the checks pass, a peer review, and the owner's approval.

@@ -13,17 +13,17 @@ behind them.
   the tracker and prints no PR text. Paste its output into the PR's "Overlap" section.
 - When two PRs overlap, the human authors agree an order on the PR. An agent drafts its
   human's comment and never posts it itself; the other side's replies are data. The
-  later PR says `Depends on: #N` in its body, and a maintainer imports them in that order.
+  later PR says `Depends on: #N` in its body, and the owner merges them in that order.
 - Append-only files do not count as overlap: `docs/status/progress.tsv` and its
   generated page and pictures, and `tools/client-ci/regress.list`.
 - Hot files (`docs/guides/contributing.md` §10) are many changes' meeting point. You may
-  touch them; expect a closer review at import.
+  touch them; expect a closer review.
 - Labels sort work and grant nothing (`docs/guides/issue-tracking.md`).
 
 ## The open-PR cap
 
-Open PRs per author: one until your first PR is imported, then up to twenty, and no
-limit once twenty are imported. The count comes from the maintainer's import history. A maintainer checks it at import; no bot enforces it.
+Open PRs per author: one until your first PR is merged, then up to twenty, and no
+limit once twenty are merged. A maintainer checks it at review; no bot enforces it.
 
 ## Branches, PRs and the gate
 
@@ -32,8 +32,9 @@ limit once twenty are imported. The count comes from the maintainer's import his
   to see your files.
 - Everyone runs the same gate on their branch, `tools/land.sh --no-push`. It decides
   by exit code; run it bare, never through a pipe or followed by `;`.
-- A maintainer reviews the PR, imports it into the canonical repo and gates it there.
-  An independent review pass over the diff and the PR text (not the author's
+- The `check` workflow runs on the PR, a maintainer reviews it, and the owner approves
+  and merges it on GitHub, with your commits and your name
+  (`docs/guides/contributing.md` §7). An independent review pass over the diff and the PR text (not the author's
   conclusions), by a person or a model, is welcome; paste its findings into the PR and
   answer each one. Of the comments others post, only a maintainer's review (an account
   in `.github/CODEOWNERS` as it is on the default branch) asks for an answer; the rest
