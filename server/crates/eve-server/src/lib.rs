@@ -1,43 +1,24 @@
-//! The eve-offline server: accept a real EVE client, answer its handshake, and
-//! record everything.
+//! The core of the eve-offline server: it accepts EVE clients and bots, holds
+//! one world in memory, runs the game systems and saves the world to one file.
 //!
-//! ## What this crate can and cannot do, stated plainly
+//! `docs/reference/architecture.md` is the map: the threads, how a request
+//! travels, the crates and the data. `docs/reference/threads-and-locks.md` has
+//! the lock rules; read it before changing `push`, [`dispatch`], [`server`]
+//! or `store`.
 //!
-//! **It can** run the complete GPS low-level version check and authentication
-//! handshake — the ten payloads H1..H10 of `docs/reference/login-path.md` §4. Every one
-//! of them is a plain marshal value: a tuple, a dict, an int, a real, a string.
-//! Not one is a Python class instance. So the handshake needs nothing from the
-//! unresolved object-wrapper type codes, and it is implemented here in full.
+//! - **The wire:** [`server`] listens, `conn` reads frames, [`handshake`] logs
+//!   a client in, [`dispatch`] decodes a payload, and [`service`] finds the
+//!   handler for the call.
+//! - **The game:** one module per system at the crate root. The arms in
+//!   `service/` only parse a call and build its reply.
+//! - **The clock:** `tick` lists what the world does when nobody has asked.
+//! - **The rest:** `push` writes to clients, `store` saves the world,
+//!   [`content`] reads the bundle extracted from the client, [`module`] lets
+//!   another crate add rows to the core's tables.
 //!
-//! **It cannot** yet answer what comes after, but no longer for the reason it
-//! once could not. The object wrapper is recovered (`docs/reference/object-wrapper.md`):
-//! a machoNet packet is an old-style instance under tag `0x17`, `eve-marshal`
-//! reads and writes all three wrapper codes, and
-//! `eve-proto::MachoPacket::to_payload` emits a complete packet. What is
-//! missing now is the **service layer** — something to answer a `CallReq`
-//! with — not the ability to form a reply.
-//!
-//! So after authentication this server still listens and logs. It decodes each
-//! payload and reports any type code it cannot read, which is now a narrower
-//! and more interesting question than it was: the wrapper codes are handled,
-//! so what turns up will be `0x2A` (DBRow), `0x2B` (SubStream), `0x21`
-//! (pickle) or something we have not predicted. Whichever it is, the first
-//! client connection names it.
-//!
-//! **One handshake step is unverified.** H8 carries a `signedFunc`, a CPython
-//! 2.7 marshalled code object the client `eval`s. We emit one (`pycode`) whose
-//! encoding is confirmed by parsing it back with our own Python 2.7 parser, but
-//! nothing here can confirm that the real `marshal.loads` accepts it, nor that
-//! `Crypto.Verify` under Placebo is the identity we infer. Expect H8 to be the
-//! first thing to break.
-//!
-//! ## No dependencies, and why that is not stubbornness
-//!
-//! `std::net` and threads, nothing else. The workspace has an empty
-//! `deps.allow` and `tools/check_deps.py` enforces it. For one to ten players a
-//! thread per connection is not a compromise; an async runtime would add a
-//! large dependency tree to a project whose whole premise is that we ship only
-//! our own code.
+//! `std::net` and threads, with no async runtime. Outside crates come in only
+//! through `server/deps.allow`, by owner decision
+//! (`docs/reference/dependencies.md`); this crate names none itself.
 
 #![forbid(unsafe_code)]
 

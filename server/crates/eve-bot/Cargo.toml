@@ -18,14 +18,14 @@ eve-proto = { path = "../eve-proto" }
 # duplicate protocol code whose whole value is being exactly right, and a
 # second copy drifts.
 #
-# The clean home for those three is `eve-proto`, which both sides could then
-# use without this edge. Moving them is a refactor of the crypto path, so it
-# wants a deliberate commit of its own rather than arriving as a side effect of
-# the first bot. `docs/archive/plan-bots.md` section 5 records it.
+# That was the first reason. By now the bots also share the server's content
+# loader and its game data types (`content`, `typedata`, `item`, `fitting` and
+# more), so moving the hash out would no longer remove this edge. A bot still
+# learns about the world over the network, like any player.
 eve-server = { path = "../eve-server" }
-# The chat client the server's own chat tests use: std-only, and it sends the
-# EVE client's byte-exact XMPP templates, so a bot's chat is the client's
-# chat (`src/chat.rs`). Zero external crates, as everywhere.
+# The chat client the server's own chat tests use: it sends the EVE client's
+# byte-exact XMPP templates, so a bot's chat is the client's chat
+# (`src/chat.rs`).
 eve-xmpp = { path = "../eve-xmpp" }
 # The economy module's tables and the one Local line it defines: bots read
 # `motherlode::heard` and `tunables` from the module that writes them, so the

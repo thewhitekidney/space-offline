@@ -4,16 +4,19 @@
 //! (`ServiceCallGPCS.RemoteServiceCallWithoutTheStars`), the payload being
 //! `(1, method, args, kwargs)` with the service name in the packet's
 //! destination address. We answer with a `CallRsp` whose payload is the
-//! return value. `docs/reference/login-path.md` §8 lists the calls the client makes, in
-//! order, and what shape it consumes from each — this module implements that
-//! table and nothing more.
+//! return value.
 //!
-//! **The design point is that almost every answer is allowed to be empty.**
-//! `GetServiceInfo` may return `{}`; the blacklist and the price map may be
-//! empty containers; `Ping`'s return is ignored. CCP's client is tolerant here
-//! because the real cluster is heterogeneous. So a server that answers a
-//! dozen calls with near-nothing gets a long way, and the calls where the
-//! shape genuinely matters are few and are marked as such below.
+//! `DOMAINS` is the table: each row is one `service/` module's list of
+//! service names and the function that answers them, and
+//! [`Registry::services`] derives the full list from it. The arms there parse
+//! the call and build the reply; the rules of the game live in the crate-root
+//! modules. [`Registry`] is the world every arm works on. `READS` lists the
+//! calls that only read and can be answered under a shared lock.
+//!
+//! A call no arm answers is logged as `UNANSWERED`, by name, and gets `None`,
+//! because a client that gets no reply at all waits for one. Many answers may
+//! be empty, but which empty value is safe depends on the code in the client
+//! that reads it.
 
 use crate::model::{Character, SandboxConfig, Target};
 use crate::pyutil::{bstr, instance, keyval, opt_id, pydict};
