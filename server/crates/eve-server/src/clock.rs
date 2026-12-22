@@ -441,7 +441,7 @@ pub const SANCTIONED: &[(&str, &str, usize, &str)] = &[
         1,
         "kept real: the probe's socket timeout",
     ),
-    ("conn.rs", ".elapsed(", 7, "pending #145 hot-ok: hot file"),
+    ("conn.rs", ".elapsed(", 8, "pending #145 hot-ok: hot file"),
     (
         "conn.rs",
         "Instant::now",

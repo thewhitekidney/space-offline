@@ -95,6 +95,14 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// below it is justified.
 const MAX_BUFFERED: usize = MAX_FRAME + READ_CHUNK;
 
+/// How long the whole handshake may take, in silence limits
+/// ([`Dispatch::idle_timeout`]): one deadline from the first read, which bytes
+/// that trickle in do not move. **[A]** four, so two minutes under
+/// `dispatch::PREAUTH_TIMEOUT`: the handshake is a few small messages and at
+/// most one wait for a password hash. Falsified by a real client ending with
+/// "not logged in within" in the log.
+const LOGIN_LEASHES: u32 = 4;
+
 /// The largest frame, header included, accepted **before the handshake is
 /// done** (SEC-FIX 11) **[A]**. The client has no pre-login limit to cite;
 /// what it sends there is the handshake's six small tuples, the largest
@@ -152,6 +160,8 @@ pub enum ConnEnd {
     Poisoned,
     /// The peer said nothing for [`IDLE_TIMEOUT`] and did not close.
     Idle,
+    /// The handshake was not done within [`LOGIN_LEASHES`] silence limits.
+    LoginTooSlow(Duration),
     /// A keepalive ping went unanswered for [`KeepAlive::dead_after`].
     KeepAliveExpired(Duration),
 }
@@ -176,6 +186,7 @@ impl core::fmt::Display for ConnEnd {
             ConnEnd::Io(e) => write!(f, "io error: {e}"),
             ConnEnd::Poisoned => write!(f, "write side poisoned by a panic"),
             ConnEnd::Idle => write!(f, "silent for {}s", IDLE_TIMEOUT.as_secs()),
+            ConnEnd::LoginTooSlow(d) => write!(f, "not logged in within {}s", d.as_secs()),
             ConnEnd::KeepAliveExpired(d) => {
                 write!(f, "no answer to a keepalive ping for {}s", d.as_secs())
             }
@@ -212,6 +223,7 @@ pub fn serve_with(
     let mut chunk = vec![0u8; READ_CHUNK];
     // Keepalive state: when bytes last arrived, and when we pinged since.
     let mut last_inbound = Instant::now();
+    let started = last_inbound;
     let mut ping_sent: Option<Instant> = None;
 
     // The GPS handshake is server-initiated: H1 goes out before we read.
@@ -295,7 +307,14 @@ pub fn serve_with(
         // dead, and never later than the idle limit.
         let leash = dispatch.idle_timeout();
         let wait = match leash {
-            Some(t) => t,
+            Some(t) => {
+                let limit = t.saturating_mul(LOGIN_LEASHES);
+                let left = limit.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    return ConnEnd::LoginTooSlow(limit);
+                }
+                t.min(left)
+            }
             None => {
                 let until = match ping_sent {
                     Some(at) => keep.dead_after.saturating_sub(at.elapsed()),
@@ -337,6 +356,10 @@ pub fn serve_with(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
+                // Woken early by the login's deadline: said at the top.
+                if leash.is_some_and(|t| wait < t) {
+                    continue;
+                }
                 if leash.is_some() || last_inbound.elapsed() >= IDLE_TIMEOUT {
                     return ConnEnd::Idle;
                 }
@@ -456,6 +479,50 @@ mod tests {
         fn state(&self) -> String {
             "greeter".to_owned()
         }
+    }
+
+    /// Greets, and never finishes its handshake.
+    struct Unfinished(Duration);
+
+    impl Dispatch for Unfinished {
+        fn greeting(&mut self) -> Vec<Vec<u8>> {
+            vec![b"first-message".to_vec()]
+        }
+        fn on_payload(&mut self, _payload: &[u8]) -> Result<Reply, DispatchError> {
+            Ok(Reply::nothing())
+        }
+        fn state(&self) -> String {
+            "unfinished".to_owned()
+        }
+        fn idle_timeout(&self) -> Option<Duration> {
+            Some(self.0)
+        }
+    }
+
+    /// Bytes that keep coming do not move the login's deadline.
+    #[test]
+    fn a_handshake_that_trickles_in_ends_at_one_deadline() {
+        let leash = Duration::from_millis(400);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (stream, _) = l.accept().unwrap();
+        let server = std::thread::spawn(move || {
+            let wire = Arc::new(Mutex::new(Wire::new(stream.try_clone().unwrap(), None)));
+            serve(stream, &wire, &mut Unfinished(leash))
+        });
+        // The header of one long frame, then its body a byte at a time.
+        peer.write_all(&10_000u32.to_le_bytes()).unwrap();
+        let start = Instant::now();
+        while !server.is_finished() && start.elapsed() < Duration::from_secs(20) {
+            let _ = peer.write_all(b"x");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(server.is_finished(), "still open");
+        let end = server.join().unwrap();
+        assert!(
+            matches!(end, ConnEnd::LoginTooSlow(d) if d == leash * LOGIN_LEASHES),
+            "{end}"
+        );
     }
 
     fn greeted_pair() -> (std::thread::JoinHandle<ConnEnd>, TcpStream) {
