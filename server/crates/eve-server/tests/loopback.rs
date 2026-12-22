@@ -3946,7 +3946,9 @@ fn a_kick_reaches_the_kicked_players_session_and_names_that_session() {
         74,
         vec![PyValue::Int(BOB)],
     ));
-    let _ = expect_call_rsp(&a.recv());
+    // Tolerant of a push in front: Bob's joining posted one to Alice, and the
+    // ticker decides whether it lands before this answer.
+    let (_kicked, _) = call_rsp_after_pushes(&mut a);
 
     // **The assertion.** Bob is owed a session change he did not ask for. It
     // arrives through `Wire::post` and the ticker, like any other frame for
