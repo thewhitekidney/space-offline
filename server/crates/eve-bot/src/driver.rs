@@ -1335,6 +1335,8 @@ struct Tracking {
     docked_dirty: bool,
     /// When [`Observation::ceo`] was last read from the corporation hall.
     ceo_read: Option<Instant>,
+    /// The corporation whose friends were last read from the hall, and when.
+    friends_read: Option<(i64, Instant)>,
     /// The next skill-queue top-up ([`crate::skill_plan::FILL_EVERY`]).
     skills_next: Option<Instant>,
     /// The hold changed in space: list the ship again.
@@ -2804,12 +2806,29 @@ impl Bot {
             })
     }
 
+    /// **Whose word this bot may read** ([`crate::circle`]): its own group's
+    /// by the session, its friends' by the hall, read again once every
+    /// [`crate::circle::REFRESH`] and at once in a new corporation.
+    fn meet_friends(&mut self, conn: &mut Conn) {
+        let now = self.obs.now;
+        let corp = conn.session().get_i64("corpid").unwrap_or(0);
+        if self.track.friends_read.is_none_or(|(c, t)| {
+            c != corp || now.saturating_duration_since(t) >= crate::circle::REFRESH
+        }) {
+            self.track.friends_read = Some((corp, now));
+            let hall = self.relations().map(|(hall, _)| hall);
+            conn.set_allies(hall.map_or_else(BTreeSet::new, |h| h.lock().shares_with(corp)));
+        }
+        self.obs.circle = conn.circle();
+    }
+
     fn refresh(&mut self, conn: &mut Conn) -> Result<()> {
         self.absorb_all(conn);
         self.drain_chat();
         self.resolve_chat_names(conn);
         self.obs.now = clock::instant();
         self.obs.me = conn.session().char_id().unwrap_or(0);
+        self.meet_friends(conn);
         // The hall lock is taken once per RECHECK, not at every refresh.
         if self.track.ceo_read.is_none_or(|t| {
             self.obs.now.saturating_duration_since(t) >= crate::upwell_home::RECHECK
@@ -4059,6 +4078,7 @@ impl Bot {
             .map(|w| w.hulls.clone());
         board.post(ds::Sighting {
             observer: me,
+            group: self.obs.circle.own(),
             system,
             at_s: clock::unix_secs(),
             scan,
@@ -6597,7 +6617,7 @@ impl Bot {
                     Some(&mut self.sensor),
                 )?;
                 if let Some(board) = self.config.society.as_ref().and_then(|s| s.board.as_ref()) {
-                    board.post_kills(self.sensor.take_fresh());
+                    board.post_kills(conn.circle().own(), self.sensor.take_fresh());
                 }
                 self.memory.hunt.settled_once = true;
                 self.memory.hunt.kills += got.kills;

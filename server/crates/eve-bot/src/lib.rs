@@ -72,6 +72,7 @@ pub mod capital_fight;
 pub mod career;
 pub mod chat;
 pub mod chatter;
+pub mod circle;
 #[cfg(test)]
 mod clock_lint;
 pub mod coalition;
@@ -380,6 +381,9 @@ pub struct Conn {
     price_cache: Option<std::sync::Arc<pricing::PriceIndexCache>>,
     /// What the running script stops for ([`Self::set_watch`]).
     watch: Option<watch::Watch>,
+    /// The groups that share what they know with this pilot's
+    /// ([`Self::circle`]).
+    allies: std::sync::Arc<std::collections::BTreeSet<society::Group>>,
 }
 
 /// A bound object's id, `N=<node>:<serial>`: the only routing information a
@@ -466,6 +470,7 @@ impl Conn {
             police_status: None,
             price_cache: None,
             watch: None,
+            allies: Default::default(),
         })
     }
 
@@ -601,6 +606,21 @@ impl Conn {
     /// (never read, or a clean pilot) routes by the floor alone.
     pub fn police_status(&self) -> Option<f64> {
         self.police_status
+    }
+
+    /// The groups that share with this pilot's, as the driver last read them.
+    pub fn set_allies(&mut self, allies: std::collections::BTreeSet<society::Group>) {
+        if *self.allies != allies {
+            self.allies = std::sync::Arc::new(allies);
+        }
+    }
+
+    /// **Whose word this pilot may read** ([`crate::circle`]): its own group
+    /// by the session it has now, and its friends'.
+    pub fn circle(&self) -> circle::Circle {
+        let me = self.session.char_id().unwrap_or_default();
+        let own = circle::group_of(me, self.session.get_i64("corpid"));
+        circle::Circle::new(own, self.allies.clone())
     }
 
     /// Set [`Self::police_status`].

@@ -15,6 +15,7 @@
 //! expected value here**: the assertions are about kinds, ids and order.
 
 use super::common::{SYSTEM, config, gm, login, pilot, serve, until};
+use eve_bot::circle::Circle;
 use eve_bot::probe::{self, Kind};
 use eve_server::celestial::{Band, Universe};
 use eve_server::dungeon_data::{self, Dungeon, Entry, Object, Room};
@@ -252,7 +253,7 @@ fn an_explorer_bot_outfits_scans_a_signature_down_and_books_it() {
     assert!(hit.what.contains("bookmark "), "{}", hit.what);
     assert!(
         probe::LEDGER
-            .of_kind(addr, Kind::Data)
+            .of_kind(&Circle::alone(PROBER), addr, Kind::Data)
             .iter()
             .any(|(system, _)| *system == SYSTEM),
         "the ledger books the data site"

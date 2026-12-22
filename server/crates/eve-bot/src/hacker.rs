@@ -66,11 +66,13 @@
 //! ids and event shapes, cited [V].
 
 use crate::brain::{self, Act, Memory, Observation};
+use crate::circle::Circle;
 use crate::clock;
 use crate::courier::{Here, Move as Travel, next_move};
 use crate::explore_roam as roam;
 use crate::pricing::{self, Quote};
 use crate::roles::{Lacks, RoleSpec, Summary};
+use crate::society::Group;
 use crate::verbs::{Book, SellLine};
 use crate::{Conn, DOCK_RANGE, Error, ItemRow, LOOT_RANGE, LockState, Result};
 use eve_marshal::PyValue;
@@ -1042,19 +1044,25 @@ fn set_note(name: &str, note: Note) {
     }
 }
 
-/// `(server, system, target id)` of the sites this process's hackers
-/// emptied: the next hacker skips them until they respawn under a new id.
-pub static DONE: Mutex<BTreeSet<(SocketAddr, i64, String)>> = Mutex::new(BTreeSet::new());
+/// `(server, system, target id)` of the sites a group's hackers emptied, and
+/// the groups: the next hacker of the group or a friend's
+/// ([`crate::circle`]) skips them until they respawn under a new id.
+type Emptied = BTreeMap<(SocketAddr, i64, String), BTreeSet<Group>>;
 
-fn done(server: SocketAddr, system: i64, target: &str) -> bool {
-    DONE.lock()
-        .map(|d| d.contains(&(server, system, target.to_owned())))
-        .unwrap_or(false)
+static DONE: Mutex<Emptied> = Mutex::new(BTreeMap::new());
+
+fn done(who: &Circle, server: SocketAddr, system: i64, target: &str) -> bool {
+    DONE.lock().is_ok_and(|d| {
+        d.get(&(server, system, target.to_owned()))
+            .is_some_and(|by| by.iter().any(|&g| who.reads(g)))
+    })
 }
 
-fn mark_done(server: SocketAddr, system: i64, target: &str) {
+fn mark_done(who: &Circle, server: SocketAddr, system: i64, target: &str) {
     if let Ok(mut d) = DONE.lock() {
-        d.insert((server, system, target.to_owned()));
+        d.entry((server, system, target.to_owned()))
+            .or_default()
+            .insert(who.own());
     }
 }
 
@@ -1525,7 +1533,7 @@ pub fn run_dive(c: &mut Conn, name: &str, seed: u64, dive: &Dive<'_>) -> Result<
             ride.note.looted.extend(out.types);
             ride.trip.games.extend(out.games);
             if !out.full {
-                mark_done(server, system, &sig.target_id);
+                mark_done(&c.circle(), server, system, &sig.target_id);
             }
         }
         if !(dive.exit)(c, arrival)? {
@@ -1613,7 +1621,7 @@ fn carry_on(
 ) -> Result<Trip> {
     let server = c.socket()?.peer_addr()?;
     for (system, target) in &st.sites {
-        mark_done(server, *system, target);
+        mark_done(&c.circle(), server, *system, target);
     }
     let mut note = note_of(name);
     note.looted.extend(st.looted.iter().copied());
@@ -1716,14 +1724,15 @@ impl Ride<'_, '_> {
         };
         let now = clock::instant();
         let server = self.server;
+        let who = c.circle();
         self.st.stops = roam::plan_tour(
             trips.map,
             self.ctx.nerve(),
             self.st.home_system,
             here,
             |s| {
-                crate::probe::intel_of(&crate::probe::LEDGER, server, s, now, |t| {
-                    done(server, s, t)
+                crate::probe::intel_of(&who, &crate::probe::LEDGER, server, s, now, |t| {
+                    done(&who, server, s, t)
                 })
             },
         );
@@ -1748,6 +1757,7 @@ impl Ride<'_, '_> {
             };
             hacked += 1;
             crate::probe::LEDGER.record(
+                &c.circle(),
                 (self.server, sig.solar_system_id),
                 &sig,
                 c.session().char_id().unwrap_or_default(),
@@ -1761,7 +1771,12 @@ impl Ride<'_, '_> {
             self.note.looted.extend(out.types);
             self.trip.games.extend(out.games);
             if !out.full {
-                mark_done(self.server, sig.solar_system_id, &sig.target_id);
+                mark_done(
+                    &c.circle(),
+                    self.server,
+                    sig.solar_system_id,
+                    &sig.target_id,
+                );
             }
             self.st
                 .sites
@@ -2129,6 +2144,7 @@ fn find_site_if(
 ) -> Result<Option<crate::probe::Signature>> {
     use crate::probe::{self, Kind};
     let system = c.session().solar_system_id().unwrap_or_default();
+    let who = c.circle();
     let mut scanner = match probe::Scanner::open(c) {
         Ok(s) => s,
         Err(Error::NotSent(_)) => return Ok(None),
@@ -2136,12 +2152,13 @@ fn find_site_if(
     };
     let booked: Vec<String> = [Kind::Data, Kind::Relic]
         .iter()
-        .flat_map(|k| probe::LEDGER.of_kind(server, *k))
+        .flat_map(|k| probe::LEDGER.of_kind(&who, server, *k))
         .filter(|(s, _)| *s == system)
         .map(|(_, t)| t)
         .collect();
-    let fresh =
-        |t: &str| !tried.iter().any(|x| x == t) && !done(server, system, t) && allowed(system, t);
+    let fresh = |t: &str| {
+        !tried.iter().any(|x| x == t) && !done(&who, server, system, t) && allowed(system, t)
+    };
     let hackable = |k: Option<Kind>| roam::job_for(k, true) == roam::Job::Work;
     let me = c.session().char_id().unwrap_or_default();
     let mut left: Vec<probe::Seen> = Vec::new();
@@ -2165,7 +2182,7 @@ fn find_site_if(
     // What the scan met and left -- gas, combat, ore -- is booked for the
     // careers that work it.
     for s in &left {
-        probe::LEDGER.note((server, system), s, me, clock::instant());
+        probe::LEDGER.note(&who, (server, system), s, me, clock::instant());
     }
     let Some(sig) = found else {
         return Ok(None);

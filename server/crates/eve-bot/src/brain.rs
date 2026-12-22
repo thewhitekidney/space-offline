@@ -1098,6 +1098,8 @@ pub struct Observation {
     /// This pilot's character id (0 until the session names it): the key an
     /// escort's job is held under ([`crate::escort_board`]).
     pub me: i64,
+    /// Whose word on the shared boards it may read ([`crate::circle`]).
+    pub circle: crate::circle::Circle,
     /// This pilot is the CEO of a player corporation, as the corporation hall
     /// has it (BOT-UPWELL-HOME, #212): the only bot the home pass starts for.
     pub ceo: bool,
@@ -1149,6 +1151,7 @@ impl Observation {
         Observation {
             now,
             place: Place::Transit,
+            circle: crate::circle::Circle::default(),
             ship: None,
             hangar: Vec::new(),
             cargo: Vec::new(),
@@ -1843,6 +1846,7 @@ fn to_escort_job(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
     if m.job.job.is_none() {
         m.job.look(
             o.me,
+            &o.circle,
             &map,
             from,
             crate::geode_haul::reach(o.hunt.temper.risk),
@@ -3605,10 +3609,12 @@ mod tests {
         // The default floor keeps an escort out of low sec: it could not fly there.
         assert!(to_escort_job(&mut m, &o).is_none(), "nothing on the board");
         m.policy.security_floor = 0.1;
-        crate::escort_board::with(|b| b.post(foreman, 3_100_002, Some(5), o.now));
+        crate::escort_board::with(|b| b.post(foreman, 9, 3_100_002, Some(5), o.now));
         o.me = 0;
         assert!(to_escort_job(&mut m, &o).is_none(), "no character yet");
         o.me = escort;
+        assert!(to_escort_job(&mut m, &o).is_none(), "a rival's ask");
+        o.circle = crate::circle::Circle::alone(9);
         assert!(
             to_escort_job(&mut miner, &o).is_none(),
             "a miner is no escort"

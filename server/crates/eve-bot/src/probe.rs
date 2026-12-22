@@ -46,12 +46,14 @@
 //! cite.
 
 use crate::brain::{self, Act, ActKind, Homing, Memory, Observation, SHORT_WAIT};
+use crate::circle::Circle;
 use crate::clock;
 use crate::roles::{Lacks, RoleSpec, Summary};
+use crate::society::Group;
 use crate::travel::{Map, Trips};
 use crate::{Conn, Error, ItemRow, MIN_WARP_DISTANCE, ObjectRef, Result};
 use eve_marshal::PyValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -721,14 +723,16 @@ pub struct Found {
 
 #[derive(Debug, Default)]
 struct Book {
-    found: BTreeMap<Pitch, BTreeMap<String, Found>>,
-    done: BTreeMap<Pitch, Instant>,
+    /// By the group that reported it, then by target id.
+    found: BTreeMap<Pitch, BTreeMap<(Group, String), Found>>,
+    done: BTreeMap<(Pitch, Group), Instant>,
     homes: BTreeMap<Pitch, i64>,
 }
 
 /// **What the explorers of one process have reported**: per server and
 /// system, the signatures (by target id), when the system was last scanned
-/// out, and each explorer's home station. Bot-side, like
+/// out, and each explorer's home station. A group's reports are for itself
+/// and its friends ([`crate::circle`]). Bot-side, like
 /// `site_runner::Board`: the explorers' own notes, and where a hacker can
 /// look for a data site before it scans ([`Ledger::of_kind`]).
 #[derive(Debug)]
@@ -756,6 +760,7 @@ impl Ledger {
 
     pub fn record(
         &self,
+        who: &Circle,
         pitch: Pitch,
         sig: &Signature,
         by: i64,
@@ -764,7 +769,7 @@ impl Ledger {
     ) {
         self.with(|b| {
             b.found.entry(pitch).or_default().insert(
-                sig.target_id.clone(),
+                (who.own(), sig.target_id.clone()),
                 Found {
                     kind: sig.kind,
                     position: sig.position,
@@ -779,16 +784,15 @@ impl Ledger {
 
     /// **Book a signature seen and left** (Y-ROAM): its kind is known, its
     /// point may not be. Never replaces a perfect record.
-    pub fn note(&self, pitch: Pitch, seen: &Seen, by: i64, at: Instant) {
+    pub fn note(&self, who: &Circle, pitch: Pitch, seen: &Seen, by: i64, at: Instant) {
+        let key = (who.own(), seen.target_id.clone());
         self.with(|b| {
             let e = b.found.entry(pitch).or_default();
-            if e.get(&seen.target_id)
-                .is_some_and(|f| f.exact && !seen.exact)
-            {
+            if e.get(&key).is_some_and(|f| f.exact && !seen.exact) {
                 return;
             }
             e.insert(
-                seen.target_id.clone(),
+                key,
                 Found {
                     kind: seen.kind,
                     position: seen.position,
@@ -801,50 +805,40 @@ impl Ledger {
         });
     }
 
-    pub fn knows(&self, pitch: Pitch, target_id: &str) -> bool {
+    pub fn knows(&self, who: &Circle, pitch: Pitch, target_id: &str) -> bool {
         self.with(|b| {
             b.found
                 .get(&pitch)
-                .is_some_and(|f| f.contains_key(target_id))
+                .is_some_and(|f| f.keys().any(|(g, t)| t == target_id && who.reads(*g)))
         })
     }
 
-    /// Every signature reported on `pitch`.
-    pub fn found(&self, pitch: Pitch) -> Vec<(String, Found)> {
-        self.with(|b| {
-            b.found
-                .get(&pitch)
-                .map(|f| f.iter().map(|(t, x)| (t.clone(), x.clone())).collect())
-                .unwrap_or_default()
-        })
-    }
-
-    /// `(system, targetID)` of every signature of `kind` reported on
-    /// `server`.
-    pub fn of_kind(&self, server: SocketAddr, kind: Kind) -> Vec<(i64, String)> {
+    /// `(system, targetID)` of every signature of `kind` on `server` that
+    /// `who` has heard of, once each.
+    pub fn of_kind(&self, who: &Circle, server: SocketAddr, kind: Kind) -> BTreeSet<(i64, String)> {
         self.with(|b| {
             b.found
                 .iter()
                 .filter(|((s, _), _)| *s == server)
                 .flat_map(|((_, system), f)| {
                     f.iter()
-                        .filter(|(_, x)| x.kind == kind)
-                        .map(|(t, _)| (*system, t.clone()))
+                        .filter(|((g, _), x)| x.kind == kind && who.reads(*g))
+                        .map(|((_, t), _)| (*system, t.clone()))
                 })
                 .collect()
         })
     }
 
-    pub fn mark_done(&self, pitch: Pitch, at: Instant) {
-        self.with(|b| b.done.insert(pitch, at));
+    pub fn mark_done(&self, who: &Circle, pitch: Pitch, at: Instant) {
+        self.with(|b| b.done.insert((pitch, who.own()), at));
     }
 
-    /// Scanned out less than [`REVISIT`] before `now`.
-    pub fn done_recently(&self, pitch: Pitch, now: Instant) -> bool {
+    /// Scanned out by `who` or a friend less than [`REVISIT`] before `now`.
+    pub fn done_recently(&self, who: &Circle, pitch: Pitch, now: Instant) -> bool {
         self.with(|b| {
-            b.done
-                .get(&pitch)
-                .is_some_and(|t| now.saturating_duration_since(*t) < REVISIT)
+            b.done.iter().any(|((p, g), t)| {
+                *p == pitch && who.reads(*g) && now.saturating_duration_since(*t) < REVISIT
+            })
         })
     }
 
@@ -1152,6 +1146,7 @@ pub fn jump_route(c: &mut Conn, map: &Map, floor: f64, to: i64) -> Result<Vec<i6
 /// explorer (Y-ROAM): unworked data and relic signatures, whether nobody
 /// scanned it out lately, and what was last seen there.
 pub fn intel_of(
+    who: &Circle,
     ledger: &Ledger,
     server: SocketAddr,
     system: i64,
@@ -1160,13 +1155,13 @@ pub fn intel_of(
 ) -> crate::explore_roam::Intel {
     let booked = [Kind::Data, Kind::Relic]
         .iter()
-        .flat_map(|k| ledger.of_kind(server, *k))
+        .flat_map(|k| ledger.of_kind(who, server, *k))
         .filter(|(s, t)| *s == system && !worked(t))
         .count();
     crate::explore_roam::Intel {
         booked,
-        fresh: !ledger.done_recently((server, system), now),
-        threat: crate::explore_roam::DANGER.recent((server, system), now),
+        fresh: !ledger.done_recently(who, (server, system), now),
+        threat: crate::explore_roam::DANGER.recent(who, (server, system), now),
     }
 }
 
@@ -1188,6 +1183,7 @@ pub fn explore_with(
     nerve: Option<crate::explore_roam::Nerve>,
 ) -> Result<Explored> {
     let server = c.socket()?.peer_addr()?;
+    let who = c.circle();
     let me = c
         .session()
         .char_id()
@@ -1224,12 +1220,17 @@ pub fn explore_with(
         done.avoided = Some(threat);
     } else {
         let mut sc = Scanner::open(c)?;
-        if !ledger.done_recently(pitch, clock::instant()) {
+        if !ledger.done_recently(&who, pitch, clock::instant()) {
             let mut left: Vec<Seen> = Vec::new();
-            let found = find_seen(c, &mut sc, |t, _| !ledger.knows(pitch, t), |s| left.push(s))?;
+            let found = find_seen(
+                c,
+                &mut sc,
+                |t, _| !ledger.knows(&who, pitch, t),
+                |s| left.push(s),
+            )?;
             done.scans = sc.scans;
             for s in &left {
-                ledger.note(pitch, s, me, clock::instant());
+                ledger.note(&who, pitch, s, me, clock::instant());
             }
             done.booked_others = left.len();
             if let Some(sig) = found {
@@ -1241,11 +1242,11 @@ pub fn explore_with(
                     }
                     Err(e) => done.not_saved = Some(e.to_string()),
                 }
-                ledger.record(pitch, &sig, me, done.bookmark, clock::instant());
+                ledger.record(&who, pitch, &sig, me, done.bookmark, clock::instant());
                 done.found = Some(sig);
                 return Ok(done);
             }
-            ledger.mark_done(pitch, clock::instant());
+            ledger.mark_done(&who, pitch, clock::instant());
         }
         scanner = Some(sc);
     }
@@ -1260,11 +1261,11 @@ pub fn explore_with(
             let roam = match (nerve, home_system) {
                 (Some(n), Some(hs)) => {
                     crate::explore_roam::next_stop(trips.map, n, hs, system, |s| {
-                        intel_of(ledger, server, s, now, |_| false)
+                        intel_of(&who, ledger, server, s, now, |_| false)
                     })
                 }
                 (None, Some(hs)) => next_system(trips.map, trips.floor, system, hs, |s| {
-                    ledger.done_recently((server, s), now)
+                    ledger.done_recently(&who, (server, s), now)
                 }),
                 (_, None) => None,
             };
@@ -1422,6 +1423,7 @@ fn space(m: &mut Memory, o: &Observation) -> Vec<Act> {
 mod tests {
     use super::*;
     use crate::brain::{Ball, ParkView, Place, Policy, ShipInfo};
+    use crate::circle::tests as circle;
 
     /// Metres in an AU, as the server rounds it.
     const AU: f64 = 149_597_870_700.0;
@@ -1525,22 +1527,33 @@ mod tests {
             position: [0.0; 3],
         };
         let now = clock::instant();
-        assert!(!ledger.knows((server, 11), "AAA-111"));
-        ledger.record((server, 11), &sig, 1, Some(5), now);
-        assert!(ledger.knows((server, 11), "AAA-111"));
-        assert!(!ledger.knows((server, 12), "AAA-111"));
+        let me = circle::mine();
+        assert!(!ledger.knows(&me, (server, 11), "AAA-111"));
+        ledger.record(&me, (server, 11), &sig, 1, Some(5), now);
+        assert!(ledger.knows(&me, (server, 11), "AAA-111"));
+        assert!(!ledger.knows(&me, (server, 12), "AAA-111"));
         assert_eq!(
-            ledger.of_kind(server, Kind::Relic),
-            [(11, "AAA-111".to_owned())]
+            ledger.of_kind(&me, server, Kind::Relic),
+            [(11, "AAA-111".to_owned())].into()
         );
-        assert!(ledger.of_kind(server, Kind::Data).is_empty());
-        assert!(!ledger.done_recently((server, 11), now));
-        ledger.mark_done((server, 11), now);
-        assert!(ledger.done_recently((server, 11), now));
-        assert!(!ledger.done_recently((server, 11), now + REVISIT));
+        assert!(ledger.of_kind(&me, server, Kind::Data).is_empty());
+        assert!(!ledger.done_recently(&me, (server, 11), now));
+        ledger.mark_done(&me, (server, 11), now);
+        assert!(ledger.done_recently(&me, (server, 11), now));
+        assert!(!ledger.done_recently(&me, (server, 11), now + REVISIT));
         ledger.set_home((server, 1), 60);
         ledger.set_home((server, 1), 61);
         assert_eq!(ledger.home((server, 1)), Some(60), "the first station");
+        // A rival hears none of it; a friend's report is as good as ours.
+        let rival = Circle::alone(circle::RIVAL);
+        assert!(!ledger.knows(&rival, (server, 11), "AAA-111"));
+        assert!(ledger.of_kind(&rival, server, Kind::Relic).is_empty());
+        assert!(!ledger.done_recently(&rival, (server, 11), now));
+        let ally = Circle::alone(circle::ALLY);
+        ledger.record(&ally, (server, 11), &sig, 2, None, now);
+        assert_eq!(ledger.of_kind(&me, server, Kind::Relic).len(), 1, "once");
+        ledger.mark_done(&ally, (server, 12), now);
+        assert!(ledger.done_recently(&me, (server, 12), now));
     }
 
     /// Invented: a line of systems 1 - 2 - 3 - 4, all allowed.

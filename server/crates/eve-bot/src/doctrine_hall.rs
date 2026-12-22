@@ -19,6 +19,7 @@
 //!   online fighter at the staging system with a hull in the corp hangar and
 //!   unknown skills.
 
+use crate::circle::Circle;
 use crate::clock;
 use crate::corpmind::HallState;
 use crate::doctrine::{Doctrine, Role};
@@ -739,7 +740,6 @@ impl HallState {
         let clock = Clock { day_s: self.day };
         let tick = now / BATTLE_TICK_S;
         let mut lines = Vec::new();
-        let evidence = board.evidence();
         let leaders = self.doctrine_leaders();
         for l in &leaders {
             if self
@@ -756,8 +756,14 @@ impl HallState {
                 .flat_map(|o| o.corps.iter().copied().chain([o.group]))
                 .collect();
             let is_mine = |g: Group| mine_groups.contains(&g) || allied.contains(&g);
+            // What its own pilots saw and what its friends pass on.
+            let shared = l.corps.iter().flat_map(|&c| self.shares_with(c));
+            let circle = Circle::new(
+                l.group,
+                Arc::new(l.corps.iter().copied().chain(shared).collect()),
+            );
             // Kill evidence, once each, into the memory and the ledger.
-            for ev in &evidence {
+            for ev in &board.evidence(&circle) {
                 if !self.first(OBS_DOC_KILL, l.group, ev.kill_id) {
                     continue;
                 }
@@ -801,7 +807,7 @@ impl HallState {
                 continue;
             };
             for system in systems {
-                let sightings = board.sightings(system, now);
+                let sightings = board.sightings(&circle, system, now);
                 let strength = Strength::default();
                 let picture = {
                     let book = &self.dbooks[&l.group];
@@ -1589,6 +1595,7 @@ mod tests {
     fn post(board: &Board, at_s: u64, ships: usize) {
         board.post(Sighting {
             observer: 90_300_000,
+            group: C2,
             system: SYS,
             at_s,
             scan: None,
@@ -1750,6 +1757,7 @@ mod tests {
         );
         board.post(Sighting {
             observer: 90_300_001,
+            group: C2,
             system: sys2,
             at_s: NOW + 30,
             grid: vec![

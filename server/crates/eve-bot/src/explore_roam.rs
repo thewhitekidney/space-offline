@@ -37,8 +37,10 @@
 //! **Every rule and number here is [A] policy**, with its falsifier on the
 //! constant, except the client's calls, which the verbs cite.
 
+use crate::circle::Circle;
 use crate::clock;
 use crate::probe::{Kind, Pitch};
+use crate::society::Group;
 use crate::travel::{ANY_SECURITY, Map, SECURITY_FLOOR};
 use crate::verbs::Book;
 use crate::{Conn, Error, ItemRow, Result};
@@ -306,11 +308,15 @@ pub fn avoid(threat: Threat, nerve: Nerve) -> bool {
     }
 }
 
-/// The shared memory of what explorers saw: per server and system, when
-/// and what. Bot-side, like [`crate::probe::LEDGER`].
+/// When and what one group saw last, by group.
+type Looks = BTreeMap<Group, (Instant, Threat)>;
+
+/// The memory of what explorers saw, shared inside a group and with its
+/// friends ([`crate::circle`]): per server and system, when and what.
+/// Bot-side, like [`crate::probe::LEDGER`].
 #[derive(Debug)]
 pub struct Dangers {
-    inner: Mutex<BTreeMap<Pitch, (Instant, Threat)>>,
+    inner: Mutex<BTreeMap<Pitch, Looks>>,
 }
 
 impl Default for Dangers {
@@ -326,27 +332,31 @@ impl Dangers {
         }
     }
 
-    fn with<T>(&self, f: impl FnOnce(&mut BTreeMap<Pitch, (Instant, Threat)>) -> T) -> T {
+    fn with<T>(&self, f: impl FnOnce(&mut BTreeMap<Pitch, Looks>) -> T) -> T {
         f(&mut self.inner.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// A look at `pitch`: a clear one forgets, anything else is kept.
-    pub fn record(&self, pitch: Pitch, threat: Threat, at: Instant) {
+    /// `who` looked at `pitch`: its last look replaces the one before.
+    pub fn record(&self, who: &Circle, pitch: Pitch, threat: Threat, at: Instant) {
         self.with(|m| {
-            if threat == Threat::Clear {
-                m.remove(&pitch);
-            } else {
-                m.insert(pitch, (at, threat));
-            }
+            let looks = m.entry(pitch).or_default();
+            looks.retain(|_, (t, _)| at.saturating_duration_since(*t) < DANGER_TTL);
+            looks.insert(who.own(), (at, threat));
         });
     }
 
-    /// What was last seen at `pitch`, if less than [`DANGER_TTL`] before
-    /// `now`; else [`Threat::Clear`].
-    pub fn recent(&self, pitch: Pitch, now: Instant) -> Threat {
-        self.with(|m| match m.get(&pitch) {
-            Some((at, t)) if now.saturating_duration_since(*at) < DANGER_TTL => *t,
-            _ => Threat::Clear,
+    /// What `who` or a friend last saw at `pitch`, if less than
+    /// [`DANGER_TTL`] before `now`; else [`Threat::Clear`].
+    pub fn recent(&self, who: &Circle, pitch: Pitch, now: Instant) -> Threat {
+        self.with(|m| {
+            m.get(&pitch)
+                .into_iter()
+                .flatten()
+                .filter(|(g, (at, _))| {
+                    who.reads(**g) && now.saturating_duration_since(*at) < DANGER_TTL
+                })
+                .max_by_key(|(_, (at, _))| *at)
+                .map_or(Threat::Clear, |(_, (_, t))| *t)
         })
     }
 
@@ -395,7 +405,7 @@ pub fn look(c: &mut Conn, map: Option<&Map>) -> Result<Threat> {
         Err(_) => 0,
     };
     let threat = assess(me, space, &pilots, scan);
-    DANGER.record((server, system), threat, clock::instant());
+    DANGER.record(&c.circle(), (server, system), threat, clock::instant());
     Ok(threat)
 }
 
@@ -1116,6 +1126,7 @@ pub fn attached(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::circle::tests as circle;
     use crate::verbs::BookOrder;
 
     // Invented ids throughout.
@@ -1354,17 +1365,36 @@ mod tests {
         let d = Dangers::new();
         let server: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let t0 = clock::instant();
-        d.record((server, A), Threat::Hostile(2), t0);
-        assert_eq!(d.recent((server, A), t0), Threat::Hostile(2));
-        assert_eq!(d.recent((server, B), t0), Threat::Clear);
-        assert_eq!(d.recent((server, A), t0 + DANGER_TTL), Threat::Clear);
-        d.record((server, A), Threat::Company(1), t0);
-        d.record((server, A), Threat::Clear, t0);
+        let me = circle::mine();
+        d.record(&me, (server, A), Threat::Hostile(2), t0);
+        assert_eq!(d.recent(&me, (server, A), t0), Threat::Hostile(2));
+        assert_eq!(d.recent(&me, (server, B), t0), Threat::Clear);
+        assert_eq!(d.recent(&me, (server, A), t0 + DANGER_TTL), Threat::Clear);
+        d.record(&me, (server, A), Threat::Company(1), t0);
+        d.record(&me, (server, A), Threat::Clear, t0);
         assert_eq!(
-            d.recent((server, A), t0),
+            d.recent(&me, (server, A), t0),
             Threat::Clear,
             "a clear look forgets"
         );
+    }
+
+    #[test]
+    fn a_danger_is_known_to_the_group_that_saw_it_and_its_friends() {
+        let d = Dangers::new();
+        let at: Pitch = ("127.0.0.1:1".parse().unwrap(), A);
+        let t0 = clock::instant();
+        let (me, ally) = (circle::mine(), Circle::alone(circle::ALLY));
+        let rival = Circle::alone(circle::RIVAL);
+        d.record(&rival, at, Threat::Hostile(3), t0);
+        assert_eq!(d.recent(&me, at, t0), Threat::Clear, "a rival's word");
+        assert_eq!(d.recent(&rival, at, t0), Threat::Hostile(3));
+        d.record(&ally, at, Threat::Company(1), t0);
+        assert_eq!(d.recent(&me, at, t0), Threat::Company(1), "an ally's");
+        // The newest look counts, whoever's.
+        let t1 = t0 + Duration::from_secs(1);
+        d.record(&me, at, Threat::Clear, t1);
+        assert_eq!(d.recent(&me, at, t1), Threat::Clear);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use super::*;
 use crate::brain::{Ball, GunInfo, Hostile, ModuleInfo, ParkView, Place, Policy, ShipInfo};
+use crate::circle::tests::{ALLY, RIVAL, mine};
 use crate::hull_choice::{Class, HULLS};
 
 fn hull(class: Class) -> i64 {
@@ -162,36 +163,52 @@ fn a_dive_may_be_capped_to_a_class() {
 
 #[test]
 fn a_raider_posts_cleared_sites_and_a_hacker_from_the_same_system_finds_them() {
-    let board = Board::new();
+    let (board, me) = (Board::new(), mine());
     let now = Instant::now();
-    assert!(!board.due_from(server(), 100, now));
-    board.post(server(), 900, 100, "ABC-123", now);
-    assert!(board.due_from(server(), 100, now));
-    assert!(!board.due_from(server(), 101, now), "another home");
-    assert!(!board.due_from("127.0.0.1:2".parse().expect("literal"), 100, now));
-    assert!(board.is_cleared(server(), 900, "ABC-123", now));
-    assert!(!board.is_cleared(server(), 900, "XYZ-999", now));
-    assert!(!board.is_cleared(server(), 901, "ABC-123", now));
-    assert_eq!(board.systems_from(server(), 100, now), vec![900]);
+    assert!(!board.due_from(&me, server(), 100, now));
+    board.post(&me, server(), 900, 100, "ABC-123", now);
+    assert!(board.due_from(&me, server(), 100, now));
+    assert!(!board.due_from(&me, server(), 101, now), "another home");
+    assert!(!board.due_from(&me, "127.0.0.1:2".parse().expect("literal"), 100, now));
+    assert!(board.is_cleared(&me, server(), 900, "ABC-123", now));
+    assert!(!board.is_cleared(&me, server(), 900, "XYZ-999", now));
+    assert!(!board.is_cleared(&me, server(), 901, "ABC-123", now));
+    assert_eq!(board.systems_from(&me, server(), 100, now), [900].into());
     // A second post of the same site is one site.
-    board.post(server(), 900, 100, "ABC-123", now);
-    board.retire(server(), 900, "ABC-123");
-    assert!(!board.is_cleared(server(), 900, "ABC-123", now));
-    assert!(!board.due_from(server(), 100, now), "nothing left");
+    board.post(&me, server(), 900, 100, "ABC-123", now);
+    board.retire(&me, server(), 900, "ABC-123");
+    assert!(!board.is_cleared(&me, server(), 900, "ABC-123", now));
+    assert!(!board.due_from(&me, server(), 100, now), "nothing left");
+}
+
+#[test]
+fn a_rivals_cleared_sites_stay_its_own() {
+    let (board, me) = (Board::new(), mine());
+    let (ally, rival) = (Circle::alone(ALLY), Circle::alone(RIVAL));
+    let now = Instant::now();
+    board.post(&rival, server(), 900, 100, "ABC-123", now);
+    assert!(!board.due_from(&me, server(), 100, now));
+    assert!(!board.is_cleared(&me, server(), 900, "ABC-123", now));
+    board.post(&ally, server(), 901, 100, "DEF-456", now);
+    assert_eq!(board.systems_from(&me, server(), 100, now), [901].into());
+    // Worked by one of ours: the friend knows, the rival's entry stands.
+    board.retire(&me, server(), 901, "DEF-456");
+    assert!(!board.is_cleared(&ally, server(), 901, "DEF-456", now));
+    assert!(board.is_cleared(&rival, server(), 900, "ABC-123", now));
 }
 
 #[test]
 fn guards_come_back_after_the_ttl() {
-    let board = Board::new();
+    let (board, me) = (Board::new(), mine());
     let now = Instant::now();
-    board.post(server(), 900, 100, "ABC-123", now);
+    board.post(&me, server(), 900, 100, "ABC-123", now);
     let almost = now + CLEARED_TTL - Duration::from_secs(1);
-    assert!(board.is_cleared(server(), 900, "ABC-123", almost));
-    assert!(board.due_from(server(), 100, almost));
+    assert!(board.is_cleared(&me, server(), 900, "ABC-123", almost));
+    assert!(board.due_from(&me, server(), 100, almost));
     let late = now + CLEARED_TTL;
-    assert!(!board.is_cleared(server(), 900, "ABC-123", late));
-    assert!(!board.due_from(server(), 100, late));
-    assert!(board.systems_from(server(), 100, late).is_empty());
+    assert!(!board.is_cleared(&me, server(), 900, "ABC-123", late));
+    assert!(!board.due_from(&me, server(), 100, late));
+    assert!(board.systems_from(&me, server(), 100, late).is_empty());
 }
 
 // ---- the rules -------------------------------------------------------------------

@@ -589,10 +589,11 @@ fn tend_board(conn: &mut Conn, m: &mut Memory) {
         .filter(|&t| crate::mine_ladder::hull_of(t).is_some())
         .count();
     let (belt, now) = (m.foreman.belt, clock::instant());
+    let group = conn.circle().own();
     m.foreman.escort = crate::escort_board::with(|b| {
         match system {
             Some(s) if crate::escort_board::wants_escort(at_belt, miners, security) => {
-                b.post(me, s, belt, now)
+                b.post(me, group, s, belt, now)
             }
             _ => b.withdraw(me),
         }

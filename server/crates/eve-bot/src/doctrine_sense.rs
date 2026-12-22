@@ -35,6 +35,7 @@
 //! inverted, its prose ("more distinct hulls and observers push it up") is
 //! this.
 
+use crate::circle::Circle;
 use crate::doctrine::{Doctrine, Family, Layer};
 use crate::doctrine_fit::{Kind, Library};
 use crate::hull_choice::Class;
@@ -239,6 +240,8 @@ pub fn local_counts(roster: &crate::chat::Roster) -> BTreeMap<Group, u32> {
 pub struct Sighting {
     /// The pilot's character id.
     pub observer: i64,
+    /// The group it reports to ([`crate::circle`]).
+    pub group: Group,
     pub system: i64,
     pub at_s: u64,
     /// The full-sphere d-scan: pilots' ships by hull, no owner. `None`: no
@@ -1257,7 +1260,8 @@ pub struct Board {
 #[derive(Debug, Default)]
 struct BoardInner {
     sightings: BTreeMap<i64, Sighting>,
-    evidence: VecDeque<KillEvidence>,
+    /// Each report once, with the groups whose pilots read it.
+    evidence: VecDeque<(KillEvidence, BTreeSet<Group>)>,
 }
 
 impl Board {
@@ -1274,33 +1278,40 @@ impl Board {
         b.sightings.insert(s.observer, s);
     }
 
-    /// Kill evidence a member read (each report kept once).
-    pub fn post_kills(&self, kills: Vec<KillEvidence>) {
+    /// Kill evidence a member of `group` read (each report kept once).
+    pub fn post_kills(&self, group: Group, kills: Vec<KillEvidence>) {
         let mut b = self.lock();
         for ev in kills {
-            if b.evidence.iter().any(|k| k.kill_id == ev.kill_id) {
+            if let Some((_, who)) = b.evidence.iter_mut().find(|(k, _)| k.kill_id == ev.kill_id) {
+                who.insert(group);
                 continue;
             }
             if b.evidence.len() >= MAX_EVIDENCE {
                 b.evidence.pop_front();
             }
-            b.evidence.push_back(ev);
+            b.evidence.push_back((ev, [group].into()));
         }
     }
 
-    /// Fresh sightings of `system`.
-    pub fn sightings(&self, system: i64, now_s: u64) -> Vec<Sighting> {
+    /// Fresh sightings of `system`, of the pilots `reader` hears from.
+    pub fn sightings(&self, reader: &Circle, system: i64, now_s: u64) -> Vec<Sighting> {
         self.lock()
             .sightings
             .values()
+            .filter(|s| reader.reads(s.group))
             .filter(|s| s.system == system && now_s.saturating_sub(s.at_s) <= SIGHTING_STALE_S)
             .cloned()
             .collect()
     }
 
-    /// The kill evidence held, oldest first.
-    pub fn evidence(&self) -> Vec<KillEvidence> {
-        self.lock().evidence.iter().cloned().collect()
+    /// The kill evidence `reader` hears of, oldest first.
+    pub fn evidence(&self, reader: &Circle) -> Vec<KillEvidence> {
+        self.lock()
+            .evidence
+            .iter()
+            .filter(|(_, who)| who.iter().any(|&g| reader.reads(g)))
+            .map(|(ev, _)| ev.clone())
+            .collect()
     }
 
     /// Drop a member's sighting (it logged off or left).
@@ -1337,6 +1348,7 @@ mod tests {
     fn sighting(observer: i64, s: Option<&[(i64, u32)]>) -> Sighting {
         Sighting {
             observer,
+            group: G_ME,
             system: SYS,
             at_s: NOW,
             scan: s.map(scan),
@@ -1837,14 +1849,26 @@ mod tests {
             at_s: NOW - 10 * SIGHTING_STALE_S,
             ..sighting(2, None)
         });
-        let got = b.sightings(SYS, NOW);
+        let me = Circle::alone(G_ME);
+        let got = b.sightings(&me, SYS, NOW);
         assert_eq!(got.len(), 1, "one per observer, none stale");
         assert_eq!(got[0].scan.as_ref().unwrap()[&H_CRUI], 2);
-        b.post_kills(s.kills.iter().cloned().collect());
-        b.post_kills(s.kills.iter().cloned().collect());
-        assert_eq!(b.evidence().len(), 3);
+        b.post_kills(G_ME, s.kills.iter().cloned().collect());
+        b.post_kills(G_ME, s.kills.iter().cloned().collect());
+        assert_eq!(b.evidence(&me).len(), 3);
+        // A rival sees neither, until its own pilots read the same report.
+        let rival = Circle::alone(G_A);
+        assert!(b.sightings(&rival, SYS, NOW).is_empty());
+        assert!(b.evidence(&rival).is_empty());
+        b.post_kills(G_A, s.kills.iter().take(1).cloned().collect());
+        assert_eq!(b.evidence(&rival).len(), 1);
+        assert_eq!(b.evidence(&me).len(), 3);
+        // A friend hears what we do.
+        let friend = Circle::new(G_B, std::sync::Arc::new([G_ME].into()));
+        assert_eq!(b.sightings(&friend, SYS, NOW).len(), 1);
+        assert_eq!(b.evidence(&friend).len(), 3);
         b.forget(1);
-        assert!(b.sightings(SYS, NOW).is_empty());
+        assert!(b.sightings(&me, SYS, NOW).is_empty());
     }
 
     #[test]

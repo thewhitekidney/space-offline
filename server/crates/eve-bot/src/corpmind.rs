@@ -517,6 +517,38 @@ impl HallState {
             .unwrap_or(corp)
     }
 
+    /// **The corporations that share what they know with `corp`**
+    /// ([`crate::circle`]): those of its alliance, and those blue to it both
+    /// ways (either side's corporation or alliance may hold the contact; a
+    /// red one held by any of them ends it).
+    pub fn shares_with(&self, corp: i64) -> BTreeSet<Group> {
+        let alliance = |c: i64| self.corps.get(&c).and_then(|m| m.alliance);
+        let blue = |from: i64, to: i64| {
+            let held = |o: i64| {
+                [Some(to), alliance(to)]
+                    .into_iter()
+                    .flatten()
+                    .map(move |t| (o, t))
+            };
+            let all: Vec<Stance> = [Some(from), alliance(from)]
+                .into_iter()
+                .flatten()
+                .flat_map(held)
+                .map(|(o, t)| self.stances.get(o, t))
+                .collect();
+            all.contains(&Stance::Blue) && !all.contains(&Stance::Red)
+        };
+        self.corps
+            .keys()
+            .copied()
+            .filter(|&c| c != corp)
+            .filter(|&c| {
+                (alliance(c).is_some() && alliance(c) == alliance(corp))
+                    || (blue(corp, c) && blue(c, corp))
+            })
+            .collect()
+    }
+
     /// The bot corps a group's view is held by: the alliance's bot member
     /// corps, or the corp itself if a bot runs it.
     pub(crate) fn viewers(&self, g: Group) -> Vec<i64> {
@@ -4289,6 +4321,52 @@ mod tests {
         assert_eq!(row_i64(&row, "officeID"), Some(100_000_007));
         assert_eq!(row_i64(&row, "nope"), None);
         assert_eq!(row_i64(&PyValue::Int(1), "stationID"), None);
+    }
+
+    #[test]
+    fn a_corporation_shares_inside_its_alliance_and_with_mutual_blues() {
+        const AL: i64 = 99_000_077;
+        let run = |held: &[(i64, i64, Stance)], alliances: [Option<i64>; 2]| {
+            let mut st = two_corps();
+            st.corps.get_mut(&C1).unwrap().alliance = alliances[0];
+            st.corps.get_mut(&C2).unwrap().alliance = alliances[1];
+            for &(o, t, stance) in held {
+                let since = Some(0);
+                st.stances
+                    .held
+                    .insert((o, t), society::Held { stance, since });
+            }
+            let (a, b) = (st.shares_with(C1), st.shares_with(C2));
+            assert_eq!(a.contains(&C2), b.contains(&C1), "both ways");
+            assert!(!a.contains(&C1));
+            a.contains(&C2)
+        };
+        let (blue, red) = (Stance::Blue, Stance::Red);
+        for (what, held, alliances, want) in [
+            ("strangers", vec![], [None, None], false),
+            ("one alliance", vec![], [Some(AL), Some(AL)], true),
+            ("one side blue", vec![(C1, C2, blue)], [None, None], false),
+            (
+                "both blue",
+                vec![(C1, C2, blue), (C2, C1, blue)],
+                [None, None],
+                true,
+            ),
+            (
+                "blue by the alliance",
+                vec![(C1, AL, blue), (AL, C1, blue)],
+                [None, Some(AL)],
+                true,
+            ),
+            (
+                "a red ends it",
+                vec![(C1, AL, blue), (AL, C1, blue), (C2, C1, red)],
+                [None, Some(AL)],
+                false,
+            ),
+        ] {
+            assert_eq!(run(&held, alliances), want, "{what}");
+        }
     }
 
     #[test]

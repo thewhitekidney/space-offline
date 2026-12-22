@@ -17,6 +17,7 @@
 //! assertions are about the trip's shape and the game's end.
 
 use super::common::{SYSTEM, config, gm, login, pilot, serve};
+use eve_bot::circle::Circle;
 use eve_bot::explore_roam::{self as roam, Nerve};
 use eve_bot::hacker;
 use eve_bot::probe::{self, Kind};
@@ -363,7 +364,7 @@ fn a_roaming_hacker_travels_one_jump_hacks_a_site_there_and_returns() {
     assert_eq!(c.session().solar_system_id2(), Some(SYSTEM), "{said}");
     assert!(
         probe::LEDGER
-            .of_kind(addr, Kind::Data)
+            .of_kind(&c.circle(), addr, Kind::Data)
             .iter()
             .any(|(s, t)| *s == FAR && Some(t) == trip.sites.first()),
         "the far site is on the shared ledger"
@@ -465,7 +466,7 @@ fn a_stranger_at_the_far_gate_turns_a_steady_explorer_round() {
     assert_eq!(c.session().station_id(), Some(home), "{said}");
     assert!(
         matches!(
-            roam::DANGER.recent((addr, FAR), std::time::Instant::now()),
+            roam::DANGER.recent(&c.circle(), (addr, FAR), std::time::Instant::now()),
             roam::Threat::Hostile(_)
         ),
         "the next explorer knows"
@@ -513,7 +514,54 @@ fn a_roaming_prober_leaves_an_empty_home_and_books_the_far_signature() {
     let sig = second.found.expect("a signature in the far system");
     assert_eq!(sig.solar_system_id, FAR);
     assert_eq!(sig.kind, Kind::Data);
-    assert!(ledger.knows((addr, FAR), &sig.target_id));
+    assert!(ledger.knows(&c.circle(), (addr, FAR), &sig.target_id));
+}
+
+/// **What a rival posts stays its own; what a friend posts is heard.** One
+/// other corporation has scanned the home system out and met a hostile in the
+/// far one. While it is a friend the explorer believes both and goes home;
+/// when it is not, the explorer scans home itself and flies to the far one.
+#[test]
+fn an_explorer_acts_on_a_friends_word_and_never_on_a_rivals() {
+    let addr = start_roam(vec![pilot(HACKER, "Scout", 100_000_001)]);
+    let mut c = login(addr, "Scout");
+    gear(&mut c);
+    let hull = c.hangar_items().expect("the hangar lists");
+    let hull = hull.iter().find(|r| r.type_id == FRIGATE).expect("a hull");
+    c.board(hull.item_id).expect("boards");
+    let home = c.session().station_id().expect("docked");
+    let map = roam_map();
+    let trips = Trips {
+        map: &map,
+        floor: travel::SECURITY_FLOOR,
+    };
+    let other = Circle::alone(98_000_077);
+    let ledger = probe::Ledger::new();
+    let now = eve_bot::clock::instant();
+    ledger.mark_done(&other, (addr, SYSTEM), now);
+    roam::DANGER.record(&other, (addr, FAR), roam::Threat::Hostile(1), now);
+    let explore = |c: &mut eve_bot::Conn| {
+        probe::explore_with(c, &ledger, Some(trips), Some(steady())).expect("explores")
+    };
+
+    explore(&mut c); // Docked: outfits, and remembers home.
+    c.undock().expect("undocks");
+    c.bind_ballpark(SYSTEM).expect("binds");
+    c.set_allies([other.own()].into());
+    let friend = explore(&mut c);
+    let said = friend.summary();
+    assert_eq!(friend.jumped_to, None, "the far system is hot: {said}");
+    assert_eq!(friend.docked_at, Some(home), "{said}");
+
+    c.undock().expect("undocks");
+    c.bind_ballpark(SYSTEM).expect("binds");
+    c.set_allies(Default::default());
+    let looked = |c: &eve_bot::Conn| ledger.done_recently(&c.circle(), (addr, SYSTEM), now);
+    assert!(!looked(&c), "a friend scanned home, so it did not: {said}");
+    let rival = explore(&mut c);
+    let said = rival.summary();
+    assert!(looked(&c), "it looks for itself: {said}");
+    assert_eq!(rival.jumped_to, Some(FAR), "{said}");
 }
 
 /// SKILLGATE: an analyzer in the hangar that the skills do not fit yet ends

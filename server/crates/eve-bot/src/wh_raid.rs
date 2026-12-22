@@ -44,14 +44,16 @@
 //! Every rule and number here is **[A] policy**, each with its falsifier.
 
 use crate::brain::{self, Act, ActKind, GIVE_UP_AFTER, Homing, Memory, Observation};
+use crate::circle::Circle;
 use crate::clock;
 use crate::explore_roam as roam;
 use crate::probe;
 use crate::roles::{Lacks, RoleSpec, Summary};
 use crate::site_runner;
+use crate::society::Group;
 use crate::wh_dive::{self, Leads};
 use crate::{Conn, Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -148,8 +150,8 @@ pub fn capable(cap: Option<i64>) -> bool {
 
 // ---- the board --------------------------------------------------------------
 
-/// Where a server's cleared sites are: `(server, J-space system)`.
-type Pitch = (SocketAddr, i64);
+/// Where a group's cleared sites are: `(server, J-space system, group)`.
+type Pitch = (SocketAddr, i64, Group);
 
 /// The sites of one J-space system whose guards were killed.
 #[derive(Debug, Clone, PartialEq)]
@@ -160,8 +162,8 @@ pub struct Cleared {
     pub targets: Vec<(String, Instant)>,
 }
 
-/// **The guard-cleared sites** (module header): raiders post, hackers read.
-/// Per process, like [`site_runner::Board`]: the bots' own etiquette.
+/// **The guard-cleared sites** (module header): raiders post, hackers of
+/// their own group and its friends read ([`crate::circle`]).
 #[derive(Debug)]
 pub struct Board {
     inner: Mutex<Option<BTreeMap<Pitch, Cleared>>>,
@@ -179,65 +181,80 @@ impl Board {
         f(g.get_or_insert_with(BTreeMap::new))
     }
 
-    /// A raider cleared `target` in J-space `system`, entered from `from`.
-    pub fn post(&self, server: SocketAddr, system: i64, from: i64, target: &str, now: Instant) {
+    /// A raider of `who` cleared `target` in J-space `system`, entered from
+    /// `from`.
+    pub fn post(
+        &self,
+        who: &Circle,
+        server: SocketAddr,
+        system: i64,
+        from: i64,
+        target: &str,
+        now: Instant,
+    ) {
         self.with(|m| {
-            let c = m.entry((server, system)).or_insert_with(|| Cleared {
-                from,
-                targets: Vec::new(),
-            });
+            let c = m
+                .entry((server, system, who.own()))
+                .or_insert_with(|| Cleared {
+                    from,
+                    targets: Vec::new(),
+                });
             c.from = from;
             c.targets.retain(|(t, _)| t != target);
             c.targets.push((target.to_owned(), now));
         });
     }
 
-    /// Is `target` in `system` cleared, and not yet respawned?
-    pub fn is_cleared(&self, server: SocketAddr, system: i64, target: &str, now: Instant) -> bool {
+    /// Is `target` in `system` cleared, as far as `who` has heard, and not
+    /// yet respawned?
+    pub fn is_cleared(
+        &self,
+        who: &Circle,
+        server: SocketAddr,
+        system: i64,
+        target: &str,
+        now: Instant,
+    ) -> bool {
         self.with(|m| {
-            m.get(&(server, system)).is_some_and(|c| {
-                c.targets
-                    .iter()
-                    .any(|(t, at)| t == target && now.saturating_duration_since(*at) < CLEARED_TTL)
-            })
+            m.iter()
+                .filter(|((s, sys, g), _)| *s == server && *sys == system && who.reads(*g))
+                .flat_map(|(_, c)| &c.targets)
+                .any(|(t, at)| t == target && now.saturating_duration_since(*at) < CLEARED_TTL)
         })
     }
 
     /// Whether some J-space system entered from k-space `from` holds a
-    /// cleared site.
-    pub fn due_from(&self, server: SocketAddr, from: i64, now: Instant) -> bool {
-        self.with(|m| {
-            m.iter().any(|((s, _), c)| {
-                *s == server
-                    && c.from == from
-                    && c.targets
-                        .iter()
-                        .any(|(_, at)| now.saturating_duration_since(*at) < CLEARED_TTL)
-            })
-        })
+    /// cleared site `who` has heard of.
+    pub fn due_from(&self, who: &Circle, server: SocketAddr, from: i64, now: Instant) -> bool {
+        !self.systems_from(who, server, from, now).is_empty()
     }
 
-    /// The J-space systems entered from `from` with a cleared site.
-    pub fn systems_from(&self, server: SocketAddr, from: i64, now: Instant) -> Vec<i64> {
+    /// The J-space systems entered from k-space `from` with a cleared site
+    /// `who` has heard of.
+    pub fn systems_from(
+        &self,
+        who: &Circle,
+        server: SocketAddr,
+        from: i64,
+        now: Instant,
+    ) -> BTreeSet<i64> {
+        let fresh = |at: &Instant| now.saturating_duration_since(*at) < CLEARED_TTL;
         self.with(|m| {
             m.iter()
-                .filter(|((s, _), c)| {
-                    *s == server
-                        && c.from == from
-                        && c.targets
-                            .iter()
-                            .any(|(_, at)| now.saturating_duration_since(*at) < CLEARED_TTL)
-                })
-                .map(|((_, sys), _)| *sys)
+                .filter(|((s, _, g), c)| *s == server && c.from == from && who.reads(*g))
+                .filter(|(_, c)| c.targets.iter().any(|(_, at)| fresh(at)))
+                .map(|((_, sys, _), _)| *sys)
                 .collect()
         })
     }
 
-    /// A hacker worked `target`: it is not cleared for a second one.
-    pub fn retire(&self, server: SocketAddr, system: i64, target: &str) {
+    /// A hacker of `who` worked `target`: it is not cleared for a second one.
+    pub fn retire(&self, who: &Circle, server: SocketAddr, system: i64, target: &str) {
         self.with(|m| {
-            if let Some(c) = m.get_mut(&(server, system)) {
-                c.targets.retain(|(t, _)| t != target);
+            for ((s, sys, g), c) in m.iter_mut() {
+                if *s == server && *sys == system && who.reads(*g) {
+                    c.targets.retain(|(t, _)| t != target);
+                }
             }
         });
     }
@@ -641,7 +658,7 @@ fn come_out(c: &mut Conn, m: &mut Memory) -> Result<()> {
     let now = clock::instant();
     if let (Some(system), Some(from)) = (system, from) {
         for t in &cleared {
-            BOARD.post(server, system, from, t, now);
+            BOARD.post(&c.circle(), server, system, from, t, now);
         }
     }
     let salvage: i64 = c
@@ -672,7 +689,7 @@ pub fn hack_dive_due(c: &mut Conn) -> bool {
     let (Some(system), Ok(server)) = (c.session().solar_system_id2(), server_of(c)) else {
         return false;
     };
-    BOARD.due_from(server, system, clock::instant())
+    BOARD.due_from(&c.circle(), server, system, clock::instant())
 }
 
 /// **One hacking dive** ([`crate::hacker::run_dive`]): in through a hole
@@ -685,14 +702,16 @@ pub fn hack_dive(c: &mut Conn, name: &str, seed: u64) -> Result<crate::hacker::T
         .solar_system_id2()
         .ok_or_else(|| Error::NotSent("hack dive: docked with no system".to_owned()))?;
     let now = clock::instant();
-    let want = BOARD.systems_from(server, home, now);
+    let who = c.circle();
+    let want = BOARD.systems_from(&who, server, home, now);
     let enter = move |c: &mut Conn| -> Result<Option<[f64; 3]>> {
         let e = wh_dive::dive_in_where(c, Leads::JSpace, &|landed, _| want.contains(&landed))?;
         Ok(e.map(|e| e.arrival))
     };
     let exit = |c: &mut Conn, arrival: Option<[f64; 3]>| wh_dive::come_out(c, arrival);
-    let allowed =
-        move |system: i64, target: &str| BOARD.is_cleared(server, system, target, clock::instant());
+    let allowed = |system: i64, target: &str| {
+        BOARD.is_cleared(&who, server, system, target, clock::instant())
+    };
     let dive = crate::hacker::Dive {
         enter: &enter,
         exit: &exit,
@@ -702,8 +721,8 @@ pub fn hack_dive(c: &mut Conn, name: &str, seed: u64) -> Result<crate::hacker::T
     // A worked site is not cleared for a second hacker.
     if let Ok(t) = &trip {
         for target in &t.sites {
-            for sys in BOARD.systems_from(server, home, clock::instant()) {
-                BOARD.retire(server, sys, target);
+            for sys in BOARD.systems_from(&who, server, home, clock::instant()) {
+                BOARD.retire(&who, server, sys, target);
             }
         }
     }
