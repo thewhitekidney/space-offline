@@ -299,19 +299,45 @@ fn compare(op: i64, left: i64, right: i64) -> Option<bool> {
     })
 }
 
+/// The longest [`OP_LIKE`] pattern read, in characters **[A]**: several times
+/// the longest name it is compared with. A longer one matches nobody.
+/// Falsified by a client whose search box takes more.
+const MAX_LIKE: usize = 256;
+
 /// SQL `LIKE` with `%` (any run) and `_` (one character), case-blind.
+///
+/// Two cursors and one place to come back to: a mismatch lets the **last** `%`
+/// take one more character, and no earlier one is ever tried again, so the
+/// work is at most text times pattern.
 fn like(text: &str, pattern: &str) -> bool {
-    fn go(t: &[char], p: &[char]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some('%') => (0..=t.len()).any(|i| go(&t[i..], &p[1..])),
-            Some('_') => !t.is_empty() && go(&t[1..], &p[1..]),
-            Some(c) => t.first() == Some(c) && go(&t[1..], &p[1..]),
-        }
+    if pattern.chars().nth(MAX_LIKE).is_some() {
+        return false;
     }
     let t: Vec<char> = text.to_lowercase().chars().collect();
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    go(&t, &p)
+    let (mut ti, mut pi) = (0, 0);
+    // The last `%`: the pattern index after it, and where its run ends in `t`.
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        match p.get(pi) {
+            Some('%') => {
+                pi += 1;
+                star = Some((pi, ti));
+            }
+            Some(c) if *c == '_' || *c == t[ti] => {
+                ti += 1;
+                pi += 1;
+            }
+            _ => {
+                let Some((after, end)) = star.as_mut() else {
+                    return false;
+                };
+                *end += 1;
+                (pi, ti) = (*after, *end);
+            }
+        }
+    }
+    p[pi..].iter().all(|c| *c == '%')
 }
 
 fn text_op(op: i64, name: &str, needle: &str) -> bool {
@@ -565,6 +591,62 @@ mod tests {
         assert!(!matches(&s, &[has_a.clone(), has_b(JOIN_AND)], o));
         assert!(matches(&s, &[has_a.clone(), has_b(JOIN_OR)], o));
         assert!(!matches(&s, &[], o));
+    }
+
+    /// Every short text and pattern over a small alphabet, against the
+    /// definition of `LIKE` written as plain recursion.
+    #[test]
+    fn like_agrees_with_its_definition() {
+        fn define(t: &[u8], p: &[u8]) -> bool {
+            match p.first() {
+                None => t.is_empty(),
+                Some(b'%') => (0..=t.len()).any(|i| define(&t[i..], &p[1..])),
+                Some(b'_') => !t.is_empty() && define(&t[1..], &p[1..]),
+                Some(c) => t.first() == Some(c) && define(&t[1..], &p[1..]),
+            }
+        }
+        fn words(alphabet: &str, longest: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut from = 0;
+            for _ in 0..longest {
+                let to = all.len();
+                for i in from..to {
+                    for c in alphabet.chars() {
+                        all.push(format!("{}{c}", all[i]));
+                    }
+                }
+                from = to;
+            }
+            all
+        }
+        for t in words("ab", 5) {
+            for p in words("ab%_", 4) {
+                assert_eq!(
+                    like(&t, &p),
+                    define(t.as_bytes(), p.as_bytes()),
+                    "{t:?} {p:?}"
+                );
+            }
+        }
+        assert!(like("Ünder", "ü_D%"), "case-blind, by character");
+    }
+
+    /// A pattern of many runs over a long text answers at once. On a thread
+    /// with a deadline, so a slow answer fails the test and does not hang it.
+    #[test]
+    fn like_does_not_backtrack_over_earlier_runs() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(like(&"a".repeat(37), &format!("{}b", "%a".repeat(18))));
+        });
+        let answer = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(answer, Ok(false));
+    }
+
+    #[test]
+    fn a_pattern_past_the_cap_matches_nobody() {
+        assert!(like("name", &"%".repeat(MAX_LIKE)));
+        assert!(!like("name", &"%".repeat(MAX_LIKE + 1)));
     }
 
     #[test]
