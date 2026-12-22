@@ -63,6 +63,11 @@ pub const MAX_CONNS: usize = 16;
 /// The longest request head read.
 pub const MAX_HEAD: usize = 8192;
 const IO_WAIT: Duration = Duration::from_secs(5);
+/// How long a connection has in all, from its accept to the last byte of the
+/// answer; [`IO_WAIT`] still bounds each silence. **[A]** 30 s: a `POST` may
+/// wait [`ACTION_WAIT`] for the clock, and the largest answer is a page over
+/// SSH. Falsified by: an answer cut short in a browser on a slow link.
+const REQUEST_WAIT: Duration = Duration::from_secs(30);
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const ADMIN_JS: &str = include_str!("../web/admin.js");
@@ -1497,35 +1502,79 @@ impl Shared {
     }
 }
 
+/// One of the [`MAX_CONNS`] places, given back when dropped: on a return, a
+/// panic, or a thread that did not start.
+struct Place(Arc<Shared>);
+
+impl Place {
+    fn take(shared: &Arc<Shared>) -> Option<Place> {
+        let place = Place(Arc::clone(shared));
+        (shared.active.fetch_add(1, Ordering::SeqCst) < MAX_CONNS).then_some(place)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Accept connections on `listener`, one short-lived thread each.
 pub fn serve(listener: TcpListener, shared: Arc<Shared>) -> io::Result<()> {
+    serve_within(listener, shared, REQUEST_WAIT)
+}
+
+/// [`serve`] with a connection's time in all given.
+fn serve_within(listener: TcpListener, shared: Arc<Shared>, limit: Duration) -> io::Result<()> {
     std::thread::Builder::new()
         .name("admin-web".to_owned())
         .spawn(move || {
             for stream in listener.incoming().flatten() {
-                if shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
-                    shared.active.fetch_sub(1, Ordering::SeqCst);
+                let by = crate::game_clock::clock::wall() + limit;
+                let Some(place) = Place::take(&shared) else {
                     continue;
-                }
-                let s = Arc::clone(&shared);
-                let spawned = std::thread::Builder::new()
+                };
+                // Not started: the closure goes, and the place with it.
+                let _ = std::thread::Builder::new()
                     .name("admin-conn".to_owned())
                     .stack_size(256 * 1024)
-                    .spawn(move || {
-                        answer(stream, &s);
-                        s.active.fetch_sub(1, Ordering::SeqCst);
-                    });
-                if spawned.is_err() {
-                    shared.active.fetch_sub(1, Ordering::SeqCst);
-                }
+                    .spawn(move || answer(stream, &place.0, by));
             }
         })?;
     Ok(())
 }
 
-fn answer(mut stream: TcpStream, shared: &Shared) {
-    let _ = stream.set_read_timeout(Some(IO_WAIT));
-    let _ = stream.set_write_timeout(Some(IO_WAIT));
+/// What one more read or write may take: [`IO_WAIT`], or what is left until
+/// `by`; an error once that has passed.
+fn io_left(by: Instant) -> io::Result<Option<Duration>> {
+    let left = by.saturating_duration_since(crate::game_clock::clock::wall());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(Some(left.min(IO_WAIT)))
+}
+
+/// One read that keeps to `by`.
+fn read_by(stream: &mut TcpStream, chunk: &mut [u8], by: Instant) -> io::Result<usize> {
+    stream.set_read_timeout(io_left(by)?)?;
+    stream.read(chunk)
+}
+
+/// The whole of `bytes`, or as much as goes out until `by`.
+fn write_by(stream: &mut TcpStream, mut bytes: &[u8], by: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        stream.set_write_timeout(io_left(by)?)?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn answer(mut stream: TcpStream, shared: &Shared, by: Instant) {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let head_end = loop {
@@ -1535,7 +1584,7 @@ fn answer(mut stream: TcpStream, shared: &Shared) {
         if buf.len() >= MAX_HEAD {
             break None;
         }
-        match stream.read(&mut chunk) {
+        match read_by(&mut stream, &mut chunk, by) {
             Ok(0) | Err(_) => break None,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
@@ -1551,7 +1600,7 @@ fn answer(mut stream: TcpStream, shared: &Shared) {
             } else {
                 let mut body = buf[(end + 4).min(buf.len())..].to_vec();
                 while body.len() < want {
-                    match stream.read(&mut chunk) {
+                    match read_by(&mut stream, &mut chunk, by) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => body.extend_from_slice(&chunk[..n]),
                     }
@@ -1571,7 +1620,7 @@ fn answer(mut stream: TcpStream, shared: &Shared) {
         (Some(h), _) => route(shared, &h.method, &h.target, get_token(&h)),
         (None, _) => Response::error(400, "bad request"),
     };
-    let _ = stream.write_all(&resp.to_bytes());
+    let _ = write_by(&mut stream, &resp.to_bytes(), by);
     let _ = stream.flush();
 }
 
@@ -2350,5 +2399,59 @@ mod tests {
         let other =
             parse_head_full("GET /x HTTP/1.1\r\nAuthorization: Basic abc\r\n").expect("head");
         assert_eq!(other.bearer, None);
+    }
+
+    /// A place comes back when its thread returns and when it panics.
+    #[test]
+    fn a_place_is_given_back_on_a_panic_too() {
+        let s = Arc::new(shared_with(Vec::new()));
+        let place = Place::take(&s).expect("free");
+        let t = std::thread::spawn(move || {
+            let _place = place;
+            panic!("invented: a handler that panics");
+        });
+        assert!(t.join().is_err());
+        assert_eq!(s.active.load(Ordering::SeqCst), 0);
+        let held: Vec<_> = (0..MAX_CONNS).map(|_| Place::take(&s)).collect();
+        assert!(held.iter().all(Option::is_some));
+        assert!(Place::take(&s).is_none(), "past the cap");
+        assert_eq!(s.active.load(Ordering::SeqCst), MAX_CONNS);
+        drop(held);
+        assert_eq!(s.active.load(Ordering::SeqCst), 0);
+    }
+
+    /// A request that trickles in, or an answer that trickles out, ends at
+    /// the one deadline though no single read or write is ever late.
+    #[test]
+    fn a_trickled_request_ends_at_its_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let s = Arc::new(shared_with(Vec::new()));
+        let limit = Duration::from_millis(400);
+        serve_within(listener, Arc::clone(&s), limit).expect("serve");
+        let mut c = TcpStream::connect(addr).expect("connect");
+        c.set_read_timeout(Some(Duration::from_millis(20)))
+            .expect("timeout");
+        let started = Instant::now();
+        let mut got = [0u8; 256];
+        // One header byte every 20 ms, never the blank line.
+        c.write_all(b"GET / HTTP/1.1\r\nX: ").expect("write");
+        let ended = loop {
+            let _ = c.write_all(b"x");
+            match c.read(&mut got) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                _ => break started.elapsed(),
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "never ended");
+        };
+        assert!(ended >= limit / 2, "{ended:?}");
+        while s.active.load(Ordering::SeqCst) > 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "place kept");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
