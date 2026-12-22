@@ -913,6 +913,9 @@ pub struct Saver {
     /// while taking another lock, so the clock may take it under the world
     /// lock.
     written: Arc<Mutex<SaveWrites>>,
+    /// The size of the last text the thread finished writing; 0 before the
+    /// first.
+    last_bytes: Arc<AtomicU64>,
     generation: AtomicU64,
     said_closed: AtomicBool,
 }
@@ -927,17 +930,20 @@ impl Saver {
         let disk = Arc::clone(&store);
         let written = Arc::new(Mutex::new(SaveWrites::default()));
         let tally = Arc::clone(&written);
+        let last_bytes = Arc::new(AtomicU64::new(0));
+        let size = Arc::clone(&last_bytes);
         let thread = std::thread::Builder::new()
             .name("world-saver".to_owned())
             .spawn(move || {
                 let _lock = lock;
-                saver_loop(&disk, &rx, &tally);
+                saver_loop(&disk, &rx, &tally, &size);
             })?;
         Ok(Saver {
             store,
             tx: Mutex::new(Some(tx)),
             thread: Mutex::new(Some(thread)),
             written,
+            last_bytes,
             generation: AtomicU64::new(0),
             said_closed: AtomicBool::new(false),
         })
@@ -981,7 +987,9 @@ impl Store for Saver {
     /// with no lock (PERF-SAVE: the render used to run here, under the
     /// caller's world lock). `Ok` means *handed over*: a failed write is
     /// logged there, as a failed save always was, and never fails the
-    /// player's call. The render and write times arrive through
+    /// player's call. The cost's `bytes` are the last finished save's, since
+    /// this one has no size yet; its times stay zero, because neither the
+    /// render nor the write held the caller. Those arrive through
     /// [`Store::take_writes`].
     fn save_owned(&self, snapshot: Snapshot) -> io::Result<SaveCost> {
         let Some(tx) = self.sender() else {
@@ -999,7 +1007,10 @@ impl Store for Saver {
         };
         tx.send(SaveJob::Write(Box::new(rendered)))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the world saver is gone"))?;
-        Ok(SaveCost::default())
+        Ok(SaveCost {
+            bytes: self.last_bytes.load(Ordering::Relaxed),
+            ..SaveCost::default()
+        })
     }
 
     fn take_writes(&self) -> SaveWrites {
@@ -1029,9 +1040,14 @@ impl Drop for Saver {
 
 /// The `world-saver` thread: write the newest text, answer flushes, and end
 /// when every sender is gone, after writing what was queued. Each write is
-/// added to `written` for the clock's `[save]` line (E1b); the thread
-/// prints nothing of its own but a failure.
-fn saver_loop(store: &FileStore, rx: &mpsc::Receiver<SaveJob>, written: &Mutex<SaveWrites>) {
+/// added to `written` for the clock's `[save]` line (E1b), and its size kept
+/// in `last_bytes`; the thread prints nothing of its own but a failure.
+fn saver_loop(
+    store: &FileStore,
+    rx: &mpsc::Receiver<SaveJob>,
+    written: &Mutex<SaveWrites>,
+    last_bytes: &AtomicU64,
+) {
     while let Ok(first) = rx.recv() {
         let mut newest: Option<Box<Rendered>> = None;
         let mut acks = Vec::new();
@@ -1048,12 +1064,15 @@ fn saver_loop(store: &FileStore, rx: &mpsc::Receiver<SaveJob>, written: &Mutex<S
             let tainted = r.snapshot.tainted;
             drop(r.snapshot);
             match store.write_rendered(&text, tainted) {
-                Ok(()) => written.lock().unwrap_or_else(|e| e.into_inner()).observe(
-                    text.len() as u64,
-                    start.elapsed(),
-                    coalesced,
-                    r.generation,
-                ),
+                Ok(()) => {
+                    last_bytes.store(text.len() as u64, Ordering::Relaxed);
+                    written.lock().unwrap_or_else(|e| e.into_inner()).observe(
+                        text.len() as u64,
+                        start.elapsed(),
+                        coalesced,
+                        r.generation,
+                    );
+                }
                 Err(e) => crate::errln!("[world] save failed: {e}"),
             }
         }
@@ -2468,6 +2487,12 @@ mod tests {
         let bytes = direct.bytes;
         assert!(w.bytes >= bytes && w.max <= w.total, "{w:?}");
         assert_eq!(saver.take_writes(), SaveWrites::default(), "taken once");
+        // The next save carries the size of the last one finished.
+        let next = saver.save_timed(&sample_with(6.0)).expect("handed over");
+        saver.flush();
+        let size = fs::metadata(&path).expect("written").len();
+        assert!(size > 0);
+        assert_eq!(next.bytes, size, "same digits, so the same size");
         // A store that writes on the caller times its write there instead.
         assert!(direct.bytes > 0);
         let _ = fs::remove_dir_all(&dir);

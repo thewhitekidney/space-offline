@@ -149,7 +149,8 @@ pub struct SaveCost {
     /// directory fsync. Zero when a saver writes it off the lock (CP52):
     /// that write arrives later as [`SaveWrites`].
     pub write: Duration,
-    /// The rendered size in bytes.
+    /// The rendered size in bytes. From a saver, the last finished save's
+    /// (this one is not rendered yet; 0 before the first).
     pub bytes: u64,
 }
 
