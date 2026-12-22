@@ -358,6 +358,12 @@ pub const USE_SLEEP: &str = "use thread::sleep";
 /// shifts lines does not trip it. `clock.rs` itself is exempt.
 pub const SANCTIONED: &[(&str, &str, usize, &str)] = &[
     (
+        "account_book.rs",
+        "wait_timeout",
+        2,
+        "kept real: a login's wait for its turn and for a hash slot, inside the client's own wait",
+    ),
+    (
         "admin_web.rs",
         "recv_timeout(",
         1,

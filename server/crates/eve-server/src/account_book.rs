@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// The delta kind (`crate::delta_kinds::KINDS`):
@@ -58,7 +58,8 @@ pub const SCHEME: &str = "pbkdf2-sha256";
 /// PBKDF2 iterations for a new account. [A] slow enough that a leaked world
 /// file costs a guesser real time per guess, fast enough that a login stays
 /// well under a second in a debug build: measured 2026-10-26 on the build
-/// container, one hash took 0.62 s in debug and 0.04 s in release. OWASP's
+/// container, one hash took 0.62 s in debug and 0.04 s in release (again on
+/// 2026-12-22: 0.55 s and 0.034 s, and 0.21 s in release at 600,000). OWASP's
 /// 2023 figure for this PRF is 600,000, which fits once release is the
 /// default (O14); each row keeps its own count, so raising this leaves old
 /// rows verifiable. Falsified by a login that stalls visibly, or by a
@@ -134,6 +135,22 @@ pub const SIGNUPS_PER_SOURCE_PER_HOUR: u32 = 3;
 /// at 5 each) or by a guesser who spreads over more addresses than this.
 pub const FREE_FAILURES_NAME_BACKSTOP: u32 = 50;
 
+/// How long a login may wait for its turn, for other attempts under its keys
+/// and for a hash slot together, before it is refused as [`Refused::Busy`].
+/// **[A]** 8 s, inside the 10 s a bot waits for each answer. Falsified by:
+/// "too many logins at once" in the log while real players or bots log in.
+pub const LOGIN_WAIT: Duration = Duration::from_secs(8);
+
+/// How many password hashes run at once: half the processors, at least two,
+/// so a burst of logins leaves the other half to the game. **[A]** a login
+/// storm loses little by it, since a hash uses a whole core and the second
+/// thread of one adds a third at most: measured 2026-12-22 on 32 threads in
+/// release, 269 hashes a second on 16 of them and 318 on all. Falsified by a
+/// fleet's login time that drops when this is raised.
+fn hash_slots() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2))
+}
+
 /// Most keys the failure map and the sign-up source map hold; past it the
 /// oldest per-source keys are evicted (the failure map) or new sources are
 /// refused a sign-up (the sign-up map).
@@ -174,12 +191,18 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// The in-memory half of world accounts: the hash cost and the backoff.
-/// Shared by every connection through `Accounts`.
+/// The in-memory half of world accounts: the hash cost, the backoff and the
+/// hash slots. Shared by every connection through `Accounts`.
 #[derive(Debug)]
 pub struct Book {
     iterations: u32,
     backoff: Mutex<Backoff>,
+    /// Signalled when an attempt under [`Backoff::in_flight`] has ended.
+    settled: Condvar,
+    /// Free hash slots ([`hash_slots`]).
+    slots: Mutex<usize>,
+    slot_freed: Condvar,
+    login_wait: Duration,
     /// Instants of the sign-ups in the last hour, server-wide and by source.
     signups: Mutex<Signups>,
     signups_per_hour: u32,
@@ -199,6 +222,10 @@ impl Book {
         Book {
             iterations: iterations.max(MIN_HUMAN_ITERATIONS),
             backoff: Mutex::default(),
+            settled: Condvar::new(),
+            slots: Mutex::new(hash_slots()),
+            slot_freed: Condvar::new(),
+            login_wait: LOGIN_WAIT,
             signups: Mutex::default(),
             signups_per_hour: SIGNUPS_PER_HOUR,
             max_accounts: MAX_ACCOUNTS,
@@ -267,6 +294,109 @@ impl Book {
     fn backoff(&self) -> std::sync::MutexGuard<'_, Backoff> {
         self.backoff.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Start a login under `keys` (each with its free failures), before its
+    /// password is looked at: refused while a key is backing off, else
+    /// counted in flight under every key. A key takes no more attempts at
+    /// once than it has failures left, so attempts made together spend one
+    /// allowance; the next one waits for one of them to end, and is then
+    /// served or refused by what became of it.
+    fn begin(&self, keys: Vec<(String, u32)>, by: Instant) -> Result<Attempt<'_>, Refused> {
+        let mut b = self.backoff();
+        loop {
+            let now = crate::game_clock::clock::wall();
+            if keys.iter().any(|(k, _)| b.blocked(k, now)) {
+                return Err(Refused::Backoff);
+            }
+            if keys.iter().all(|(k, free)| b.has_room(k, *free)) {
+                break;
+            }
+            let left = by.saturating_duration_since(now);
+            if left.is_zero() {
+                return Err(Refused::Busy);
+            }
+            b = self
+                .settled
+                .wait_timeout(b, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        for (k, _) in &keys {
+            *b.in_flight.entry(k.clone()).or_insert(0) += 1;
+        }
+        drop(b);
+        Ok(Attempt { book: self, keys })
+    }
+
+    /// A hash slot, waited for until `by`.
+    fn hash_slot(&self, by: Instant) -> Result<HashSlot<'_>, Refused> {
+        let mut free = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            let left = by.saturating_duration_since(crate::game_clock::clock::wall());
+            if left.is_zero() {
+                return Err(Refused::Busy);
+            }
+            free = self
+                .slot_freed
+                .wait_timeout(free, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *free -= 1;
+        Ok(HashSlot(self))
+    }
+}
+
+/// The right to run one password hash, given back when dropped.
+struct HashSlot<'a>(&'a Book);
+
+impl Drop for HashSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.slots.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.slot_freed.notify_one();
+    }
+}
+
+/// One login in flight ([`Book::begin`]). Dropped without a verdict, it
+/// counts as nothing.
+struct Attempt<'a> {
+    book: &'a Book,
+    keys: Vec<(String, u32)>,
+}
+
+impl Attempt<'_> {
+    /// It failed: a failure under every key.
+    fn failed(self) {
+        let now = crate::game_clock::clock::wall();
+        let mut b = self.book.backoff();
+        for (k, free) in &self.keys {
+            b.fail(k.clone(), *free, now);
+        }
+    }
+
+    /// It logged in: every key starts afresh.
+    fn succeeded(self) {
+        let mut b = self.book.backoff();
+        for (k, _) in &self.keys {
+            b.clear(k);
+        }
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        let mut b = self.book.backoff();
+        for (k, _) in &self.keys {
+            if let Some(n) = b.in_flight.get_mut(k) {
+                *n -= 1;
+                if *n == 0 {
+                    b.in_flight.remove(k);
+                }
+            }
+        }
+        drop(b);
+        self.book.settled.notify_all();
+    }
 }
 
 /// Failures by key (`name:<listener>:<lowercase>` or `peer:<ip>`): how many, the last,
@@ -274,6 +404,8 @@ impl Book {
 #[derive(Debug, Default)]
 struct Backoff {
     by_key: HashMap<String, (u32, Instant, Instant)>,
+    /// Attempts begun and not ended, by key.
+    in_flight: HashMap<String, u32>,
     /// The last prune, at most one a second (F4).
     pruned: Option<Instant>,
 }
@@ -286,6 +418,15 @@ impl Backoff {
         self.by_key
             .get(key)
             .is_some_and(|(_, _, until)| now < *until)
+    }
+
+    /// Whether one more attempt may start under `key` beside those in flight:
+    /// were all of them to fail, only the last would start the backoff. Past
+    /// the free failures that is one at a time.
+    fn has_room(&self, key: &str, free: u32) -> bool {
+        let failed = self.by_key.get(key).map_or(0, |(n, _, _)| *n);
+        let most = (free + 1).saturating_sub(failed).max(1);
+        self.in_flight.get(key).is_none_or(|n| *n < most)
     }
 
     fn fail(&mut self, key: String, free: u32, now: Instant) {
@@ -393,6 +534,21 @@ impl Row {
             iterations,
             salt,
             hash,
+        }
+    }
+
+    /// A row no password opens, to spend on an unknown name the hash a known
+    /// one costs.
+    fn nobody(iterations: u32) -> Row {
+        Row {
+            user_id: 0,
+            username: String::new(),
+            role: Role::Player,
+            created: 0,
+            bot: false,
+            iterations,
+            salt: vec![0; SALT_LEN],
+            hash: [0; 32],
         }
     }
 
@@ -679,7 +835,13 @@ pub fn login(
     // key is the listener and the name, as before. The backstop key counts
     // the name's failures from every address on the listener, with a larger
     // allowance, so rotating addresses does not make guessing free.
-    let lname = name.to_ascii_lowercase();
+    // No account's name is longer than `NAME_LEN`, so a longer one is
+    // cut: the failure map holds keys, not whatever a peer sent.
+    let lname: String = name
+        .chars()
+        .take(NAME_LEN.end() + 1)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     let name_key = format!(
         "name:{}:{}:{lname}",
         listener.addr,
@@ -687,49 +849,50 @@ pub fn login(
     );
     let backstop_key = format!("{BACKSTOP_PREFIX}{}:{lname}", listener.addr);
     let now = crate::game_clock::clock::wall();
-    {
-        let b = book.backoff();
-        if b.blocked(&name_key, now)
-            || b.blocked(&backstop_key, now)
-            || peer_key.as_ref().is_some_and(|k| b.blocked(k, now))
-        {
-            return Err(Refused::Backoff);
-        }
-    }
-    let fail = |why: Refused| {
-        let mut b = book.backoff();
-        b.fail(name_key.clone(), FREE_FAILURES_PER_NAME, now);
-        b.fail(backstop_key.clone(), FREE_FAILURES_NAME_BACKSTOP, now);
-        if let Some(k) = &peer_key {
-            b.fail(k.clone(), FREE_FAILURES_PER_PEER, now);
-        }
-        Err(why)
-    };
+    let by = now + book.login_wait;
+    let mut keys = vec![
+        (name_key, FREE_FAILURES_PER_NAME),
+        (backstop_key, FREE_FAILURES_NAME_BACKSTOP),
+    ];
+    keys.extend(peer_key.map(|k| (k, FREE_FAILURES_PER_PEER)));
+    let attempt = book.begin(keys, by)?;
     let found = find(
         crate::service::world_read_timed(world, "login").deltas(),
         name,
     );
-    let row = match found {
+    let verdict = match found {
         Some(row) => {
-            if !row.verify(password.as_bytes()) {
-                return fail(Refused::WrongPassword {
+            let slot = book.hash_slot(by)?;
+            let right = row.verify(password.as_bytes());
+            drop(slot);
+            if right {
+                Ok(row)
+            } else {
+                Err(Refused::WrongPassword {
                     user_id: row.user_id,
-                });
+                })
             }
+        }
+        None if !listener.signup => {
+            // The same work as a wrong password: the time an answer takes
+            // does not say which names exist.
+            let _slot = book.hash_slot(by)?;
+            let _ = Row::nobody(book.iterations).verify(password.as_bytes());
+            Err(Refused::NoSuchUser)
+        }
+        None => sign_up(book, name, password, world, listener.bot_names, source, now),
+    };
+    let row = match verdict {
+        Ok(row) => {
+            attempt.succeeded();
             row
         }
-        None if !listener.signup => return fail(Refused::NoSuchUser),
-        None => match sign_up(book, name, password, world, listener.bot_names, source, now) {
-            Ok(row) => row,
-            Err(why) => return fail(why),
-        },
+        Err(Refused::Busy) => return Err(Refused::Busy),
+        Err(why) => {
+            attempt.failed();
+            return Err(why);
+        }
     };
-    let mut b = book.backoff();
-    b.clear(&name_key);
-    b.clear(&backstop_key);
-    if let Some(k) = &peer_key {
-        b.clear(k);
-    }
     Ok(Resolved {
         user_id: row.user_id,
         role: row.role.capped(listener.ceiling),
@@ -751,31 +914,36 @@ fn sign_up(
     check_name(name).map_err(Refused::SignupRefused)?;
     check_password(name, password).map_err(Refused::SignupRefused)?;
     // OS-7: the total cap and the hourly rate, for human sign-ups only.
-    if !bot_names {
-        if book.max_accounts > 0
-            && rows(crate::service::world_read_timed(world, "signup_cap").deltas())
-                .filter(|r| !r.bot)
-                .count()
-                >= book.max_accounts
-        {
+    let allowed = |d: &Deltas| {
+        if bot_names {
+            return Ok(());
+        }
+        if book.max_accounts > 0 && rows(d).filter(|r| !r.bot).count() >= book.max_accounts {
             return Err(Refused::SignupRefused(
                 "this server holds as many accounts as it allows".to_owned(),
             ));
         }
         book.signup_allowed(source, now)
-            .map_err(Refused::SignupRefused)?;
-    }
+            .map_err(Refused::SignupRefused)
+    };
+    allowed(crate::service::world_read_timed(world, "signup_cap").deltas())?;
     let salt = urandom_salt().map_err(|e| {
         crate::errln!("[accounts] os random: {e}");
         Refused::SignupRefused("the server could not make a salt".to_owned())
     })?;
-    let mut row = Row::new(0, name, password.as_bytes(), book.iterations, salt);
+    let mut row = {
+        let _slot = book.hash_slot(now + book.login_wait)?;
+        Row::new(0, name, password.as_bytes(), book.iterations, salt)
+    };
     let mut w = crate::service::world_write_timed(world, "sign_up");
     if find(w.deltas(), name).is_some() {
         return Err(Refused::SignupRefused(
             "that name was taken a moment ago".to_owned(),
         ));
     }
+    // Again, now that no other sign-up can come between: those hashed at the
+    // same time share the allowance.
+    allowed(w.deltas())?;
     if w.config()
         .characters
         .iter()
@@ -882,6 +1050,10 @@ pub fn refusal(why: &Refused) -> PyValue {
         Refused::Backoff => (
             None,
             "Too many failed logins. Wait a few minutes and try again.".to_owned(),
+        ),
+        Refused::Busy => (
+            None,
+            "The server is busy with other logins. Try again in a moment.".to_owned(),
         ),
         _ => (
             Some("LoginAuthFailed"),
@@ -1687,5 +1859,150 @@ mod tests {
         let before = rows(&d2).count();
         assert!(ensure_bot_accounts(&mut d2, &args, BOT_SPAWN_ITERATIONS).is_err());
         assert_eq!(rows(&d2).count(), before, "nothing written");
+    }
+
+    /// Run `n` logins at the same moment and collect the answers.
+    fn at_once(
+        n: usize,
+        go: impl Fn(usize) -> Result<Resolved, Refused> + Sync,
+    ) -> Vec<Result<Resolved, Refused>> {
+        let gate = std::sync::Barrier::new(n);
+        let (gate, go) = (&gate, &go);
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..n)
+                .map(|i| {
+                    s.spawn(move || {
+                        gate.wait();
+                        go(i)
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().expect("login")).collect()
+        })
+    }
+
+    /// Guesses made together spend one allowance, as guesses in turn do.
+    #[test]
+    fn parallel_guesses_share_one_allowance() {
+        let w = world();
+        // A hash slow enough that every guess starts before one ends.
+        let b = Book::with_iterations(2_000);
+        let l = listener(true, Ceiling::Player);
+        try_login(&b, &l, &w, ANN, ANN_PW).unwrap();
+        let got = at_once(40, |_| try_login(&b, &l, &w, ANN, "acc2-not-the-password"));
+        let looked_at = got
+            .iter()
+            .filter(|r| matches!(r, Err(Refused::WrongPassword { .. })))
+            .count();
+        // One more for a thread that only starts after the first backoff.
+        let most = FREE_FAILURES_PER_NAME as usize + 2;
+        assert!((1..=most).contains(&looked_at), "{looked_at} looked at");
+        assert!(b.backoff().in_flight.is_empty());
+        assert_eq!(try_login(&b, &l, &w, ANN, ANN_PW), Err(Refused::Backoff));
+    }
+
+    /// Right passwords at the same moment, from loopback and from one shared
+    /// address, all log in, whatever the allowances are.
+    #[test]
+    fn logins_at_the_same_moment_do_not_lock_each_other_out() {
+        let w = world();
+        let b = Book::with_iterations(200).with_signup_limits(0, 0);
+        let l = listener(true, Ceiling::Player);
+        let n = FREE_FAILURES_PER_PEER as usize * 2;
+        let name = |i: usize| format!("invmany{i}");
+        for i in 0..n {
+            try_login(&b, &l, &w, &name(i), ANN_PW).unwrap();
+        }
+        for peer in ["127.0.0.1", "192.0.2.40"] {
+            let ip: IpAddr = peer.parse().unwrap();
+            let one = |name: &str| login(&b, &l, Some(ip), Some(&token(name, ANN_PW)), &w);
+            // Each their own name, then all the same name.
+            for r in at_once(n, |i| one(&name(i))) {
+                r.expect("logs in");
+            }
+            for r in at_once(n, |_| one(&name(0))) {
+                r.expect("logs in");
+            }
+        }
+        assert!(b.backoff().by_key.is_empty() && b.backoff().in_flight.is_empty());
+    }
+
+    /// A few typos and then the right password: in, and the count is clear.
+    #[test]
+    fn the_right_password_clears_the_failures_before_it() {
+        let (b, w) = (book(), world());
+        let l = listener(true, Ceiling::Gm);
+        try_login(&b, &l, &w, ANN, ANN_PW).unwrap();
+        for _ in 0..3 {
+            for _ in 0..FREE_FAILURES_PER_NAME {
+                assert!(try_login(&b, &l, &w, ANN, "acc2-not-the-password").is_err());
+            }
+            try_login(&b, &l, &w, ANN, ANN_PW).unwrap();
+        }
+        assert!(b.backoff().by_key.is_empty());
+    }
+
+    /// With every hash slot taken a login waits, then is refused uncounted;
+    /// a slot given back lets the next one in.
+    #[test]
+    fn hashes_at_once_are_capped_and_a_full_house_is_not_a_failure() {
+        let (mut b, w) = (book(), world());
+        b.login_wait = Duration::from_millis(50);
+        let l = listener(true, Ceiling::Gm);
+        try_login(&b, &l, &w, ANN, ANN_PW).unwrap();
+        let by = Instant::now() + Duration::from_secs(5);
+        let mut held: Vec<_> = (0..hash_slots())
+            .map(|_| b.hash_slot(by).expect("free"))
+            .collect();
+        for (name, pw) in [(ANN, ANN_PW), (ANN, "acc2-wrong-one"), ("Invnew", ANN_PW)] {
+            assert_eq!(try_login(&b, &l, &w, name, pw), Err(Refused::Busy));
+        }
+        let off = listener(false, Ceiling::Gm);
+        assert_eq!(try_login(&b, &off, &w, "Invno", "x"), Err(Refused::Busy));
+        assert!(b.backoff().by_key.is_empty(), "not counted");
+        assert!(b.backoff().in_flight.is_empty());
+        held.pop();
+        try_login(&b, &l, &w, ANN, ANN_PW).unwrap();
+        drop(held);
+        assert_eq!(*b.slots.lock().unwrap(), hash_slots(), "all given back");
+    }
+
+    /// An unknown name with sign-up off goes through the same hash and
+    /// compare as a wrong password.
+    #[test]
+    fn an_unknown_name_is_hashed_like_a_known_one() {
+        let (b, w) = (book(), world());
+        let l = listener(false, Ceiling::Player);
+        let before = crate::accounts::CT_EQ_CALLS.with(|n| n.get());
+        assert_eq!(
+            try_login(&b, &l, &w, "Invnobody", ANN_PW),
+            Err(Refused::NoSuchUser)
+        );
+        assert_eq!(crate::accounts::CT_EQ_CALLS.with(|n| n.get()), before + 1);
+        assert_eq!(Row::nobody(b.iterations).iterations, b.iterations);
+    }
+
+    #[test]
+    fn a_failure_key_is_short_whatever_the_name() {
+        let (b, w) = (book(), world());
+        let l = listener(false, Ceiling::Player);
+        let long = "N".repeat(100_000);
+        assert!(try_login(&b, &l, &w, &long, ANN_PW).is_err());
+        let m = b.backoff();
+        assert_eq!(m.by_key.len(), 2);
+        assert!(m.by_key.keys().all(|k| k.len() < 128));
+    }
+
+    /// Sign-ups hashed at the same time share the hour's allowance.
+    #[test]
+    fn parallel_signups_share_the_hourly_allowance() {
+        let w = world();
+        let b = Book::with_iterations(2_000).with_signup_limits(3, 0);
+        let l = listener(true, Ceiling::Player);
+        let got = at_once(20, |i| {
+            try_login(&b, &l, &w, &format!("invrush{i}"), ANN_PW)
+        });
+        assert_eq!(got.iter().filter(|r| r.is_ok()).count(), 3);
+        assert_eq!(rows(read(&w).deltas()).count(), 3);
     }
 }

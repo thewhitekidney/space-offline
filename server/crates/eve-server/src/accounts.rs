@@ -150,6 +150,9 @@ pub enum Refused {
     SignupRefused(String),
     /// World accounts: too many failures for this name or this peer.
     Backoff,
+    /// World accounts: the password was not looked at, because too many
+    /// logins were being checked for the whole wait. Not a failure.
+    Busy,
     /// `sha256(token)` is in no line. `prefix` is the first 8 hex digits of
     /// the hash, for the log: enough to match a line, useless as a token.
     UnknownToken { prefix: String },
@@ -174,6 +177,7 @@ impl std::fmt::Display for Refused {
             Refused::WrongPassword { user_id } => write!(f, "wrong password for account {user_id}"),
             Refused::SignupRefused(why) => write!(f, "sign-up refused: {why}"),
             Refused::Backoff => f.write_str("too many failed logins; backing off"),
+            Refused::Busy => f.write_str("too many logins at once; not checked"),
         }
     }
 }
