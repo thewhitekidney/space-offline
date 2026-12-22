@@ -4787,4 +4787,257 @@ mod tests {
         while read_frame(&mut s).3 != b"all-done" {}
         assert!(hub_len(&hub) <= 1, "{} streams kept", hub_len(&hub));
     }
+
+    // ---- seeded fuzzing of the frame and HPACK decoding -----------------
+    // The shape of eve-marshal/tests/fuzz.rs: std only, a fixed seed, a
+    // failure names its case.
+
+    /// SplitMix64.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    /// A header block of random well-formed and broken fields.
+    fn fuzz_block(r: &mut Rng) -> Vec<u8> {
+        let mut b = Vec::new();
+        for _ in 0..r.below(12) {
+            match r.below(8) {
+                0 | 1 => b.push(0x80 | (1 + r.below(70)) as u8),
+                2 | 3 => {
+                    b.push([0x40, 0x00, 0x10][r.below(3)]);
+                    for _ in 0..2 {
+                        let n = r.below(40);
+                        b.push(n as u8);
+                        b.extend(r.bytes(n));
+                    }
+                }
+                4 => {
+                    b.push(0x44);
+                    b.push(SEND.len() as u8);
+                    b.extend_from_slice(SEND.as_bytes());
+                }
+                5 => b.push(0x20 | r.below(31) as u8),
+                // A Huffman string of random bits.
+                6 => {
+                    let n = r.below(20);
+                    b.extend([0x44, 0x80 | n as u8]);
+                    b.extend(r.bytes(n));
+                }
+                _ => {
+                    // A long value, then one byte for each repeat of it.
+                    b.extend([0x40, 1, b'k', 0x7f, 0xf9, 0x16]);
+                    b.extend(vec![b'v'; 3064]);
+                    b.extend(vec![0xbe; r.below(40)]);
+                }
+            }
+        }
+        if r.below(4) == 0 {
+            let n = r.below(20);
+            b.extend(r.bytes(n));
+        }
+        b
+    }
+
+    /// Frames as a peer might send them, mostly legal.
+    fn fuzz_input(r: &mut Rng) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..1 + r.below(10) {
+            let id = 2 * i as u32 + 1;
+            match r.below(10) {
+                0..=4 => {
+                    let b = fuzz_block(r);
+                    let cut = r.below(b.len() + 1);
+                    if r.below(2) == 0 && b.len() - cut <= MAX_FRAME && cut <= MAX_FRAME {
+                        out.extend(frame(HEADERS, 0, id, &b[..cut]));
+                        out.extend(frame(CONTINUATION, END_HEADERS, id, &b[cut..]));
+                    } else {
+                        let b = &b[..b.len().min(MAX_FRAME)];
+                        out.extend(frame(HEADERS, END_HEADERS, id, b));
+                    }
+                }
+                5 => {
+                    let n = r.below(30);
+                    let flags = r.next() as u8;
+                    let body = r.bytes(n);
+                    out.extend(frame(r.below(11) as u8, flags, id, &body));
+                }
+                6 => {
+                    let msg = grpc_message(&request("eve_public.invented.GetRequest", b"f"));
+                    out.extend(frame(DATA, r.next() as u8 & PADDED, id, &msg));
+                }
+                7 => {
+                    let n = 4 + r.below(3);
+                    let body = r.bytes(n);
+                    out.extend(frame(WINDOW_UPDATE, 0, r.below(6) as u32, &body));
+                }
+                8 => out.extend(frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0xff, 0xff])),
+                _ => {
+                    let n = r.below(40);
+                    out.extend(r.bytes(n));
+                }
+            }
+        }
+        out
+    }
+
+    /// Hands out its bytes in reads of the size `next` draws.
+    struct Pieces<'a> {
+        b: &'a [u8],
+        r: Option<Rng>,
+    }
+
+    impl Read for Pieces<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let most = self.r.as_mut().map_or(usize::MAX, |r| 1 + r.below(9));
+            let n = most.min(buf.len()).min(self.b.len());
+            buf[..n].copy_from_slice(&self.b[..n]);
+            self.b = &self.b[n..];
+            Ok(n)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Got {
+        Frame(Head, Vec<u8>),
+        Block(u32, Option<Vec<u8>>),
+        End(u32),
+        Short,
+    }
+
+    /// Decode `s` to its end or its first error, checking the bounds.
+    fn decode_all(mut s: Pieces<'_>) -> Vec<Got> {
+        let mut inbound = Inbound::new();
+        let mut got = Vec::new();
+        loop {
+            let mut h = [0u8; 9];
+            match read_exact_or_eof(&mut s, &mut h) {
+                Ok(true) => {}
+                Ok(false) => return got,
+                Err(_) => {
+                    got.push(Got::Short);
+                    return got;
+                }
+            }
+            let head = Head::parse(&h);
+            if let Err(code) = inbound.check(&head) {
+                got.push(Got::End(code));
+                return got;
+            }
+            assert!(head.len <= MAX_FRAME);
+            let mut body = vec![0u8; head.len];
+            if head.len > 0 && !matches!(read_exact_or_eof(&mut s, &mut body), Ok(true)) {
+                got.push(Got::Short);
+                return got;
+            }
+            if matches!(head.kind, HEADERS | CONTINUATION) {
+                match inbound.headers(&head, &body) {
+                    Ok(Some(b)) => {
+                        assert!(b.bytes.len() <= MAX_HEADERS);
+                        let mut names = Vec::new();
+                        let r = inbound.hpack.decode_names(&b.bytes, Some(&mut names));
+                        let h = &inbound.hpack;
+                        let held: usize =
+                            h.dynamic.iter().map(|(n, v)| n.len() + v.len() + 32).sum();
+                        assert_eq!(held, h.size);
+                        assert!(h.size <= h.max && h.max <= MAX_TABLE);
+                        assert!(names.len() <= MAX_LOGGED_HEADERS);
+                        match r {
+                            Ok(path) => {
+                                assert!(path.as_ref().is_none_or(|p| p.len() <= MAX_HEADERS));
+                                got.push(Got::Block(b.sid, path));
+                            }
+                            Err(code) => {
+                                got.push(Got::End(code));
+                                return got;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let open = inbound.open.as_ref().expect("a block is open");
+                        assert!(open.bytes.len() <= MAX_HEADERS);
+                    }
+                    Err(code) => {
+                        got.push(Got::End(code));
+                        return got;
+                    }
+                }
+            }
+            got.push(Got::Frame(head, body));
+        }
+    }
+
+    #[test]
+    fn fuzz_frames_and_header_blocks_decode_the_same_however_they_are_split() {
+        let start = std::time::Instant::now();
+        let (mut blocks, mut ends) = (0, 0);
+        for case in 0..4_000u64 {
+            let mut r = Rng(0x6761_7465 ^ case << 20);
+            let input = fuzz_input(&mut r);
+            let run = |r| {
+                std::panic::catch_unwind(|| decode_all(Pieces { b: &input, r }))
+                    .unwrap_or_else(|_| panic!("case {case}: {input:02x?}"))
+            };
+            let whole = run(None);
+            let split = run(Some(Rng(case)));
+            assert!(whole == split, "case {case}: {input:02x?}");
+            blocks += whole
+                .iter()
+                .filter(|g| matches!(g, Got::Block(_, Some(_))))
+                .count();
+            ends += usize::from(matches!(whole.last(), Some(Got::End(_))));
+        }
+        // The generator reaches both sides: decoded paths and refusals.
+        assert!(blocks > 500 && ends > 500, "{blocks} paths, {ends} ends");
+        assert!(start.elapsed() < Duration::from_secs(60));
+    }
+
+    /// Whole connections: whatever comes, the serving thread returns once the
+    /// peer has gone, without a panic, and the hub forgets it.
+    #[test]
+    fn fuzz_connections_end_without_a_panic() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        for case in 0..200u64 {
+            let mut r = Rng(0x6832_6300 ^ case << 20);
+            let mut s = TcpStream::connect(addr).unwrap();
+            let (sock, _) = l.accept().unwrap();
+            let mut out = PREFACE.to_vec();
+            out.extend(open_stream(SEND, 1, true));
+            out.extend(open_stream("/eve_public.gateway.Notices/Consume", 3, true));
+            for _ in 0..3 {
+                out.extend(fuzz_input(&mut r));
+            }
+            let hub = NoticeHub::default();
+            let served = {
+                let hub = hub.clone();
+                std::thread::spawn(move || {
+                    let g = Ground::local();
+                    let _ = serve(sock, [0; 16], &mut Vec::new(), &g, &hub);
+                })
+            };
+            // The gateway may hang up first.
+            for piece in out.chunks(1 + r.below(2_000)) {
+                if s.write_all(piece).is_err() {
+                    break;
+                }
+            }
+            drop(s);
+            assert!(served.join().is_ok(), "case {case}: {out:02x?}");
+            assert_eq!(hub_len(&hub), 0, "case {case}");
+        }
+    }
 }
