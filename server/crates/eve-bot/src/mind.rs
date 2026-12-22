@@ -416,6 +416,9 @@ pub struct Mind {
     /// The bot's home station (SOC-SIG): the first it docked at, kept
     /// across runs so a bot whose last run died mid-trip still goes home.
     pub home: Option<i64>,
+    /// The careers that could not work where the bot tried them
+    /// ([`crate::dead_end`]).
+    pub blocks: Vec<crate::dead_end::Block>,
 }
 
 impl Mind {
@@ -436,6 +439,7 @@ impl Mind {
             regard: Vec::new(),
             corps: Vec::new(),
             home: None,
+            blocks: Vec::new(),
         };
         let scores = m.scores(table, s);
         let best = best_of(&scores, |_| true)

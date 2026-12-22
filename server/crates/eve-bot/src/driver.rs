@@ -1437,6 +1437,9 @@ struct Bot {
     /// A buying or selling trip was broken off: its goods may be in the hold
     /// still, and go into the hangar once the bot is docked at home.
     laden: bool,
+    /// The refusals in a row of the career's errand ([`crate::dead_end`]),
+    /// across sessions.
+    tries: crate::dead_end::Tries,
     /// GANG-SUMMON: a character this (non-gang) bot was called to.
     summoned: Option<Summoned>,
     /// PULL-LEASE: the station the bot is on loan to ([`Handle::lend`]);
@@ -1505,6 +1508,7 @@ impl Bot {
                 .or_else(|| config.society.as_ref().and_then(Society::home)),
             stranded: None,
             laden: false,
+            tries: Default::default(),
             summoned: None,
             lease: None,
             note: None,
@@ -5013,6 +5017,35 @@ impl Bot {
         }
     }
 
+    /// **Can this career work here?** ([`crate::dead_end`]): the errand that
+    /// was refused too often closes it at this station, the reason goes to
+    /// the decision log, and the next docked turn decides anew.
+    fn judge_errand(&mut self, kind: ActKind, verdict: &Verdict) {
+        let refused = match verdict {
+            Verdict::Ok => None,
+            Verdict::Refused(w) | Verdict::NotSent(w) => Some(w.as_str()),
+            Verdict::Interrupted(_) | Verdict::Failed(_) => return,
+        };
+        let (Some(soc), Some(at)) = (self.config.society.clone(), self.work_station()) else {
+            return;
+        };
+        let (now, day) = (clock::unix_secs(), soc.day_secs());
+        let career = soc.career();
+        let up = self
+            .tries
+            .note(&career, at, kind, refused.is_some(), now, day);
+        let Some(why) = refused.filter(|_| up) else {
+            return;
+        };
+        let block = crate::dead_end::close(&mut soc.lock().blocks, &career, at, why, now, day);
+        let line = crate::dead_end::line(&block, kind, now, day);
+        self.decision("career", &line);
+        if self.config.echo {
+            println!("[soc] {} {line}", self.config.name);
+        }
+        self.last_decision = None;
+    }
+
     /// Execute one act, log it, and fold its verdict into `failures`.
     fn act(&mut self, conn: &mut Conn, act: Act) -> Result<()> {
         let kind = act.kind();
@@ -5114,6 +5147,7 @@ impl Bot {
         {
             *self.obs.failures.entry(kind).or_insert(0) += 1;
         }
+        self.judge_errand(kind, &verdict);
         self.last_act_ok = verdict.is_ok();
         self.last_refusal = match &verdict {
             Verdict::Refused(w) => Some(w.clone()),
@@ -7544,6 +7578,7 @@ impl Bot {
                 Verdict::Ok,
             );
             if docked && let Some(soc) = self.config.society.clone() {
+                self.book_hours(conn, &soc, clock::unix_secs());
                 let career = soc.career();
                 if let Ok(parked) = crate::offline::park(conn, &career) {
                     crate::persona_log::note(
@@ -7612,6 +7647,7 @@ impl Bot {
                 // while this bot is away. A lost connection is the log-off
                 // anyway; anything else is a line, never a stop.
                 if docked {
+                    self.book_hours(conn, &soc, now);
                     let career = soc.career();
                     if let Ok(parked) = crate::offline::park(conn, &career) {
                         self.record(ActKind::Session, parked.line(&career), vec![], Verdict::Ok);
@@ -7800,6 +7836,24 @@ impl Bot {
         Ok(signals)
     }
 
+    /// **The session's last hours are booked at its end**: a career the
+    /// server does not settle offline starts its book over at the next logon,
+    /// and one decision a session would leave it with no hours at all.
+    fn book_hours(&mut self, conn: &mut Conn, soc: &Society, now: u64) {
+        if self.ledger.gap_pending() {
+            return;
+        }
+        if let Ok(wallet) = conn.cash_balance()
+            && let Some((earned, hours)) = self.ledger.step(Some(wallet), now, soc.day_secs())
+        {
+            let mut mind = soc.lock();
+            let current = mind.career.clone();
+            mind.record(&current, earned, hours);
+            drop(mind);
+            self.save_mind();
+        }
+    }
+
     /// One career decision: the wallet's change since the last one into
     /// the career's ledger, [`Mind::decide`], the `[soc]` line, the role
     /// the career plays, and the state file.
@@ -7875,7 +7929,8 @@ impl Bot {
         let mut signals = signals;
         let flown = self.obs.ship.and_then(|s| s.type_id);
         crate::foreman::lift_block(&mut signals, &self.obs.hangar, flown);
-        let signals = crate::mine_ladder::scale_prior(signals, flown);
+        let mut signals = crate::mine_ladder::scale_prior(signals, flown);
+        crate::dead_end::apply(&soc.lock().blocks, self.work_station(), now, &mut signals);
         let (lines, decision, career, changes) = {
             let mut mind = soc.lock();
             // PROG-PVE: the wallet's change less what the bot laid out on

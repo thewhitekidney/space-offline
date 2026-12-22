@@ -38,6 +38,10 @@ pub const POOL_DEADLINE_DAYS: f64 = 7.0;
 /// whose founder is not the most diligent candidate of the settled set, or
 /// by a pool that waits so long that nothing is ever pledged.
 pub const SETTLE_DAYS: f64 = 0.25;
+/// A candidate's wallet counts this many game-days after it was read **[A]**:
+/// every bot logs on once in a day. Falsified by a pool that waits on a
+/// pledger who has not been online since.
+pub const WALLET_DAYS: f64 = 1.5;
 /// Journal rows kept.
 pub const JOURNAL_KEEP: usize = 256;
 /// The `GiveCash` reason texts (the client caps a reason at 40).
@@ -190,6 +194,50 @@ pub fn refund_due(standing: bool, founder_valid: bool, since: u64, now: u64, day
     standing && (!founder_valid || deadline_passed(since, now, day))
 }
 
+/// **Who pledges to `founder`** (pure): the fewest candidates whose pledges
+/// can close `gap`, those already in the pool first, then the richest, then
+/// the lowest id. A wallet not read for [`WALLET_DAYS`] is unknown, and `me`
+/// is worth what it holds now. Everyone, when the known ones cannot close it.
+fn pledgers(
+    pool: &Pool,
+    cands: &[Cand],
+    founder: i64,
+    me: (i64, f64),
+    gap: f64,
+    now: u64,
+    day: u64,
+) -> Vec<i64> {
+    let others = || cands.iter().map(|c| c.id).filter(|&id| id != founder);
+    let fresh = |at: u64| now.saturating_sub(at) as f64 <= WALLET_DAYS * day as f64;
+    let mut known: Vec<(bool, f64, i64)> = others()
+        .filter_map(|id| {
+            let wallet = match pool.wallets.get(&id) {
+                _ if id == me.0 => me.1,
+                Some(&(w, at)) if fresh(at) => w,
+                _ => return None,
+            };
+            let paid = pool.pledges.iter().any(|p| p.from == id);
+            Some((paid, pledge_amount(wallet, f64::MAX), id))
+        })
+        .filter(|(_, can, _)| *can > 0.0)
+        .collect();
+    known.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let mut sum = 0.0;
+    let mut chosen = Vec::new();
+    for (_, can, id) in known {
+        if sum >= gap {
+            break;
+        }
+        sum += can;
+        chosen.push(id);
+    }
+    if sum >= gap {
+        chosen
+    } else {
+        others().collect()
+    }
+}
+
 /// **What `me` does for the pool** (pure). `cands` are the corpless
 /// founding-trait bots; `my_wallet` is `me`'s wallet when read.
 pub fn step(
@@ -237,20 +285,26 @@ pub fn step(
         .filter(|p| p.to == founder && p.at >= read)
         .map(|p| p.amount)
         .sum();
-    // Each of the other candidates covers its share of the gap, so
-    // pledgers deciding at the same moment do not all pay all of it; a
-    // short share is topped up on a later turn.
+    // Only as many pledge as the gap needs ([`pledgers`]): a pledger joins
+    // the corp it paid for, and one that did not can still found the next.
+    let g = gap(line(), fw, unread);
+    let chosen = pledgers(pool, cands, founder, (me, my_wallet?), g, now, day);
+    if !chosen.contains(&me) {
+        return None;
+    }
+    // Each of them covers its share of the gap, so pledgers deciding at the
+    // same moment do not all pay all of it; a short share is topped up on a
+    // later turn.
     // A bot that has pledged tops up toward the whole gap: halving it
     // again each turn would never reach the line.
     let topping_up = pool.pledges.iter().any(|p| p.from == me && p.to == founder);
     let others = if topping_up {
         1.0
     } else {
-        cands.iter().filter(|c| c.id != founder).count().max(1) as f64
+        chosen.len().max(1) as f64
     };
     // A gap under the minimum per share goes to one pledger whole, so the
     // closing exception never makes dust pledges routine.
-    let g = gap(line(), fw, unread);
     let share = if g / others < PLEDGE_MIN {
         g
     } else {
@@ -446,6 +500,38 @@ mod tests {
                 amount: 1_500.0
             })
         );
+    }
+
+    /// With what the bots start with, one founder needs a few pledgers, not
+    /// every candidate: the rest are left to found the next corporation.
+    #[test]
+    fn only_as_many_pledge_as_the_line_needs() {
+        let w = 1_000_000.0;
+        let cs: Vec<Cand> = (1..=9)
+            .map(|i| cand(i, 1.0 - i as f64 / 100.0, 0.5))
+            .collect();
+        let mut pool = Pool::default();
+        for c in &cs {
+            pool.wallets.insert(c.id, (w, 10));
+        }
+        let pays = |pool: &Pool, me: i64, mine: f64| match step(pool, &cs, me, Some(mine), 10, DAY)
+        {
+            Some(Step::Pledge { amount, .. }) => amount,
+            _ => 0.0,
+        };
+        let paid: Vec<f64> = (2..=9).map(|me| pays(&pool, me, w)).collect();
+        assert!(w + paid.iter().sum::<f64>() >= line(), "{paid:?}");
+        let n = paid.iter().filter(|p| **p > 0.0).count();
+        assert!(n < paid.len() / 2, "{paid:?}");
+        // A pledger who paid tops up before a new one is drawn in.
+        pool.pledge(2, 1, 200_000.0, 11);
+        pool.wallets.insert(1, (line() - 100_000.0, 12));
+        assert!(pays(&pool, 2, w - 200_000.0) > 0.0);
+        assert_eq!(pays(&pool, 3, w), 0.0);
+        // Wallets nobody has read for days are not counted on: all may pay.
+        let mut old = Pool::default();
+        old.wallets.insert(1, (w, 10));
+        assert!((2..=9).all(|me| pays(&old, me, w) > 0.0));
     }
 
     #[test]

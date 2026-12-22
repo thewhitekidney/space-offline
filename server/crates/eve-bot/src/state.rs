@@ -156,6 +156,13 @@ pub fn render(m: &Mind) -> String {
     if let Some(h) = m.home {
         rows.push(format!("home\t{h}"));
     }
+    for b in &m.blocks {
+        let (career, why) = (esc(&b.career), esc(&b.why));
+        rows.push(format!(
+            "block\t{career}\t{}\t{}\t{}\t{why}",
+            b.station, b.until, b.times
+        ));
+    }
     let mut o = format!("mind\t{VERSION}\n");
     for r in &rows {
         o.push_str(r);
@@ -208,6 +215,7 @@ pub fn parse(src: &str) -> Result<Mind, String> {
         regard: Vec::new(),
         corps: Vec::new(),
         home: None,
+        blocks: Vec::new(),
     };
     for line in &lines[1..lines.len() - 1] {
         let f: Vec<&str> = line.split('\t').collect();
@@ -259,6 +267,13 @@ pub fn parse(src: &str) -> Result<Mind, String> {
                 },
             }),
             "home" => m.home = Some(num(g1, "home")?),
+            "block" => m.blocks.push(crate::dead_end::Block {
+                career: text(g1, "blocked career")?,
+                station: num(g2, "station")?,
+                until: num(g3, "until")?,
+                times: num(f.get(4), "times")?,
+                why: text(f.get(5), "reason")?,
+            }),
             other => return Err(format!("unknown row {other:?}")),
         }
     }
@@ -376,6 +391,13 @@ mod tests {
             left: None,
         });
         m.home = Some(14);
+        m.blocks.push(crate::dead_end::Block {
+            career: "x".into(),
+            station: 15,
+            until: 16,
+            times: 2,
+            why: "no agent\there".into(),
+        });
         m
     }
 

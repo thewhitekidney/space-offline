@@ -1,0 +1,275 @@
+//! **A career that cannot work here** is left, not waited out. A mission
+//! runner whose station has no agent for its ship is told so at every visit;
+//! a player would do something else after the third time. This module counts
+//! the refused errands of a career at the station the bot works from
+//! ([`Tries`]) and turns them into a [`Block`] of that career at that place:
+//! the next decision reads it as [`crate::career::Signals::blocked`], so the
+//! career is worth nothing there and another is chosen.
+//!
+//! **No flapping**: a block lasts [`BLOCK_DAYS`] game days, twice as long
+//! each time the same career is refused again at the same place
+//! ([`LONGEST_DAYS`] at most), and it is kept with the mind's state file. The
+//! block is about the place: from another station the career is open.
+//!
+//! The hours spent being refused are booked as they were, with nothing
+//! earned ([`crate::earnings::Tracker`], at the session's end too), so what
+//! the bot thinks the career pays falls to what it paid.
+
+use crate::brain::ActKind;
+use crate::career::Signals;
+
+/// Refused errands of one kind before the career is given up **[A]**.
+/// Falsified by careers left at a station where they earn a moment later (too
+/// few), or by a soak in which refused errands outnumber the ones that worked
+/// (too many).
+pub const REFUSALS: u32 = 4;
+/// Game hours from the first refusal to the last before it counts **[A]**: a
+/// site everyone else is in now is free again in a while. Falsified as
+/// [`REFUSALS`] is.
+pub const PATIENCE_H: f64 = 0.5;
+/// Game days a first block lasts **[A]**: longer than the career cooldown
+/// ([`crate::mind::COOLDOWN`]), or it would add nothing to it. Falsified by a
+/// career whose errand has come within reach and that no bot tries again.
+pub const BLOCK_DAYS: f64 = 3.0;
+/// The longest a block lasts, game days **[A]**; falsified as [`BLOCK_DAYS`].
+pub const LONGEST_DAYS: f64 = 24.0;
+/// Characters of a refusal kept as the block's reason.
+const WHY_CHARS: usize = 160;
+
+/// The act a career's work is, for the careers that are one errand at a time:
+/// the act that is refused when the place has nothing for them. The others
+/// (a miner at its belts, a hunter) have no such act.
+pub const ERRANDS: &[(&str, ActKind)] = &[
+    ("site_runner", ActKind::Sites),
+    ("mission_runner", ActKind::Mission),
+    ("freighter_hauler", ActKind::Haul),
+    ("ice_miner", ActKind::Ice),
+    ("gas_huffer", ActKind::Huff),
+    ("explorer", ActKind::Hack),
+    ("wormhole_diver", ActKind::Dive),
+    ("pi_farmer", ActKind::Pi),
+    ("trader", ActKind::Trade),
+    ("fw_plexer", ActKind::Plex),
+];
+
+/// A career closed at a station.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub career: String,
+    /// The station the bot worked from.
+    pub station: i64,
+    /// When it ends, Unix seconds.
+    pub until: u64,
+    /// How many times it was closed here, this one included.
+    pub times: u32,
+    /// The last refusal.
+    pub why: String,
+}
+
+/// The refusals in a row of one career at one station.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tries {
+    at: Option<(String, i64)>,
+    first: u64,
+    refused: u32,
+}
+
+impl Tries {
+    /// **An errand's end** (`refused`: with the reason, `None`: it worked)
+    /// for `career` at `station`; true when the career is to be given up
+    /// there. An act that is not the career's errand says nothing.
+    pub fn note(
+        &mut self,
+        career: &str,
+        station: i64,
+        kind: ActKind,
+        refused: bool,
+        now: u64,
+        day: u64,
+    ) -> bool {
+        if !ERRANDS.contains(&(career, kind)) {
+            return false;
+        }
+        let here = Some((career.to_owned(), station));
+        if !refused || self.at != here {
+            *self = Tries {
+                at: here,
+                first: now,
+                refused: 0,
+            };
+        }
+        if !refused {
+            return false;
+        }
+        self.refused += 1;
+        let hours = crate::earnings::game_hours(now.saturating_sub(self.first), day);
+        let up = self.refused >= REFUSALS && hours >= PATIENCE_H;
+        if up {
+            *self = Tries::default();
+        }
+        up
+    }
+}
+
+/// How long the `times`-th block of one career at one place lasts, in
+/// seconds of a game day of `day`.
+pub fn lasts(times: u32, day: u64) -> u64 {
+    let days = BLOCK_DAYS * 2f64.powi(times.saturating_sub(1).min(16) as i32);
+    (days.min(LONGEST_DAYS) * day as f64) as u64
+}
+
+/// **Close `career` at `station`** in `blocks`; the block as it now stands.
+pub fn close(
+    blocks: &mut Vec<Block>,
+    career: &str,
+    station: i64,
+    why: &str,
+    now: u64,
+    day: u64,
+) -> Block {
+    // One that ended long ago is forgotten, and with it the count.
+    let memory = 2 * lasts(u32::MAX, day);
+    blocks.retain(|b| now.saturating_sub(b.until) < memory);
+    let before = blocks
+        .iter()
+        .position(|b| b.career == career && b.station == station)
+        .map(|i| blocks.swap_remove(i));
+    let times = before.map_or(0, |b| b.times).saturating_add(1);
+    let block = Block {
+        career: career.to_owned(),
+        station,
+        until: now + lasts(times, day),
+        times,
+        why: why.chars().take(WHY_CHARS).collect(),
+    };
+    blocks.push(block.clone());
+    block
+}
+
+/// **The careers closed at `station` now**, into the signals a decision reads.
+pub fn apply(blocks: &[Block], station: Option<i64>, now: u64, signals: &mut Signals) {
+    signals.blocked.extend(
+        blocks
+            .iter()
+            .filter(|b| Some(b.station) == station && now < b.until)
+            .map(|b| b.career.clone()),
+    );
+}
+
+/// The line for the bot's decision log.
+pub fn line(b: &Block, kind: ActKind, now: u64, day: u64) -> String {
+    format!(
+        "blocked {} at {} for {:.1} game days (time {}): {} refused: {}",
+        b.career,
+        b.station,
+        b.until.saturating_sub(now) as f64 / day.max(1) as f64,
+        b.times,
+        kind.name(),
+        b.why
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::career::CAREERS;
+    use crate::mind::{Decision, MIN_TENURE, Mind};
+
+    const DAY: u64 = 86_400;
+    const HERE: i64 = 60_000_001;
+    const RUNNER: &str = "mission_runner";
+
+    /// Seconds between two refusals, so that [`REFUSALS`] of them span
+    /// [`PATIENCE_H`].
+    fn step() -> u64 {
+        (PATIENCE_H * 3600.0) as u64
+    }
+
+    #[test]
+    fn every_errand_names_a_career_of_the_table() {
+        for (career, _) in ERRANDS {
+            assert!(CAREERS.iter().any(|c| c.name == *career), "{career}");
+        }
+    }
+
+    #[test]
+    fn a_career_is_given_up_after_a_few_refusals_in_a_row_at_one_place() {
+        let refused = |n: u32| vec![(HERE, ActKind::Mission, true); n as usize];
+        let with = |mut v: Vec<(i64, ActKind, bool)>, i: usize, x| {
+            v.insert(i, x);
+            v
+        };
+        for (what, tries, want) in [
+            ("too few", refused(REFUSALS - 1), false),
+            ("enough", refused(REFUSALS), true),
+            (
+                "one that worked between",
+                with(refused(REFUSALS), 1, (HERE, ActKind::Mission, false)),
+                false,
+            ),
+            (
+                "another kind of act",
+                with(refused(REFUSALS - 1), 0, (HERE, ActKind::Lock, true)),
+                false,
+            ),
+            (
+                "another place",
+                with(refused(REFUSALS - 1), 0, (HERE + 1, ActKind::Mission, true)),
+                false,
+            ),
+        ] {
+            let mut t = Tries::default();
+            let mut up = false;
+            for (i, (at, kind, refused)) in tries.into_iter().enumerate() {
+                up |= t.note(RUNNER, at, kind, refused, i as u64 * step(), DAY);
+            }
+            assert_eq!(up, want, "{what}");
+        }
+        // The same number at one moment is a busy moment.
+        let mut t = Tries::default();
+        assert!(!(0..REFUSALS).any(|_| t.note(RUNNER, HERE, ActKind::Mission, true, 5, DAY)));
+    }
+
+    #[test]
+    fn a_block_ends_and_the_next_one_at_the_same_place_is_longer() {
+        let mut blocks = Vec::new();
+        let first = close(&mut blocks, RUNNER, HERE, "no agent", 0, DAY);
+        assert_eq!(first.until, lasts(1, DAY));
+        let blocked = |blocks: &[Block], at, now| {
+            let mut s = Signals::default();
+            apply(blocks, Some(at), now, &mut s);
+            s.blocked.contains(RUNNER)
+        };
+        assert!(blocked(&blocks, HERE, first.until - 1));
+        assert!(!blocked(&blocks, HERE, first.until));
+        assert!(!blocked(&blocks, HERE + 1, 1), "open elsewhere");
+        let second = close(&mut blocks, RUNNER, HERE, "no agent", first.until, DAY);
+        assert_eq!((blocks.len(), second.times), (1, 2));
+        assert!(second.until - first.until > first.until);
+        assert_eq!(lasts(u32::MAX, DAY), (LONGEST_DAYS * DAY as f64) as u64);
+        // Long after, it starts over.
+        let late = second.until + 2 * lasts(u32::MAX, DAY);
+        assert_eq!(close(&mut blocks, RUNNER, HERE, "", late, DAY).times, 1);
+    }
+
+    /// The decision after a block takes another career at once, whatever the
+    /// tenure, and does not come back while the block stands.
+    #[test]
+    fn a_blocked_career_is_left_at_once_and_not_taken_up_again() {
+        let open = Signals::default();
+        let mut m = Mind::seeded("Invented Runner", 3, CAREERS, &open, 0);
+        m.career = RUNNER.to_owned();
+        let until = close(&mut m.blocks, RUNNER, HERE, "no agent", 1, DAY).until;
+        let mut now = 1;
+        let mut switched = 0;
+        while now < until {
+            let mut s = open.clone();
+            apply(&m.blocks, Some(HERE), now, &mut s);
+            let d = m.decide_in(CAREERS, &s, now, DAY).decision;
+            switched += u32::from(matches!(d, Decision::Switch { .. }));
+            assert_ne!(m.career, RUNNER, "at {now}");
+            now += MIN_TENURE / 4;
+        }
+        assert_eq!(switched, 1, "one move, and then it stays");
+    }
+}

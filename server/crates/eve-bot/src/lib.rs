@@ -85,6 +85,7 @@ pub mod corp_ops;
 pub mod corpmind;
 pub mod counter;
 pub mod courier;
+pub mod dead_end;
 pub mod defend;
 pub mod demand;
 pub mod dev;
