@@ -90,6 +90,27 @@ printed. There is no start at boot: first sessions run in tmux
 (`tmux new -s eve 'tools/serve.sh --remote --bundle-frozen'`); a user systemd
 unit with linger is the later step.
 
+## Adding a player
+
+A player needs three things from you: your address, the port, and your host key line. You
+need one thing from them: their public key file, `~/.ssh/eve-offline.pub`. The README's
+"Join a friend" has their side.
+
+```sh
+tools/serve.sh --remote              # the server, with the listener for players
+tools/tunnel.sh up                   # the SSH tunnel, on port 26022 (--port N)
+tools/tunnel.sh add-key ann.pub ann  # one per player: the file they sent, and a name for it
+tools/tunnel.sh host-key             # the line to send them
+tools/tunnel.sh status               # is it up, and whose keys it has
+tools/tunnel.sh remove-key ann       # take a player's access away again
+```
+
+On your router, forward TCP port 26022 (or your `--port`) to this machine, and nothing
+else. The game's own ports stay closed: its traffic is not encrypted, so every player comes
+in through the tunnel. Send the host key line over a channel you trust. The player's first
+login makes their account, as a player and never as a GM. The tunnel does not come back
+after a reboot; run `tools/tunnel.sh up` again.
+
 ## Login backoff behind the tunnel
 
 Every remote player reaches the server as `127.0.0.1` (the sshd container). The

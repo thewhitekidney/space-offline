@@ -1,337 +1,163 @@
 # space-offline
 
-## What it is
+space-offline is a private server for the EVE Online game client. You bring your own
+copy of the game, and this project gives it a server to connect to. The goal is co-op and
+PvP with friends, in a universe where bots mine, fight, build and trade the way players
+do. It is a free hobby project, written in Rust, and it contains no files from the game.
 
-space-offline is a private server for the EVE Online game client, written in
-Rust: mostly the standard library, a few allowlisted crates, and no `unsafe` in
-our own code. You bring your own client; the repository contains no file of
-the game client. It targets one client build at a time: the `pinned` row of
-`tools/builds.tsv`. The goal is co-op and PvP locally with player-like bots that mine, fight, build and trade. The build tools run
-in Docker, so the build installs nothing on the host.
+This project is not affiliated with, endorsed by or sponsored by CCP ehf., CCP Games or
+Fenris Creations. EVE Online and related names are their trademarks.
 
-**No money, ever.** It is free, and nobody may make or take money, or anything
-worth money, in connection with it: no sales, donations, ads or shared hosting
-costs ([Licence](#licence)).
+Questions and company: [Discord](https://discord.gg/aY9Cd7wEX).
 
-This project is not affiliated with, endorsed by or sponsored by CCP ehf., CCP
-Games or Fenris Creations. EVE Online and related names are their trademarks.
+## What works
 
-**Community:** [Discord](https://discord.gg/aY9Cd7wEX).
+You can log in, fly, fit ships, fight, trade, run missions, explore, mine, build things,
+and play in fleets and corporations. Most of this has passed scripted tests with the real
+game client, and so has most of what player-built structures do. Sovereignty, factional
+warfare and the bots are mostly written but less tested. Expect bugs and missing corners.
 
-**What works today.** Logging in, flying and warping, fitting, combat, the market
-and wallet, missions and exploration, mining and industry, fleets and
-corporations and Upwell structures have passed scripted tests against the real
-client. Bots, factional warfare and sovereignty are largely built, and only partly
-proved against a client. Feature by feature:
-[`docs/status/README.md`](docs/status/README.md).
+Two limits to know before you start:
 
-**Client build.** Steam always installs the current live build. When that is newer
-than the pinned build, the tools refuse it until the project catches up;
-[`docs/status/README.md`](docs/status/README.md) ("Tracking TQ") shows both
-numbers. Server-only work needs no client.
+- **The game version must match.** The launcher always installs the newest version. After
+  an EVE update, this server may refuse it until the project catches up.
+- **Windows is only partly supported.** You can play on a Windows PC that also runs the
+  server. Joining somebody else's server from Windows is not supported yet.
 
-The repository holds no client files and no copy of CCP's art, sound, game
-data files or published Static Data Export (SDE); we do not use the SDE. The
-tools read a client you installed yourself, and what they extract stays in
-`out/`, which git ignores. Everything the server needs to start is extracted
-from your own client install for the pinned build: the universe, item types and
-their attributes, skills, NPCs, agents, industry and dungeons all come out of
-the client's own static files and ResFiles, in a container with no network
-([`docs/guides/content-bundle.md`](docs/guides/content-bundle.md)).
+The [status page](docs/status/README.md) lists every feature and how well it is tested.
 
-What the repository does hold is our own work: the server code, the tools,
-tables we authored for policy and tuning that no client file gives us
-(`content/`), and notes on how the client talks to a server, which is what
-interoperability needs. Those notes and the code comments describe the
-client's behaviour in our own words and cite where in the client it is found. A few small portions come from CCP's MIT-licensed
-`carbonengine/destiny` and other permissively licensed sources; [`NOTICE`](NOTICE)
-lists each one. The rule for tests is invented ids and rows, never extracted
-values.
+## Pick your path
 
-## Status at a glance
+| You want to | Start here |
+|---|---|
+| play on a friend's server | [Join a friend](#join-a-friend) |
+| run your own server on Linux | [Run your own server](#run-your-own-server) |
+| run the server and play on one Windows PC | [the Windows guide](docs/guides/windows.md) |
+| host for other people | [the hosting guide](docs/guides/hosting.md) |
+| fix or add something | [Contribute](#contribute) |
 
-- Feature by feature, built or proved: [`docs/status/README.md`](docs/status/README.md).
-  It is generated from [`docs/status/progress.tsv`](docs/status/progress.tsv) by
-  `tools/status-page.py`, with charts of each system and what is left by theme.
-- To check one feature, grep the table:
+## Join a friend
+
+There is no public server and no installer. You can only join someone who runs a server
+and sets you up on it by hand. You need Linux, and some comfort with a terminal. This is
+new: some of the pieces have been tried, but we have no record yet of a player joining this
+way from start to finish, so expect to solve problems together.
+
+**What you need:** EVE Online installed through Steam and fully downloaded, Python 3.11
+or newer, and GE-Proton10-34 in Steam's `compatibilitytools.d` folder.
+
+**What you need from the host:** an address, a port and a "host key" (one line of text
+that proves you reached the right machine). They also have to add your key to their
+server. [What the host does](docs/guides/hosting.md#adding-a-player).
+
+Set up once. Close EVE first. If `check` says FAIL, stop and read the line: it says what is
+wrong. On newer Ubuntu versions that can be a system setting that blocks the closed network
+the game runs in; ask the host before you change it.
 
 ```sh
-grep -n -i 'mining' docs/status/progress.tsv
+git clone https://github.com/thewhitekidney/space-offline.git
+cd space-offline
+tools/client-setup.sh check                    # says what is missing, changes nothing
+tools/client-setup.sh copy                     # makes a separate copy of the game
+# prepare that copy for this server:
+python3 -I tools/eve_patch.py apply \
+    --client "$HOME/.local/share/eve-offline/prefix/pfx/drive_c/CCP/EVE/tq-offline"
+tools/account.sh login                         # choose a name and a new password
+ssh-keygen -t ed25519 -f ~/.ssh/eve-offline    # makes your key
 ```
 
-The status page is the only place for progress figures. This README quotes none.
+Send the host the file `~/.ssh/eve-offline.pub`. Never send the one without `.pub`.
 
-## Quick start
-
-The full path, with a fix for each failure, is
-[`docs/guides/getting-started.md`](docs/guides/getting-started.md). Every flag
-and `EVE_*` variable is in
-[`docs/reference/launch-and-env.md`](docs/reference/launch-and-env.md).
-
-For now the instructions here and in the guides are for Linux only. A pull
-request with instructions for a similar setup on Windows is wanted and much
-appreciated.
-
-### Prerequisites
-
-- Linux with Docker, bash, coreutils and `python3` (standard library only, always `python3 -I`).
-- For the client: Steam with Proton, and `sudo` for the jail (optional, but
-  strongly recommended; see [The jail](#the-jail)).
-- EVE Online installed through Steam, with every resource file downloaded. The tools
-  accept only the pinned build (see "Client build" above).
-- About 12 GB free RAM for a build, and 8-11 GB of disk for `server/target`.
-
-### 1. Build the server
+Each time you play, use two terminals:
 
 ```sh
-tools/dev.sh --image
-EVE_MAX_JOBS=6 tools/dev.sh cargo build --locked --release --workspace
+tools/remote-tunnel.sh ADDRESS PORT --host-key 'THE HOST KEY'   # leave it running
+tools/jail-rootless.sh --relay client                          # starts the game
 ```
 
-Ready: cargo prints its `Finished` line. The binaries are in
-`server/target/release/`: `eve-offline-server`, `eve-server`, `eve-bots`, `eve-dns`.
-`tools/dev.sh --image` is the only networked step.
+After the first time, leave out `--host-key` and what follows it. Your first login
+creates your account and character. **Only join a server whose owner you trust**
+([why](#safety)).
 
-### 2. Make the offline client copy
+## Run your own server
 
-Close EVE first. The server and the tools use a copy in its own Wine prefix,
-never the install you play on.
-
-```sh
-tools/offline-prefix.sh --link-resfiles
-tools/offline-prefix.sh --check
-```
-
-Ready: `--check` lists the copy and its ResFiles. To play on this server the
-client copy must be prepared: `python3 -I tools/eve_patch.py apply --client <copy>`
-([patcher guide](docs/guides/patcher.md)), on the copy and never on the install you play
-online with.
-[Getting-started step 3](docs/guides/getting-started.md#3-make-the-offline-client-copy)
-has the `cp -a` that makes the `tq-offline` copy.
-
-### 3. Build the content bundle
+You need Linux with Docker and Python 3.11 or newer, about 12 GB of free memory, at least
+25 GB of free disk, and EVE installed through Steam and fully downloaded. The server
+reads its universe and items from your copy of the game. Close EVE, then:
 
 ```sh
-tools/analysis.sh --build
+git clone https://github.com/thewhitekidney/space-offline.git
+cd space-offline
+tools/dev.sh --image             # the build tools, in Docker
+tools/analysis.sh --build        # the data tools, in Docker
+tools/client-setup.sh copy       # a separate copy of the game; your own install is not changed
+# prepare that copy for this server:
+python3 -I tools/eve_patch.py apply \
+    --client "$HOME/.local/share/eve-offline/prefix/pfx/drive_c/CCP/EVE/tq-offline"
+# read the universe, items and the rest from it:
 tools/analysis.sh python3 -I /work/tools/content.py \
     --client /client --resfiles /client-root/ResFiles --out /work/out/content
-tools/analysis.sh python3 -I /work/tools/content.py \
-    --client /client --resfiles /client-root/ResFiles --out /work/out/content --check
+tools/dev-world.sh none          # builds and starts a test server; Ctrl-C stops it
 ```
 
-Ready: one line per section, then `out/content/MANIFEST.tsv` exists and the
-`--check` run exits 0. `tools/up.sh` and `tools/serve.sh` re-extract a missing
-or stale bundle themselves. Details: [`docs/guides/content-bundle.md`](docs/guides/content-bundle.md).
+It worked when you see `eve-server listening on 127.0.0.1:26000`. This is a test world
+with cheap items and plenty of ISK. To start the game, keep a normal world and add bots,
+go on with [Getting started, step 5](docs/guides/getting-started.md#5-run-the-server-locally).
+To play you also need GE-Proton10-34, as above.
 
-### 4. Start a dev server
+## Safety
 
-A dev world on loopback, with no client, no jail and no bots. Ctrl-C stops it
-and writes the world.
+- **The game runs from a copy.** The tools change only that copy, never the install you
+  play online with.
+- **On Linux, the game is kept away from the internet.** The launch scripts start it in a
+  "jail": a closed network where it can reach this server and nothing else, so it cannot
+  contact CCP. Windows has no jail. [How the jail works](docs/guides/jail.md).
+- **The jail does not protect you from the server.** A server can run code inside your
+  game client, as you. That is why you should trust its owner.
+- **Found a security problem?** Report it privately: [SECURITY.md](SECURITY.md).
 
-```sh
-tools/dev-world.sh none
-```
+## Contribute
 
-Ready: a `# DEV MODE` banner, then
-`eve-server listening on 127.0.0.1:26000 in Gps mode (...)`.
-The world is `var/dev/world.dat`; `rm -r var/dev` wipes it. Details:
-[`docs/guides/dev-mode.md`](docs/guides/dev-mode.md).
+Most tasks need Docker but no game client. Read the
+[contributing guide](docs/guides/contributing.md) and the
+[architecture overview](docs/reference/architecture.md). If you use a coding agent, point
+it at [AGENTS.md](AGENTS.md). You open a pull request, the checks run, a maintainer
+reviews it, and the owner merges it on GitHub under your name. All other documents are in
+[the index](docs/README.md).
 
-### 5. Set up the jail and launch the client
+## What is in this repository
 
-Once per machine: read what will run as root, install the jail helper, and
-write your login.
+Our own work: the server, the bots, the tools, tables we wrote ourselves, and notes in our
+own words on how the game client talks to a server. A few small parts come from other
+projects under MIT or zlib terms, and [NOTICE](NOTICE) lists them.
 
-```sh
-tools/install-jail-helper.sh --diff | less
-sudo tools/install-jail-helper.sh
-tools/account.sh login
-```
-
-The first launch signs you up. Quit the client, grant yourself GM with the
-server stopped, then launch again.
-
-```sh
-sudo -v && tools/up.sh --signup
-tools/account.sh grant 'Your Name' gm
-sudo -v && tools/up.sh
-```
-
-Ready: `== game server accepting after ~Ns`, then the client window. It logs in
-with the name in `$HOME/.config/eve-offline/login`. In game, `/whoami` says GM.
-`tools/up.sh` builds, sets up the jail, starts the resolver and the server, then
-the client, and tears it all down on exit unless `--keep`.
-
-### 6. A second client
-
-```sh
-tools/client2-setup.sh
-tools/account.sh login --second
-sudo -v && tools/up.sh --keep
-tools/run-client.sh --second
-```
-
-Ready: `== login: <second name>`, then `jail ok`, then a second client window.
-The second client has its own prefix and its own login.
-
-### 7. Bots
-
-```sh
-sudo -v && tools/bots.sh 3
-tools/bots.sh --no-client 5
-tools/dev-world.sh world50
-tail -f logs/eve-bots.log
-```
-
-Ready: `== 3 miners -> 10.137.0.1:26000 (log: .../logs/eve-bots.log)`. The first
-form also launches your client. In game, a GM drives bots with `/bots help`,
-`/bots 10 allied miners` and `/bots despawn all`
-([`docs/guides/gm-commands.md`](docs/guides/gm-commands.md)).
-
-## The jail
-
-The jail is optional, but we strongly recommend it. The client can contact CCP's
-servers (crash reporting, resource downloads, and possibly more). Without the
-jail, any of that can reach CCP while you play on this server.
-
-What the jail does: it starts the client in its own network namespace with no
-default route. The only address it can reach is the host end of a veth pair,
-`10.137.0.1`, on the server's ports (26000 for the game, 5222 for chat, 53 for
-our own resolver), and everything else is dropped. So the client cannot reach
-CCP, or anything else on your network or the internet; a phone-home attempt
-simply fails. The check `jail-verify.sh` proves there is no way out before the
-client starts, and `run-client.sh` refuses to launch if there is.
-
-What it does not do: the server can still run code inside the client, as you,
-and that code can read and write what the client can see. So connect only to a
-server whose owner you trust. The jail also stops the client from downloading
-missing resources, so download every resource file before the first jailed
-launch.
-
-`tools/up.sh` sets the jail up for you. The pieces, to drive them by hand:
-
-```sh
-sudo tools/jail-setup.sh
-sudo tools/jail-verify.sh
-tools/run-client.sh
-sudo tools/jail-teardown.sh
-```
-
-Ready: `jail-verify.sh` prints `JAIL OK - no egress path found.` and exits 0.
-`run-client.sh` runs the same check and refuses to launch on a leak. A client
-against a server on another host goes through `tools/jail-forward.py`, so the
-jail stays closed. Without root, use `tools/jail-rootless.sh`. Everything else:
-[`docs/guides/jail.md`](docs/guides/jail.md).
-
-## For contributors and their agents
-
-Point your agent at [`AGENTS.md`](AGENTS.md). It is a short guide: pick a task, check
-overlap, run the gate, and open a pull request that a maintainer imports.
-Pull requests are not merged on GitHub. A maintainer applies each one to the
-upstream repository, gates it there, and the change comes back here as a new
-commit; the PR is then closed with that commit's id, and your name stays on it.
-
-```sh
-python3 -I tools/pr_overlap.py
-tools/land.sh --no-push
-```
-
-Hard rules:
-
-- No extracted client data in git, tests included; tests use invented ids and rows.
-- Crates only through `server/deps.allow`, and no `unsafe` in our code.
-- `[A]` marks an assumption, with what would falsify it; an `[A]` value never goes into a test.
-- The gate decides, by exit code: `tools/land.sh --no-push`. Never pipe a test command into `&&`.
-- A feature change updates `docs/status/progress.tsv` in the same PR.
-- No secrets in the repo, an issue, a PR or a log.
-
-More: [`docs/guides/contributing.md`](docs/guides/contributing.md),
-[`docs/guides/working-together.md`](docs/guides/working-together.md),
-[`docs/guides/issue-tracking.md`](docs/guides/issue-tracking.md).
-
-## Dependencies
-
-The server was std-only until 2026-11. It now takes a few crates, where doing it
-ourselves would be the riskier choice. The first is `getrandom`: real OS randomness
-on Linux and Windows, which keys, salts and tokens need. The standard library has no
-stable API for it. Crypto and TLS crates follow, for remote play with the client's
-own encryption.
-
-- Every crate, and every crate it pulls in, is listed with its version and licence in
-  `server/deps.allow`, and its bytes are hash-locked in `server/deps.digest`.
-  `tools/check_deps.py` checks the table in the gate. Its `--registry` mode checks the
-  bytes, the licences and `server/THIRD-PARTY.txt` against the build image's crates;
-  it runs before the cargo build, in the gate and in the deploy image's build.
-- Crates come from the build image's signed Ubuntu packages. Builds run offline in
-  Docker, and nothing is fetched from crates.io.
-- Our code still forbids `unsafe`. A crate may use it, for OS calls or CPU
-  instructions, and each crate is used from one module only.
-- Licences: permissive only (MIT, Apache-2.0, BSD, ISC, Zlib and the like); no
-  copyleft. Their notices ship in `server/THIRD-PARTY.txt`.
-- Adding a crate is an owner decision. The criteria are in
-  [`docs/reference/dependencies.md`](docs/reference/dependencies.md).
-
-## Repository map
-
-| Path | What lives there |
-|---|---|
-| `server/` | The Rust workspace: the server, the wire format, the bots. A few allowlisted crates. |
-| `tools/` | Shell and Python tools: build, content extraction, jail, client launch, client CI, gate. |
-| `content/` | Tables we author: policy and tuning no client file gives us. |
-| `containers/` | Docker image definitions; the only place network access happens. |
-| `docs/` | Guides, reference, status and design notes. Index: `docs/README.md`. |
-| `findings/` | Tables we generate from the client and cite: build deltas, loader schemas, session keys, reference Destiny blobs. |
-| `captures/` | Recordings of client sessions (`.evecap`, read with `evecap`). None are published, and git ignores yours. |
-| `out/`, `var/`, `logs/` | Generated: content bundle, worlds, logs. Gitignored. |
-
-## Docs map
-
-| Doc | Read it for |
-|---|---|
-| [`AGENTS.md`](AGENTS.md) | The short guide for contributors and their agents. |
-| [`docs/status/README.md`](docs/status/README.md) | What is built and what is proved, feature by feature. |
-| [`docs/guides/getting-started.md`](docs/guides/getting-started.md) | From a fresh clone to playing, step by step. |
-| [`docs/reference/launch-and-env.md`](docs/reference/launch-and-env.md) | Every launch example, flag and `EVE_*` variable. |
-| [`docs/guides/jail.md`](docs/guides/jail.md) | The jail: design, use, and what it does not protect. |
-
-Everything else: [`docs/README.md`](docs/README.md).
-
-## Acknowledgements
-
-We thank EvEJS, an independent EVE server project.
-
-- It was a reference for protocol and behaviour facts, and a hint source.
-- Each fact taken from it was verified against the client.
-- Its data files are not used as content inputs.
-- Our content data (dungeons, sites, spawns, agents, missions, loot) is extracted by our own tools from the client's static files.
-
-We thank Eden (https://github.com/CJ-SPT/Eden, MIT), an independent EVE server emulator.
-
-- It is a hint source for protocol and behaviour facts.
-- Each fact taken from it is verified against the client.
-- None of its data files are used.
+It holds no game files, no art or sound, and no copy of CCP's published Static Data Export
+(SDE), which we do not use. The tools read a game you installed yourself, and what they
+extract stays on your computer in `out/`, which git ignores.
 
 ## Licence
 
-This project is source available, not open source. You may use, study, change,
-share and run it for free, under the PolyForm Noncommercial License 1.0.0
-(`LICENSE.md`) with the additional terms in `LICENSE-additions.md`.
+The source is available, but this is not open source. You may use, study, change, share
+and run it for free under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) with
+[additional terms](LICENSE-additions.md).
 
-- **No money, ever.** Nobody may receive money, or anything worth money, in
-  connection with it: no sales, donations, tips, ads, sponsorship, paid access or
-  shared running costs.
-- Videos, streams and articles about it are free to make and publish anywhere,
-  including on channels that earn money, as long as they sell nothing connected
-  with it (`LICENSE-additions.md` 1.5).
-- If you share a changed version, or run one that other people connect to, you
-  share its source under the same terms.
-- The licence: [`LICENSE.md`](LICENSE.md) and
-  [`LICENSE-additions.md`](LICENSE-additions.md). The terms for contributions:
-  [`CONTRIBUTING-terms.md`](CONTRIBUTING-terms.md).
-- Some files carry third-party portions under MIT or zlib terms; see
-  [`NOTICE`](NOTICE).
-- This project is not affiliated with, endorsed by or sponsored by CCP ehf., CCP Games
-  or Fenris Creations; EVE Online and related names are their trademarks.
-- Commits before the licence change of 2026-11-09 (the commit that adds
-  `LICENSE-additions.md`) carry the No Money Share-Alike Licence 1.1 in their
-  `LICENSE.md`; from that commit on, the terms above apply.
+- **No money, ever.** Nobody may receive money, or anything worth money, in connection
+  with it: no sales, donations, tips, ads, sponsorship, paid access or shared server costs.
+- Videos, streams and articles about it are fine, also on channels that earn money, as
+  long as they sell nothing connected with it.
+- If you share a changed version, or run one that other people connect to, you must offer
+  its source under the same terms.
+
+Versions from before 9 November 2026 carry an older licence in their own `LICENSE.md`.
+
+## Thanks
+
+- **EvEJS**, an independent EVE server project. It was a reference for facts about the
+  protocol and the game's behaviour, and a source of hints. We checked each fact taken
+  from it against the client, and use none of its data files.
+- **[Eden](https://github.com/CJ-SPT/Eden)** (MIT), an independent EVE server emulator. It
+  is a source of hints too, under [the same rule](docs/eden/README.md): each fact is
+  checked against the client, and none of its data files are used.
+
+Our game data (dungeons, sites, spawns, agents, missions, loot) is extracted by our own
+tools from the client's files.

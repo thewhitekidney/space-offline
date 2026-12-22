@@ -15,8 +15,9 @@ Every flag and `EVE_*` variable is in
 - **Recommended: Docker, so nothing else is installed for this project.** The tools
   run builds, tests and extraction in containers (`tools/dev.sh`,
   `tools/analysis.sh`). With them the host needs only Docker, bash, coreutils, `python3` (standard library only,
-  always run as `python3 -I`), and, for the client, Steam with Proton and
-  `sudo` for the jail.
+  always run as `python3 -I`), and, for the client, Steam, GE-Proton10-34 in
+  Steam's `compatibilitytools.d` folder (or `PROTON` set to another one),
+  and `sudo` for the jail.
 - **The client build is pinned.** `tools/builds.tsv` names it: the one row
   with status `pinned`
   (`awk -F'\t' '$3=="pinned"{print $1}' tools/builds.tsv` prints it). The
@@ -49,13 +50,12 @@ Every flag and `EVE_*` variable is in
 - Ubuntu 22.04 (Python 3.10) and macOS are not supported.
 - The client does not run under WSL. It needs Linux with Steam and Proton,
   or Windows: the native client on the same PC as the server in WSL2
-  ([windows.md](windows.md)), or a separate Windows machine. A server-only
-  checkout needs neither.
+  ([windows.md](windows.md)). A server-only checkout needs neither.
 
 ## 2. Build the server
 
 ```sh
-tools/dev.sh --image                                   # once; the only networked step
+tools/dev.sh --image                                   # once; needs the network
 EVE_MAX_JOBS=6 tools/dev.sh cargo build --locked --release --workspace
 ```
 
@@ -84,10 +84,12 @@ prefix of its own, never the install you play on
 
 ```sh
 # with EVE closed:
-cp -a .../compatdata/8500/pfx/drive_c/CCP/EVE/tq .../compatdata/8500/pfx/drive_c/CCP/EVE/tq-offline
-tools/offline-prefix.sh --link-resfiles   # the offline prefix, ResFiles hard-linked
-tools/offline-prefix.sh --check           # what is there; changes nothing
+tools/client-setup.sh copy        # tq to tq-offline, then a prefix of its own, ResFiles hard-linked
+tools/offline-prefix.sh --check   # what is there; changes nothing
 ```
+
+If your EVE and your home directory are on different disks, `copy` stops and says so;
+`tools/client-setup.sh copy --full` makes a real copy instead (about 60 GB).
 
 The copy lands at
 `$HOME/.local/share/eve-offline/prefix/pfx/drive_c/CCP/EVE/tq-offline`. That
@@ -97,9 +99,12 @@ To play on this server the copy must be prepared. Without it the server drops th
 connection right after the handshake, and the client only says "The connection to the
 server was closed". The patcher uses only the Python standard library:
 
-    python3 -I tools/eve_patch.py plan   --client "$EVE_CLIENT"   # dry run
-    python3 -I tools/eve_patch.py apply  --client "$EVE_CLIENT"
-    python3 -I tools/eve_patch.py verify --client "$EVE_CLIENT"
+```sh
+copy="$HOME/.local/share/eve-offline/prefix/pfx/drive_c/CCP/EVE/tq-offline"
+python3 -I tools/eve_patch.py plan   --client "$copy"   # dry run
+python3 -I tools/eve_patch.py apply  --client "$copy"
+python3 -I tools/eve_patch.py verify --client "$copy"
+```
 
 It knows each build by its `start.ini` and refuses a build it has no manifest for, a
 file it does not recognise, and an install named `tq` (the one you play online with).
@@ -116,7 +121,7 @@ data never enters the repository. The full input list and the steps are in
 [content-bundle.md](content-bundle.md).
 
 ```sh
-tools/analysis.sh --build      # once: the analysis image
+tools/analysis.sh --build      # once: the analysis image; needs the network
 tools/analysis.sh python3 -I /work/tools/content.py \
     --client /client --resfiles /client-root/ResFiles --out /work/out/content
 tools/analysis.sh python3 -I /work/tools/content.py \
@@ -138,7 +143,7 @@ on a failure (`logs/content-check.log`).
 | Symptom | Fix |
 |---|---|
 | no `resfileindex.txt` | `EVE_CLIENT` is not an install; set it or `EVE_CLIENT_DIR` |
-| no ResFiles | set `EVE_RESFILES`, or make the copy with `--link-resfiles` |
+| no ResFiles | set `EVE_RESFILES`, or make the copy again (step 3) |
 | the build is refused | the install is not the pinned build; see [tracking-tq.md](tracking-tq.md) |
 | the `wormholes` section fails | a name in `content/wormholes/combat-sites.tsv` matches no combat dungeon of this build; fix the name, see [content-bundle.md](content-bundle.md#inputs) |
 | a schema guard disagreement | the client changed under the extractor; see [tracking-tq.md](tracking-tq.md) |
@@ -155,6 +160,20 @@ tools/dev-world.sh none        # dev server on 127.0.0.1:26000, no bots; Ctrl-C 
 Expected: a `# DEV MODE` banner, then
 `eve-server listening on 127.0.0.1:26000 in Gps mode (...)`. The world is
 `var/dev/world.dat`. Wipe it with `rm -r var/dev`.
+
+**The jail helper, once per machine.** The normal world starts your client in the jail,
+which needs root. The helper is one root-owned script that lets the tools do that. In this
+order: read what it will run as root, then install it.
+
+```sh
+tools/install-jail-helper.sh --diff | less   # read it first; changes nothing
+sudo tools/install-jail-helper.sh            # install it; run again when --check says STALE
+tools/install-jail-helper.sh --check         # exit 0: the installed copy is current
+```
+
+Installing it is your choice. Without it, run `sudo -v` first and the tools use the repo's
+own jail scripts. What it allows, and what it does not:
+[jail.md](jail.md#what-the-jail-helper-grants).
 
 **The normal world, accounts, and your GM grant**
 (the grant is the GM flag in the account file):

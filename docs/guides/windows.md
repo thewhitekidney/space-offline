@@ -2,8 +2,8 @@
 
 [getting-started.md](getting-started.md) runs the client on Linux, in the jail,
 through Proton. This page is another shape: **one Windows PC**. The server runs
-in WSL2, and the **native Windows client** talks to it over `127.0.0.1`. It is
-what the README's "a similar setup on Windows is wanted" asks for.
+in WSL2, and the **native Windows client** talks to it over `127.0.0.1`. Joining
+somebody else's server from Windows is not supported yet.
 
 What it gives you: sign-up and login, undock, and in-game chat, verified on
 build 3707965 (V24.02). The AIR new-player experience is not on main: it

@@ -23,6 +23,7 @@ which, or the row does), `historical` (a finished piece of work, kept as history
 | know what is built and proved | `docs/status/progress.tsv`, the feature index (page: `docs/status/README.md`) |
 | know what comes next, and who has what | the issue tracker: `prio/*` labels, the milestone; open PRs (`tools/next-task.sh` `prs` column) |
 | keep up with a new Tranquility client build | `docs/guides/tracking-tq.md`, then `docs/guides/build-compat.md` |
+| understand how the server is built | `docs/reference/architecture.md`, then `docs/reference/threads-and-locks.md` |
 | run the server, the client, bots | `docs/guides/getting-started.md` (zero to playing), `docs/reference/launch-and-env.md` (every flag and variable), `README.md`, `docs/guides/dev-mode.md`, `docs/guides/jail.md`, `docs/guides/windows.md` (the native Windows client), `docs/guides/contributing.md` |
 | test what only the client can show | `docs/guides/client-ci.md` |
 | debug the client against the server | `docs/guides/debugging-the-client.md` |
@@ -75,6 +76,7 @@ findings/                 tables generated from the client (TSV and text), cited
 
 | doc | role | status | covers |
 |---|---|---|---|
+| `docs/reference/architecture.md` | REFERENCE | current | The map: one process and its threads, how a request travels, the crates, the data, the folders, and where to change things. |
 | `docs/reference/dependencies.md` | REFERENCE | current | The crate policy: how crates reach the build, the `server/deps.allow` table, what `tools/check_deps.py` enforces, admission criteria, accepted licences. |
 | `docs/reference/phone-home.md` | REFERENCE | current | Every path by which the client phones home (native, Python, Wine), when it fires, what it sends, what closes it; what goes to our server by design. The pinned build in `tools/builds.tsv`. |
 | `docs/reference/server.md` | REFERENCE | stale-in-part | What `eve-server` does; §§1-7 are the 2026-10-19..22 state (status note at the top), §8 lists services, flags and GM commands. |
