@@ -50,6 +50,7 @@
 
 use crate::delta::Deltas;
 use crate::service::Registry;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -80,7 +81,35 @@ const IDLE: Duration = Duration::from_secs(3600);
 /// requires it). Falsified by: a client at login or character select whose
 /// gateway connection is closed after this long (it dials again).
 const PRE_AUTH_IDLE: Duration = Duration::from_secs(15);
-const MAX_FRAME: usize = 1 << 20;
+/// The largest frame payload we take: the RFC 9113 6.5.2 default, which
+/// holds because our SETTINGS name no other. A longer message arrives in
+/// several frames.
+const MAX_FRAME: usize = 16_384;
+/// The largest gRPC message we take, over however many frames.
+const MAX_MESSAGE: usize = 1 << 20;
+/// Message bytes one connection may have half-sent, all streams together. A
+/// stream holds less than one message ([`MAX_MESSAGE`]); this bounds many
+/// streams at once. **[A]** 4 MiB: a client request is a few KB. Falsified
+/// by: a real client closed with ENHANCE_YOUR_CALM while it sends (the
+/// "closing" log line).
+const MAX_PARTIAL_CONN: usize = 4 << 20;
+/// The longest header block, a HEADERS frame and its CONTINUATIONs together,
+/// and the longest list it may decode to (RFC 9113 6.5.2's size: name, value
+/// and 32 for each field). **[A]** 64 KiB: a gRPC request carries about ten
+/// short fields and one token of a few KB. Falsified by: a real client closed
+/// with ENHANCE_YOUR_CALM as it opens a stream.
+const MAX_HEADERS: usize = 64 << 10;
+/// The HPACK dynamic table size in force (RFC 7541 4.2): the default, since
+/// our SETTINGS name no other. The peer may use less, never more.
+const MAX_TABLE: usize = 4096;
+/// Request classes logged and remembered per connection. **[A]** 256: above
+/// the number of request classes the client has a messenger for. Falsified
+/// by: a client session whose class inventory in the log stops at this many.
+const MAX_CLASSES: usize = 256;
+/// Characters of a request class name kept in the log.
+const MAX_CLASS_NAME: usize = 128;
+/// Header names kept for the once-per-process log line.
+const MAX_LOGGED_HEADERS: usize = 32;
 /// How long one write to a client socket may block before the connection is
 /// given up as dead (#229). A peer that opens big h2 windows and then stops
 /// reading TCP would otherwise block the write, and the connection lock with
@@ -897,7 +926,7 @@ impl Hpack {
         Hpack {
             dynamic: Vec::new(),
             size: 0,
-            max: 4096,
+            max: MAX_TABLE,
         }
     }
 
@@ -919,7 +948,7 @@ impl Hpack {
         }
     }
 
-    fn entry(&self, i: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn entry(&self, i: usize) -> Option<(&[u8], &[u8])> {
         match i {
             0 => None,
             1..=61 => {
@@ -928,9 +957,9 @@ impl Hpack {
                     5 => b"/index.html",
                     _ => b"",
                 };
-                Some((STATIC_NAMES[i - 1].as_bytes().to_vec(), v.to_vec()))
+                Some((STATIC_NAMES[i - 1].as_bytes(), v))
             }
-            _ => self.dynamic.get(i - 62).cloned(),
+            _ => self.dynamic.get(i - 62).map(|(n, v)| (&n[..], &v[..])),
         }
     }
 
@@ -972,26 +1001,35 @@ impl Hpack {
     /// Decode one header block; the `:path` value if it carried one.
     #[cfg(test)]
     fn decode(&mut self, b: &[u8]) -> Option<Option<Vec<u8>>> {
-        self.decode_names(b, None)
+        self.decode_names(b, None).ok()
     }
 
-    /// [`Self::decode`], also pushing every header **name** (never a value)
-    /// onto `names` when given.
+    /// Decode one header block; the `:path` value if it carried one. Also
+    /// pushes the first [`MAX_LOGGED_HEADERS`] distinct header **names**
+    /// (never a value) onto `names` when given. An error is the HTTP/2 code
+    /// that ends the connection: the table is no longer in step with the
+    /// peer's.
     fn decode_names(
         &mut self,
         b: &[u8],
         mut names: Option<&mut Vec<Vec<u8>>>,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Result<Option<Vec<u8>>, u32> {
         let mut p = 0;
         let mut path = None;
+        let mut list = 0usize;
         while p < b.len() {
             let first = b[p];
-            let (name, value) = if first & 0x80 != 0 {
-                let i = Self::int(b, &mut p, 7)?;
-                self.entry(i)?
+            let (name, value): (Cow<[u8]>, Cow<[u8]>) = if first & 0x80 != 0 {
+                let i = Self::int(b, &mut p, 7).ok_or(COMPRESSION_ERROR)?;
+                let (n, v) = self.entry(i).ok_or(COMPRESSION_ERROR)?;
+                (Cow::Borrowed(n), Cow::Borrowed(v))
             } else if first & 0xe0 == 0x20 {
-                // Dynamic table size update.
-                self.max = Self::int(b, &mut p, 5)?;
+                // Dynamic table size update: at most what we allow.
+                let max = Self::int(b, &mut p, 5).ok_or(COMPRESSION_ERROR)?;
+                if max > MAX_TABLE {
+                    return Err(COMPRESSION_ERROR);
+                }
+                self.max = max;
                 self.evict();
                 continue;
             } else {
@@ -1000,28 +1038,35 @@ impl Hpack {
                 } else {
                     (4, false)
                 };
-                let i = Self::int(b, &mut p, bits)?;
+                let i = Self::int(b, &mut p, bits).ok_or(COMPRESSION_ERROR)?;
                 let name = if i == 0 {
-                    Self::string(b, &mut p)?
+                    Self::string(b, &mut p).ok_or(COMPRESSION_ERROR)?
                 } else {
-                    self.entry(i)?.0
+                    self.entry(i).ok_or(COMPRESSION_ERROR)?.0.to_vec()
                 };
-                let value = Self::string(b, &mut p)?;
+                let value = Self::string(b, &mut p).ok_or(COMPRESSION_ERROR)?;
                 if index {
                     self.insert(name.clone(), value.clone());
                 }
-                (name, value)
+                (Cow::Owned(name), Cow::Owned(value))
             };
-            if let Some(n) = names.as_deref_mut()
-                && !n.contains(&name)
-            {
-                n.push(name.clone());
+            // An index of one byte may stand for a whole table entry, so the
+            // decoded size has its own bound.
+            list += name.len() + value.len() + 32;
+            if list > MAX_HEADERS {
+                return Err(ENHANCE_YOUR_CALM);
             }
-            if name == b":path" {
-                path = Some(value);
+            if let Some(n) = names.as_deref_mut()
+                && n.len() < MAX_LOGGED_HEADERS
+                && !n.iter().any(|k| k[..] == name[..])
+            {
+                n.push(name.to_vec());
+            }
+            if name[..] == b":path"[..] {
+                path = Some(value.into_owned());
             }
         }
-        Some(path)
+        Ok(path)
     }
 }
 
@@ -1037,6 +1082,8 @@ const WINDOW_UPDATE: u8 = 8;
 /// RFC 9113 7 error codes used here.
 const PROTOCOL_ERROR: u32 = 0x1;
 const FLOW_CONTROL_ERROR: u32 = 0x3;
+const FRAME_SIZE_ERROR: u32 = 0x6;
+const COMPRESSION_ERROR: u32 = 0x9;
 const ENHANCE_YOUR_CALM: u32 = 0xb;
 /// A held queue gives back its sent prefix at once past this many bytes.
 const RECLAIM: usize = 64 << 10;
@@ -1108,6 +1155,7 @@ enum Kind {
 
 struct Stream {
     kind: Kind,
+    /// Received and not yet handled: less than one message between frames.
     buf: Vec<u8>,
 }
 
@@ -1123,7 +1171,108 @@ fn route(path: &[u8]) -> Option<Kind> {
     })
 }
 
-fn read_exact_or_eof(s: &mut TcpStream, buf: &mut [u8]) -> io::Result<bool> {
+/// One frame header (RFC 9113 4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Head {
+    len: usize,
+    kind: u8,
+    flags: u8,
+    sid: u32,
+}
+
+impl Head {
+    fn parse(h: &[u8; 9]) -> Head {
+        Head {
+            len: usize::from(h[0]) << 16 | usize::from(h[1]) << 8 | usize::from(h[2]),
+            kind: h[3],
+            flags: h[4],
+            sid: u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff,
+        }
+    }
+}
+
+/// A header block: the stream and flags of its HEADERS frame, and the bytes
+/// so far.
+struct Block {
+    sid: u32,
+    flags: u8,
+    bytes: Vec<u8>,
+}
+
+/// The decoding state of one connection's inbound side.
+struct Inbound {
+    hpack: Hpack,
+    /// A header block whose END_HEADERS has not come yet.
+    open: Option<Block>,
+}
+
+impl Inbound {
+    fn new() -> Inbound {
+        Inbound {
+            hpack: Hpack::new(),
+            open: None,
+        }
+    }
+
+    /// Whether a frame with this header may come now, decided before any of
+    /// its payload is read. An error is the code that ends the connection.
+    fn check(&self, h: &Head) -> Result<(), u32> {
+        if h.len > MAX_FRAME {
+            return Err(FRAME_SIZE_ERROR);
+        }
+        match (&self.open, h.kind) {
+            // RFC 9113 6.10: the CONTINUATIONs of a block follow its HEADERS
+            // on the same stream, with nothing between.
+            (Some(b), CONTINUATION) if b.sid == h.sid => {
+                if b.bytes.len() + h.len > MAX_HEADERS {
+                    return Err(ENHANCE_YOUR_CALM);
+                }
+                Ok(())
+            }
+            (Some(_), _) | (None, CONTINUATION) => Err(PROTOCOL_ERROR),
+            (None, HEADERS) if h.sid == 0 => Err(PROTOCOL_ERROR),
+            _ => Ok(()),
+        }
+    }
+
+    /// Take the payload of a HEADERS or CONTINUATION frame that
+    /// [`Self::check`] let through; the block once it is whole.
+    fn headers(&mut self, h: &Head, body: &[u8]) -> Result<Option<Block>, u32> {
+        if h.kind == HEADERS {
+            let mut b = unpad(h.flags, body)?;
+            if h.flags & PRIORITY != 0 {
+                b = b.get(5..).ok_or(PROTOCOL_ERROR)?;
+            }
+            self.open = Some(Block {
+                sid: h.sid,
+                flags: h.flags,
+                bytes: b.to_vec(),
+            });
+        } else if let Some(b) = self.open.as_mut() {
+            b.bytes.extend_from_slice(body);
+        }
+        Ok(if h.flags & END_HEADERS != 0 {
+            self.open.take()
+        } else {
+            None
+        })
+    }
+}
+
+/// The payload of a HEADERS or DATA frame without its padding.
+fn unpad(flags: u8, body: &[u8]) -> Result<&[u8], u32> {
+    if flags & PADDED == 0 {
+        return Ok(body);
+    }
+    let (&pad, rest) = body.split_first().ok_or(PROTOCOL_ERROR)?;
+    let keep = rest
+        .len()
+        .checked_sub(usize::from(pad))
+        .ok_or(PROTOCOL_ERROR)?;
+    Ok(&rest[..keep])
+}
+
+fn read_exact_or_eof(s: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
     let mut got = 0;
     while got < buf.len() {
         match s.read(&mut buf[got..]) {
@@ -1391,6 +1540,30 @@ fn goaway(last: u32, code: u32) -> Vec<u8> {
     frame(GOAWAY, 0, 0, &p)
 }
 
+/// Queue `out` and a GOAWAY with `code`, for a peer that broke a limit or the
+/// protocol. The caller ends the connection; one log line says why.
+fn hang_up(conn: &Shared, mut out: Vec<u8>, last: u32, code: u32) -> io::Result<()> {
+    out.extend(goaway(last, code));
+    let peer = {
+        let c = conn.lock().unwrap_or_else(|e| e.into_inner());
+        c.peer.clone()
+    };
+    crate::outln!("[gateway] closing {peer}: HTTP/2 error {code:#x}");
+    write_out(conn, &out)
+}
+
+/// Log a served request class the first time a connection asks for it.
+fn note_class(seen: &mut Vec<String>, ty: &str, status: u32) {
+    if seen.len() >= MAX_CLASSES {
+        return;
+    }
+    let ty = crate::logline::printable(ty, MAX_CLASS_NAME);
+    if !seen.contains(&ty) {
+        crate::outln!("[gateway] request class {ty} -> {status}");
+        seen.push(ty);
+    }
+}
+
 /// Append a frame to `out` without a temporary allocation.
 fn put_frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
     let n = payload.len();
@@ -1557,6 +1730,12 @@ impl NoticeHub {
     fn forget(&self, conn: &Shared) {
         let mut subs = self.0.lock().unwrap_or_else(|e| e.into_inner());
         subs.retain(|s| !Arc::ptr_eq(&s.conn, conn));
+    }
+
+    /// Drop one stream of `conn`, reset while it was open.
+    fn forget_stream(&self, conn: &Shared, id: u32) {
+        let mut subs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|s| s.stream != id || !Arc::ptr_eq(&s.conn, conn));
     }
 }
 
@@ -1918,21 +2097,23 @@ fn run(
     // the highest we processed.
     let mut top = 0u32;
     let mut last = 0u32;
-    let mut hpack = Hpack::new();
+    let mut inbound = Inbound::new();
     let mut streams: HashMap<u32, Stream> = HashMap::new();
-    // A header block split over CONTINUATION frames.
-    let mut pending: Option<(u32, u8, Vec<u8>)> = None;
     loop {
         let mut h = [0u8; 9];
         if !read_header(&mut s, conn, &mut h, authed, &mut unanswered)? {
             return Ok(());
         }
-        let len = usize::from(h[0]) << 16 | usize::from(h[1]) << 8 | usize::from(h[2]);
-        if len > MAX_FRAME {
-            return Ok(());
+        let head = Head::parse(&h);
+        if let Err(code) = inbound.check(&head) {
+            return hang_up(conn, Vec::new(), last, code);
         }
-        let (kind, flags) = (h[3], h[4]);
-        let sid = u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff;
+        let Head {
+            len,
+            kind,
+            flags,
+            sid,
+        } = head;
         let mut body = vec![0u8; len];
         if len > 0 && !read_exact_or_eof(&mut s, &mut body)? {
             return Ok(());
@@ -2024,9 +2205,13 @@ fn run(
                     };
                     if let Some(code) = bad {
                         streams.remove(&sid);
-                        c.consume.remove(&sid);
+                        let consumed = c.consume.remove(&sid).is_some();
                         c.remove_reply(sid);
                         out.extend(frame(RST_STREAM, 0, sid, &code.to_be_bytes()));
+                        drop(c);
+                        if consumed {
+                            hub.forget_stream(conn, sid);
+                        }
                     } else if let Some(w) = c.consume.get_mut(&sid) {
                         *w += inc;
                     } else if let Some(r) = c.replies.get_mut(&sid) {
@@ -2040,37 +2225,30 @@ fn run(
             RST_STREAM => {
                 streams.remove(&sid);
                 let mut c = conn.lock().unwrap_or_else(|e| e.into_inner());
-                c.consume.remove(&sid);
+                let consumed = c.consume.remove(&sid).is_some();
                 c.remove_reply(sid);
+                drop(c);
+                if consumed {
+                    hub.forget_stream(conn, sid);
+                }
             }
             HEADERS | CONTINUATION => {
-                let mut b: &[u8] = &body;
-                let mut fl = flags;
-                if kind == HEADERS {
-                    if fl & PADDED != 0 {
-                        let Some((&pad, rest)) = b.split_first() else {
-                            return Ok(());
-                        };
-                        let Some(keep) = rest.len().checked_sub(usize::from(pad)) else {
-                            return Ok(());
-                        };
-                        b = &rest[..keep];
-                    }
-                    if fl & PRIORITY != 0 {
-                        b = b.get(5..).unwrap_or(&[]);
-                    }
-                    pending = Some((sid, fl, b.to_vec()));
-                } else if let Some((_, _, blk)) = pending.as_mut() {
-                    blk.extend_from_slice(b);
-                    fl |= flags & END_HEADERS;
-                }
-                if fl & END_HEADERS != 0
-                    && let Some((id, first_flags, blk)) = pending.take()
+                let block = match inbound.headers(&head, &body) {
+                    Ok(b) => b,
+                    Err(code) => return hang_up(conn, out, last, code),
+                };
+                if let Some(Block {
+                    sid: id,
+                    flags: first_flags,
+                    bytes,
+                }) = block
                 {
                     let want = names.is_none() && !HEADER_NAMES.load(Ordering::Relaxed);
                     let mut got = Vec::new();
-                    let Some(path) = hpack.decode_names(&blk, want.then_some(&mut got)) else {
-                        return Ok(()); // a compression error ends the connection
+                    let decoded = inbound.hpack.decode_names(&bytes, want.then_some(&mut got));
+                    let path = match decoded {
+                        Ok(p) => p,
+                        Err(code) => return hang_up(conn, out, last, code),
                     };
                     if want {
                         names = Some(got);
@@ -2130,16 +2308,10 @@ fn run(
                 }
             }
             DATA => {
-                let mut b: &[u8] = &body;
-                if flags & PADDED != 0 {
-                    let Some((&pad, rest)) = b.split_first() else {
-                        return Ok(());
-                    };
-                    let Some(keep) = rest.len().checked_sub(usize::from(pad)) else {
-                        return Ok(());
-                    };
-                    b = &rest[..keep];
-                }
+                let b = match unpad(flags, &body) {
+                    Ok(b) => b,
+                    Err(code) => return hang_up(conn, out, last, code),
+                };
                 if len > 0 {
                     // Keep both windows open: a long-lived Send stream
                     // carries far more than the initial 65535 bytes.
@@ -2150,30 +2322,35 @@ fn run(
                     }
                 }
                 let mut reset = false;
+                let partial: usize = streams.values().map(|s| s.buf.len()).sum();
+                if streams.contains_key(&sid) && partial + b.len() > MAX_PARTIAL_CONN {
+                    return hang_up(conn, out, last, ENHANCE_YOUR_CALM);
+                }
                 if let Some(st) = streams.get_mut(&sid) {
                     st.buf.extend_from_slice(b);
-                    while st.buf.len() >= 5 {
-                        let n = u32::from_be_bytes([st.buf[1], st.buf[2], st.buf[3], st.buf[4]])
-                            as usize;
-                        if n > MAX_FRAME {
-                            return Ok(());
+                    // Messages are read at `at`; the handled prefix goes in
+                    // one move after the last whole one.
+                    let mut at = 0;
+                    while let Some(&[flag, n0, n1, n2, n3]) = st.buf[at..].first_chunk() {
+                        let n = u32::from_be_bytes([n0, n1, n2, n3]) as usize;
+                        if n > MAX_MESSAGE {
+                            return hang_up(conn, out, last, ENHANCE_YOUR_CALM);
                         }
-                        if st.buf.len() < 5 + n {
+                        let Some(msg) = st.buf.get(at + 5..at + 5 + n) else {
                             break;
-                        }
-                        let msg: Vec<u8> = st.buf[5..5 + n].to_vec();
-                        let compressed = st.buf[0] != 0;
-                        st.buf.drain(..5 + n);
+                        };
+                        let compressed = flag != 0;
+                        at += 5 + n;
                         match st.kind {
                             Kind::Send if !compressed => {
-                                let served = crate::gateway_auth::check(ground, &msg, addr);
+                                let served = crate::gateway_auth::check(ground, msg, addr);
                                 if served.is_some() && !authed {
                                     authed = true;
                                     s.set_read_timeout(Some(IDLE))?;
                                     log_header_names(names.as_deref());
                                 }
                                 if served.is_some() {
-                                    let process = request_instance(&msg);
+                                    let process = request_instance(msg);
                                     let new = {
                                         let c = conn.lock().unwrap_or_else(|e| e.into_inner());
                                         !c.processes.contains(&process)
@@ -2198,10 +2375,10 @@ fn run(
                                     }
                                 }
                                 let (resp, ty, status) =
-                                    respond_as(&msg, &instance, ground, served.as_ref());
-                                if !seen.contains(&ty) {
-                                    crate::outln!("[gateway] request class {ty} -> {status}");
-                                    seen.push(ty);
+                                    respond_as(msg, &instance, ground, served.as_ref());
+                                // A refused peer chose the name freely.
+                                if served.is_some() {
+                                    note_class(seen, &ty, status);
                                 }
                                 let mut c = conn.lock().unwrap_or_else(|e| e.into_inner());
                                 reset = c.send(sid, &grpc_message(&resp), &mut out);
@@ -2215,6 +2392,11 @@ fn run(
                         if reset {
                             break;
                         }
+                    }
+                    st.buf.drain(..at);
+                    if st.buf.len() < RECLAIM {
+                        // The room of a large message is not kept.
+                        st.buf.shrink_to(RECLAIM);
                     }
                 }
                 if reset {
@@ -2294,7 +2476,7 @@ fn log_header_names(names: Option<&[Vec<u8>]>) {
     }
     let shown: Vec<String> = names
         .iter()
-        .take(32)
+        .take(MAX_LOGGED_HEADERS)
         .map(|n| {
             let ok = n.len() <= 64
                 && n.iter()
@@ -4351,5 +4533,258 @@ mod tests {
         let path = h.decode_names(&b, Some(&mut names)).unwrap();
         assert_eq!(path.as_deref(), Some(&b"/ab"[..]));
         assert_eq!(names, vec![b":path".to_vec(), b"x-name".to_vec()]);
+    }
+
+    // ---- limits on what a peer may send --------------------------------
+
+    /// Send `bytes` and read until the gateway hangs up: the GOAWAY's code.
+    fn goaway_code(s: &mut TcpStream, bytes: &[u8]) -> Option<u32> {
+        s.write_all(bytes).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        loop {
+            let mut h = [0u8; 9];
+            s.read_exact(&mut h).ok()?;
+            let head = Head::parse(&h);
+            let mut b = vec![0u8; head.len];
+            s.read_exact(&mut b).ok()?;
+            if head.kind == GOAWAY {
+                return Some(u32::from_be_bytes([b[4], b[5], b[6], b[7]]));
+            }
+        }
+    }
+
+    fn plain() -> TcpStream {
+        h2c(Ground::local(), &[], (MAX_HELD_STREAM, MAX_HELD_CONN))
+    }
+
+    const SEND: &str = "/eve_public.gateway.Requests/Send";
+
+    #[test]
+    fn a_header_block_has_one_cap_over_all_its_frames() {
+        let mut out = frame(HEADERS, 0, 1, &[0; MAX_FRAME]);
+        let mut sent = MAX_FRAME;
+        while sent < MAX_HEADERS {
+            let n = MAX_FRAME.min(MAX_HEADERS - sent);
+            out.extend(frame(CONTINUATION, 0, 1, &vec![0; n]));
+            sent += n;
+        }
+        // One byte more: refused from its frame header, unread.
+        out.extend(&frame(CONTINUATION, 0, 1, &[0])[..9]);
+        assert_eq!(goaway_code(&mut plain(), &out), Some(ENHANCE_YOUR_CALM));
+    }
+
+    #[test]
+    fn a_header_block_is_not_interrupted() {
+        let open = open_stream(SEND, 1, true);
+        let start = frame(HEADERS, 0, 1, &open[9..12]);
+        for next in [
+            frame(PING, 0, 0, &[0; 8]),
+            frame(CONTINUATION, END_HEADERS, 3, &[]),
+            frame(HEADERS, END_HEADERS, 1, &[]),
+        ] {
+            let mut out = start.clone();
+            out.extend(&next[..9]);
+            assert_eq!(goaway_code(&mut plain(), &out), Some(PROTOCOL_ERROR));
+        }
+        // A CONTINUATION of nothing.
+        let lone = frame(CONTINUATION, END_HEADERS, 1, &[]);
+        assert_eq!(goaway_code(&mut plain(), &lone), Some(PROTOCOL_ERROR));
+        // The same block in order, in three frames, opens its stream.
+        let mut s = plain();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(&start).unwrap();
+        s.write_all(&frame(CONTINUATION, 0, 1, &open[12..20]))
+            .unwrap();
+        s.write_all(&frame(CONTINUATION, END_HEADERS, 1, &open[20..]))
+            .unwrap();
+        let m = request("eve_public.cosmetic.ship.api.GetRequest", b"c1");
+        assert_eq!(send_and_read(&mut s, &m), 404);
+    }
+
+    #[test]
+    fn the_dynamic_table_never_grows_past_what_we_allow() {
+        // The size as a 5-bit-prefix integer (RFC 7541 5.1).
+        let resize = |n: usize| {
+            let mut b = vec![0x3f];
+            let mut v = n - 31;
+            while v >= 128 {
+                b.push((v & 0x7f) as u8 | 0x80);
+                v >>= 7;
+            }
+            b.push(v as u8);
+            b
+        };
+        let mut h = Hpack::new();
+        assert_eq!(h.decode_names(&resize(MAX_TABLE), None), Ok(None));
+        assert_eq!(
+            h.decode_names(&resize(MAX_TABLE + 1), None),
+            Err(COMPRESSION_ERROR)
+        );
+        assert_eq!(h.max, MAX_TABLE);
+        let out = frame(HEADERS, END_HEADERS, 1, &resize(1 << 20));
+        assert_eq!(goaway_code(&mut plain(), &out), Some(COMPRESSION_ERROR));
+    }
+
+    #[test]
+    fn a_header_list_is_bounded_by_its_decoded_size() {
+        // One table entry of about 3 KB, then one byte for each use of it.
+        let mut b = vec![0x40, 1, b'x', 0x7f];
+        b.extend_from_slice(&[0xf9, 0x16]); // 127 + 2937 = 3064
+        b.extend_from_slice(&[b'v'; 3064]);
+        let mut h = Hpack::new();
+        assert_eq!(h.decode_names(&b, None), Ok(None));
+        let fits = MAX_HEADERS / (1 + 3064 + 32);
+        assert_eq!(h.decode_names(&vec![0xbe; fits], None), Ok(None));
+        assert_eq!(
+            h.decode_names(&vec![0xbe; fits + 1], None),
+            Err(ENHANCE_YOUR_CALM)
+        );
+    }
+
+    #[test]
+    fn a_frame_over_the_default_size_is_refused_from_its_header() {
+        let out = [0, 0x40, 1, DATA, 0, 0, 0, 0, 1]; // 16385
+        assert_eq!(goaway_code(&mut plain(), &out), Some(FRAME_SIZE_ERROR));
+    }
+
+    /// `m` as gRPC in DATA frames of the default size.
+    fn in_frames(id: u32, m: &[u8]) -> Vec<u8> {
+        m.chunks(MAX_FRAME)
+            .flat_map(|c| frame(DATA, 0, id, c))
+            .collect()
+    }
+
+    #[test]
+    fn a_message_of_the_largest_size_arrives_over_many_frames() {
+        let ty = "eve_public.cosmetic.ship.api.GetRequest";
+        let over = request_for(ty, &vec![7; MAX_MESSAGE], b"big", 0).len() - MAX_MESSAGE;
+        let m = request_for(ty, &vec![7; MAX_MESSAGE - over], b"big", 0);
+        assert_eq!(m.len(), MAX_MESSAGE);
+        let mut s = plain();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&open_stream(SEND, 1, true)).unwrap();
+        s.write_all(&in_frames(1, &grpc_message(&m))).unwrap();
+        loop {
+            let (kind, _, _, body) = read_frame(&mut s);
+            if kind == DATA {
+                assert_eq!(decoded(&body[5..]).0, 404);
+                break;
+            }
+        }
+        // A declared length past the limit ends it, before any of it comes.
+        let mut prefix = vec![0];
+        prefix.extend_from_slice(&(MAX_MESSAGE as u32 + 1).to_be_bytes());
+        let out = frame(DATA, 0, 1, &prefix);
+        assert_eq!(goaway_code(&mut s, &out), Some(ENHANCE_YOUR_CALM));
+    }
+
+    #[test]
+    fn many_messages_in_one_frame_are_each_answered_and_a_split_one_waits() {
+        let mut s = plain();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&open_stream("/eve_public.gateway.Requests/Ping", 1, true))
+            .unwrap();
+        // 1000 empty messages and the first 3 bytes of another.
+        let mut body = vec![0u8; 5 * 1000];
+        body.extend_from_slice(&[0; 3]);
+        s.write_all(&frame(DATA, 0, 1, &body)).unwrap();
+        s.write_all(&frame(DATA, 0, 1, &[0; 2])).unwrap();
+        let mut replies = 0;
+        while replies < 1001 {
+            let (kind, _, _, body) = read_frame(&mut s);
+            if kind == DATA {
+                assert_eq!(body.len() % 5, 0);
+                replies += body.len() / 5;
+            }
+        }
+        assert_eq!(replies, 1001);
+    }
+
+    #[test]
+    fn half_sent_messages_share_one_cap_per_connection() {
+        let mut s = plain();
+        let mut out = Vec::new();
+        let mut left = MAX_PARTIAL_CONN;
+        let mut id = 1;
+        // Streams each one byte short of a whole message, up to the cap.
+        while left > 0 {
+            out.extend(open_stream(SEND, id, true));
+            let mut m = grpc_message(&vec![0; MAX_MESSAGE]);
+            m.pop();
+            m.truncate(left);
+            left -= m.len();
+            out.extend(in_frames(id, &m));
+            id += 2;
+        }
+        out.extend(open_stream(SEND, id, true));
+        s.write_all(&out).unwrap();
+        // At the cap it still answers.
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(&frame(PING, 0, 0, b"at-limit")).unwrap();
+        while read_frame(&mut s).3 != b"at-limit" {}
+        let out = frame(DATA, 0, id, &[0]);
+        assert_eq!(goaway_code(&mut s, &out), Some(ENHANCE_YOUR_CALM));
+    }
+
+    #[test]
+    fn request_classes_are_noted_once_cut_and_up_to_a_cap() {
+        let mut seen = Vec::new();
+        note_class(&mut seen, "a.B\n[forged] line", 200);
+        note_class(&mut seen, "a.B\n[forged] line", 200);
+        assert_eq!(seen, ["a.B\\n[forged] line"]);
+        note_class(&mut seen, &"x".repeat(1 << 16), 200);
+        assert!(seen[1].len() <= MAX_CLASS_NAME + 3);
+        for i in 0..MAX_CLASSES * 2 {
+            note_class(&mut seen, &format!("c{i}"), 200);
+        }
+        assert_eq!(seen.len(), MAX_CLASSES);
+    }
+
+    /// The classes noted by a connection that sends `m`, on `g`.
+    fn classes_noted(g: Ground, m: &[u8]) -> Vec<String> {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (sock, _) = l.accept().unwrap();
+            let mut seen = Vec::new();
+            let _ = serve(sock, [0; 16], &mut seen, &g, &NoticeHub::default());
+            seen
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut out = PREFACE.to_vec();
+        out.extend(frame(SETTINGS, 0, 0, &[]));
+        out.extend(open_stream(SEND, 1, true));
+        s.write_all(&out).unwrap();
+        send_and_read(&mut s, m);
+        drop(s);
+        t.join().unwrap()
+    }
+
+    #[test]
+    fn only_a_served_request_names_its_class() {
+        let (g, _w) = two_live_pilots();
+        let ok = crate::gateway_auth::test_request(1_001, None, b"process-one-0001");
+        assert_eq!(classes_noted(g.clone(), &ok).len(), 1);
+        let refused = crate::gateway_auth::test_request(9_999, None, b"process-one-0001");
+        assert!(classes_noted(g, &refused).is_empty());
+    }
+
+    #[test]
+    fn a_reset_consume_stream_leaves_the_hub() {
+        let hub = NoticeHub::default();
+        let mut s = connected(&Ground::local(), &hub);
+        for id in (101..161).step_by(2) {
+            s.write_all(&open_stream(
+                "/eve_public.gateway.Notices/Consume",
+                id,
+                true,
+            ))
+            .unwrap();
+            s.write_all(&frame(RST_STREAM, 0, id, &[0; 4])).unwrap();
+        }
+        s.write_all(&frame(PING, 0, 0, b"all-done")).unwrap();
+        while read_frame(&mut s).3 != b"all-done" {}
+        assert!(hub_len(&hub) <= 1, "{} streams kept", hub_len(&hub));
     }
 }

@@ -422,6 +422,25 @@ pub fn append(path: PathBuf, header: Option<String>, text: String) {
     }
 }
 
+/// Text a peer sent, fit for one log line: at most `max` characters, then
+/// `...`, with control and other unprintable characters escaped, so it can
+/// neither end the line nor steer a terminal.
+pub fn printable(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(max) {
+        match c {
+            // `escape_debug` would escape the quotes too.
+            '\'' | '"' => out.push(c),
+            _ => out.extend(c.escape_debug()),
+        }
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// `println!`, queued. See the module header.
 #[macro_export]
 macro_rules! outln {
@@ -457,6 +476,17 @@ macro_rules! errln {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printable_cuts_and_escapes() {
+        assert_eq!(printable("<iq id='1'/> \u{e9}", 64), "<iq id='1'/> \u{e9}");
+        assert_eq!(
+            printable("a\r\nb\u{1b}[2J\u{202e}", 64),
+            "a\\r\\nb\\u{1b}[2J\\u{202e}"
+        );
+        assert_eq!(printable("\u{e9}\u{e9}\u{e9}", 2), "\u{e9}\u{e9}...");
+        assert_eq!(printable("ab", 2), "ab");
+    }
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Barrier};
 
