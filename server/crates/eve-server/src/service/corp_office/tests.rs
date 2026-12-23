@@ -1514,6 +1514,10 @@ fn a_search_tells_no_more_than_the_list_does() {
     set_roles(&mut reg, BOB, co::ROLE_HANGAR_QUERY[1]);
     assert_eq!(search(&mut reg, BOB, "offices", [None; 4]), 1);
     assert_eq!(search(&mut reg, ALICE, "deliveries", [None; 4]), 1);
+    // A place per station, however many items it holds.
+    deliver_to_corp(&mut reg, corp, STATION, type_id, 5).expect("delivered");
+    deliver_to_corp(&mut reg, corp, STATION + 1, type_id, 5).expect("delivered");
+    assert_eq!(search(&mut reg, ALICE, "deliveries", [None; 4]), 2);
     // Outside the corporation there is nothing.
     assert_eq!(search(&mut reg, DAVE, "offices", [None; 4]), 0);
 }

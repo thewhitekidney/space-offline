@@ -662,6 +662,18 @@ pub(crate) fn asset_inventory_for_location(
     rowset
 }
 
+/// The corporation's deliveries hangar items, at every station, for a member
+/// who may open that hangar.
+fn deliveries_seen(
+    reg: &Registry,
+    corp: i64,
+    s: Standing,
+) -> impl Iterator<Item = &crate::item::Item> {
+    reg.store()
+        .owned_by(corp)
+        .filter(move |i| s.sees_deliveries() && i.flag_id == co::FLAG_CORP_DELIVERIES)
+}
+
 /// The items at `place` that a member of `corp` holding `s` is told about on
 /// the Assets tab's `which` page. The list and the search both read this, so a
 /// search never tells more than the list does.
@@ -685,10 +697,8 @@ fn items_at<'a>(
                 .filter(|i| i.owner_id == corp && s.can_query(i.flag_id))
                 .collect()
         }
-        "deliveries" if s.sees_deliveries() => reg
-            .store()
-            .owned_by(corp)
-            .filter(|i| i.location_id == place && i.flag_id == co::FLAG_CORP_DELIVERIES)
+        "deliveries" => deliveries_seen(reg, corp, s)
+            .filter(|i| i.location_id == place)
             .collect(),
         _ => Vec::new(),
     }
@@ -724,12 +734,6 @@ pub(crate) fn search_assets(reg: &Registry, req: &Request<'_>) -> eve_rowset::CR
             .filter(|o| o.corp == corp && !o.live())
             .map(|o| (o.station, o.system))
             .collect(),
-        "deliveries" => reg
-            .store()
-            .owned_by(corp)
-            .filter(|i| i.flag_id == co::FLAG_CORP_DELIVERIES)
-            .map(|i| (i.location_id, station_system(reg, i.location_id, None).0))
-            .collect(),
         _ => Default::default(),
     };
     let passes = |i: &crate::item::Item| {
@@ -739,15 +743,29 @@ pub(crate) fn search_assets(reg: &Registry, req: &Request<'_>) -> eve_rowset::CR
             && type_id.is_none_or(|t| i.type_id == t)
             && qty.is_none_or(|q| stack >= q)
     };
-    for (place, system) in places {
-        if items_at(reg, corp, s, &which, place)
+    let found: std::collections::BTreeMap<i64, i64> = if which == "deliveries" {
+        // One pass over the hangar, grouped by station.
+        deliveries_seen(reg, corp, s)
+            .filter(|i| passes(i))
+            .map(|i| i.location_id)
+            .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .any(passes)
-        {
-            rowset
-                .push_values(vec![DbValue::Int(place), DbValue::Int(system)])
-                .expect("the asset row matches its descriptor");
-        }
+            .map(|place| (place, station_system(reg, place, None).0))
+            .collect()
+    } else {
+        places
+            .into_iter()
+            .filter(|(place, _)| {
+                items_at(reg, corp, s, &which, *place)
+                    .into_iter()
+                    .any(passes)
+            })
+            .collect()
+    };
+    for (place, system) in found {
+        rowset
+            .push_values(vec![DbValue::Int(place), DbValue::Int(system)])
+            .expect("the asset row matches its descriptor");
     }
     rowset
 }
