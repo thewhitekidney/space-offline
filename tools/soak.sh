@@ -23,7 +23,7 @@
 # the index debug_asserts keep firing unattended), --rss-budget MB (0 = no
 # budget), --rss-growth MB, --hold-ms MS, --no-build, --no-chat,
 # --catch-all (--world-accounts, the default, is still accepted), --closed,
-# --society, --day-secs N, --time-scale N, --difficulty LEVEL, --society-wars,
+# --society, --day-secs N, --time-scale N, --difficulty LEVEL, --society-wars, --isk-scale N,
 # --hunters N, --society-pvp, --dictors N, --hics N, --roster-home SYSTEM, --foes N,
 # --kit-drill smartbomb|mjd, --hunter-status VALUE.
 #
@@ -81,6 +81,11 @@
 # **Difficulty (DOC-8).** --difficulty easy|normal|hard|brutal|0..4 is passed
 # through to eve-bots (default: its own, normal). It scales the bots'
 # behaviour only (content/bots/difficulty.tsv); the server is the same.
+#
+# **Income (#90).** --isk-scale N (1..1000) passes `--isk-scale N` to the server,
+# which multiplies NPC bounties, mission ISK, NPC bids and insurance
+# (docs/reference/tuning.md). A short society soak needs it to reach the alliance
+# fee; its ISK figures say nothing about the economy at scale 1.
 #
 # **Compressed time (lane clock).** --time-scale N (1..60) passes
 # `--time-scale N` to the server, whose slow game timers (industry, PI,
@@ -187,7 +192,7 @@ SAMPLE_SECS=10
 
 MINERS=40 ESCORTS=10 BUILDERS=0 RATTERS=0 SECS=1200 BUILD=1 CHAT=1 PROFILE=debug HOLD_SET="" ACCOUNTS=1 CLOSED=0
 ALLOW_UNANSWERED=""
-SOCIETY=0 DAY_SECS="" TIME_SCALE="" DIFFICULTY="" SOCIETY_WARS=0
+SOCIETY=0 DAY_SECS="" TIME_SCALE="" DIFFICULTY="" SOCIETY_WARS=0 ISK_SCALE=""
 HUNTERS=0 SOCIETY_PVP=0 DICTORS=0 HICS=0 FOES=4 FOES_SET=0 ROSTER_HOME=""
 KIT_DRILL="" HUNTER_STATUS=""
 while [[ $# -gt 0 ]]; do
@@ -212,6 +217,7 @@ while [[ $# -gt 0 ]]; do
         --allow-unanswered) ALLOW_UNANSWERED="$2"; shift 2 ;;
         --difficulty) DIFFICULTY="$2"; shift 2 ;;
         --society-wars) SOCIETY_WARS=1; shift ;;
+        --isk-scale) ISK_SCALE="$2"; shift 2 ;;
         --hunters) HUNTERS="$2"; shift 2 ;;
         --society-pvp) SOCIETY_PVP=1; shift ;;
         --dictors) DICTORS="$2"; shift 2 ;;
@@ -225,6 +231,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 if [[ -n $DIFFICULTY ]] && ! [[ $DIFFICULTY =~ ^(easy|normal|hard|brutal|[0-4])$ ]]; then echo "soak.sh: --difficulty wants easy, normal, hard, brutal or 0..4" >&2; exit 2; fi
+if [[ -n $ISK_SCALE ]] && ! { [[ $ISK_SCALE =~ ^[1-9][0-9]{0,3}$ ]] && ((ISK_SCALE <= 1000)); }; then echo "soak.sh: --isk-scale wants a whole number from 1 to 1000" >&2; exit 2; fi
 if ((SOCIETY_WARS)) && ((!SOCIETY)); then echo "soak.sh: --society-wars needs --society" >&2; exit 2; fi
 if [[ -n $DAY_SECS ]] && ((!SOCIETY)); then echo "soak.sh: --day-secs needs --society" >&2; exit 2; fi
 for n in "$MINERS" "$ESCORTS" "$BUILDERS" "$RATTERS" "$HUNTERS" "$DICTORS" "$HICS" "$FOES" "$SECS" "$RSS_BUDGET_MB" "$RSS_GROWTH_MB" ${HOLD_SET:+"$HOLD_SET"} ${DAY_SECS:+"$DAY_SECS"} ${TIME_SCALE:+"$TIME_SCALE"}; do
@@ -321,6 +328,8 @@ chatflag=()
 # The server's clock (lane clock); rides with the chat flag into the
 # server's arguments.
 [[ -n $TIME_SCALE ]] && chatflag+=(--time-scale "$TIME_SCALE")
+# #90: income multiplier for a short society soak, when asked for.
+[[ -n $ISK_SCALE ]] && chatflag+=(--isk-scale "$ISK_SCALE")
 botloops=()
 ((MINERS > 0)) && botloops+=(--loop mine --prefix Miner --count "$MINERS")
 ((ESCORTS > 0)) && botloops+=(--loop escort --prefix Escort --count "$ESCORTS")
@@ -505,7 +514,7 @@ EVE_DEV_TIMEOUT=$((SECS + 600 + 900 * ACCOUNTS)) "$REPO/tools/dev.sh" bash -c '
 
 fails=()
 fail() { echo "soak: FAIL $*"; fails+=("$1"); }
-echo "soak: $PROFILE$( ((CLOSED)) && echo ' closed')$( ((SOCIETY)) && echo ' society')${TIME_SCALE:+ time-scale $TIME_SCALE}${DAY_SECS:+ day-secs $DAY_SECS}, $MINERS miners + $ESCORTS escorts + $BUILDERS builders + $RATTERS ratters$( ((SOCIETY_PVP)) && echo " + $HUNTERS hunters, pvp"), $SECS s;" \
+echo "soak: $PROFILE$( ((CLOSED)) && echo ' closed')$( ((SOCIETY)) && echo ' society')${TIME_SCALE:+ time-scale $TIME_SCALE}${DAY_SECS:+ day-secs $DAY_SECS}${ISK_SCALE:+ isk-scale $ISK_SCALE}, $MINERS miners + $ESCORTS escorts + $BUILDERS builders + $RATTERS ratters$( ((SOCIETY_PVP)) && echo " + $HUNTERS hunters, pvp"), $SECS s;" \
     "$(cat "$out/bots.exit" 2>/dev/null || echo 'bots: no exit recorded');" \
     "$(cat "$out/server.exit" 2>/dev/null || echo 'server: no exit recorded')"
 
