@@ -1639,11 +1639,12 @@ def eoci_main(EOCI_NAME):
             # At a structure's controls the same list carries its bays: only
             # the hangar flag is the hangar.
             ok, rows = hangar_items()
-            for r in ((rows or []) if ok else []):
-                if (getattr_safe(r, 'typeID') == type_id
-                        and getattr_safe(r, 'flagID') == FLAG_HANGAR):
-                    return r
-            return None
+            mine = [r for r in ((rows or []) if ok else [])
+                    if getattr_safe(r, 'typeID') == type_id
+                    and getattr_safe(r, 'flagID') == FLAG_HANGAR]
+            # The new stack may lie beside a smaller one of the same type.
+            mine = [r for r in mine if (getattr_safe(r, 'stacksize') or 1) >= qty]
+            return mine[0] if mine else None
         row, _w = wait_for(in_hangar, timeout_ms=20000)
         precondition(label + ' shows in the hangar', row is not None)
         return row

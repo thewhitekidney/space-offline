@@ -1627,31 +1627,16 @@ def eoci_main(EOCI_NAME):
         found = slims_where(park, lambda s: getattr_safe(s, KEY_INFO) is not None)
         return found[0] if found else (None, None)
 
-    def through_gate(park):
-        """`(None, why)` where the complex has no gate, else whether the ship
-        went through it (`keeper.ActivateAccelerationGate`, as
-        `fci_fw_scoreboard`)."""
-        found, _w = wait_for(lambda: bool(slims_where(
-            park, lambda s: getattr_safe(s, 'gateActivationRange') is not None)),
-            timeout_ms=8000, step_ms=1000)
-        if not found:
-            return None, 'no gate'
-        gate, slim = slims_where(
-            park, lambda s: getattr_safe(s, 'gateActivationRange') is not None)[0]
-        ok, detail = approach(
-            park, gate, float(getattr_safe(slim, 'gateActivationRange') or 2500.0) * 0.8)
-        if not ok:
-            return False, detail
-        ok, v = rcall('keeper', 'ActivateAccelerationGate', gate)
-        if not ok:
-            return False, text(v)[:300]
-        ego = park.GetBall(park.ego)
-        went, waited = wait_for(lambda: getattr_safe(ego, 'mode') == MODE_WARP, timeout_ms=30000)
-        if not went:
-            return False, 'no warp after %s ms' % text(waited)
-        over, waited = wait_for(lambda: getattr_safe(ego, 'mode') != MODE_WARP,
-                                timeout_ms=120000, step_ms=500)
-        return bool(over), 'gate %s, warp over after %s ms' % (text(gate), text(waited))
+    def dungeon_faction(dungeon_id):
+        """The faction a complex belongs to, from the client's dungeon data."""
+        try:
+            from evedungeons.client.data import GetDungeons
+        except Exception:
+            return None
+        ok, dungeons = safe(lambda: GetDungeons())
+        if not ok or not hasattr(dungeons, 'get'):
+            return None
+        return getattr_safe(dungeons.get(dungeon_id), 'factionID')
 
     def eoci_body():
         mark = log_mark()
@@ -1722,18 +1707,17 @@ def eoci_main(EOCI_NAME):
                      % (len(rows), text(waited), text(p['system'])))
         if not rows:
             return
+        # A captured complex counts for the side it does not belong to: take one
+        # of the other side's where there is one.
+        sides = [dungeon_faction(getattr_safe(r, 'dungeonID')) for r in rows]
+        say('FW capture: the complexes belong to %s, the pilot to %s' % (text(sides), text(mine)))
+        rows = ([r for r, f in zip(rows, sides) if f is not None and f != mine]) or rows
         site = getattr_safe(rows[0], 'siteID')
         ok, detail = warp_to(park, site)
         check('warped to the complex', ok, detail)
         if not ok:
             return
-        # A complex with an acceleration gate has its fight, and the place the
-        # server judges, behind it.
-        ok, detail = through_gate(park)
-        if ok is not None:
-            check('through the acceleration gate', ok, detail)
-            if not ok:
-                return
+        # A complex without a point object is judged at its entry beacon: stay.
         score0 = score_of(p['system'])
         check('the occupation state answers with a _vpScore', score0 is not None, text(score0))
 
