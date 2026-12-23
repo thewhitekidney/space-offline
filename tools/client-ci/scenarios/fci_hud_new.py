@@ -1637,8 +1637,14 @@ def eoci_main(EOCI_NAME):
         shipid = getattr_safe(builtin('session'), 'shipid')
         check('the paste stack is in the hangar', stack is not None, why)
         if stack is not None:
-            ok, v = safe(lambda: get_svc('invCache').GetInventoryFromId(shipid).Add(
-                stack.itemID, stack.locationID, qty=50, flag=FLAG_CARGO))
+            for _try in range(2):
+                ok, v = safe(lambda: get_svc('invCache').GetInventoryFromId(shipid).Add(
+                    stack.itemID, stack.locationID, qty=50, flag=FLAG_CARGO))
+                # The client drops a cached inventory's moniker when it
+                # invalidates its cache; the next call gets a new one.
+                if ok or "'NoneType' object has no attribute" not in text(v):
+                    break
+                sleep_ms(2000)
             check('the paste moves into the ship hold', ok, text(v)[:120])
         return mods
 

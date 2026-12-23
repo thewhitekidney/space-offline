@@ -394,6 +394,23 @@ fn fit_refuses_a_second_of_a_max_one_type() {
 
 // -- online and offline -------------------------------------------------------------
 
+/// The fuel ran out: the pilot at the controls gets the attribute change that
+/// takes the module offline in his client's dogma, once.
+#[test]
+fn a_module_forced_offline_tells_the_pilot_at_the_controls() {
+    let mut reg = at_the_controls();
+    let m = fit_new(&mut reg, CLONE, FIRST_SLOT).expect("fitted");
+    set(&mut reg, BOSS, m, true).expect("online");
+    let _ = reg.take_pending();
+    force_offline(&mut reg, SID, m, 1).expect("offline");
+    assert!(!online(&reg, m));
+    let sent = names(&mut reg);
+    assert!(sent.contains(&"OnModuleAttributeChanges"), "{sent:?}");
+    let _ = reg.take_pending();
+    force_offline(&mut reg, SID, m, 2).expect("already offline");
+    assert!(!names(&mut reg).contains(&"OnModuleAttributeChanges"));
+}
+
 #[test]
 fn online_answers_none_and_writes_the_row() {
     let mut reg = at_the_controls();

@@ -731,7 +731,25 @@ pub fn force_offline(
     let Some(s) = structure::get(reg.deltas(), sid) else {
         return Err(notify("That structure does not exist."));
     };
-    change_online(MODULE_SERVICES, reg, &s, module_id, false, now)
+    let was_online = fitted_one(reg, &s, module_id)?.online;
+    let answer = change_online(MODULE_SERVICES, reg, &s, module_id, false, now)?;
+    // The pilot at the controls did not ask for this, so his client's dogma
+    // still has the module online: it stops the online effect on this
+    // attribute change alone (`crate::overheat`, a burnt-out module, sends the
+    // same) and refuses to online the module again without it.
+    if was_online && let Some(pilot) = crate::structure_dock::control::pilot_of(reg, sid) {
+        reg.push(crate::overheat::Changes {
+            to: pilot,
+            time: now,
+            changes: vec![crate::overheat::Change {
+                item_id: module_id,
+                attribute_id: crate::modules::ATTR_IS_ONLINE,
+                new_value: 0.0,
+                old_value: 1.0,
+            }],
+        });
+    }
+    Ok(answer)
 }
 
 /// The online checks that follow the control and the module (A20, A6, A7):

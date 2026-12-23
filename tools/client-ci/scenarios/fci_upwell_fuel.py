@@ -1642,8 +1642,15 @@ def eoci_main(EOCI_NAME):
     def add_to_bay(item_id, row, qty, flag):
         """`(ok, value)`: the bay drop's own call on the structure's inventory."""
         inv = get_svc('invCache')
-        return safe(lambda: inv.GetInventoryFromId(item_id).Add(
-            row.itemID, row.locationID, qty=qty, flag=flag))
+        for _try in range(2):
+            ok, v = safe(lambda: inv.GetInventoryFromId(item_id).Add(
+                row.itemID, row.locationID, qty=qty, flag=flag))
+            # The client drops a cached inventory's moniker when it invalidates
+            # its cache; the next call gets a new one.
+            if ok or "'NoneType' object has no attribute" not in text(v):
+                break
+            sleep_ms(2000)
+        return ok, v
 
     def bay_rows(item_id, flag):
         inv = get_svc('invCache')
@@ -1741,7 +1748,7 @@ def eoci_main(EOCI_NAME):
     NOTE_HIGH_POWER = 208
     NOTE_SERVICES_OFFLINE = 198
 
-    prior = {'fuelburn': None, 'freeupkeep': None}
+    prior = {'fuelburn': None, 'freeupkeep': None, 'freeclone': None}
 
     def read_world_setting(name):
         ok, reply = gm('/world')
@@ -1876,13 +1883,16 @@ def eoci_main(EOCI_NAME):
         mark = log_mark()
         prior['fuelburn'] = read_world_setting('fuelburn')
         prior['freeupkeep'] = read_world_setting('freeupkeep')
+        prior['freeclone'] = read_world_setting('freeclone')
         gm_check('/world fuelburn 1', '/world fuelburn 1', expect=['fuelburn'])
         gm_check('/world freeupkeep 0', '/world freeupkeep 0', expect=['freeupkeep'])
+        gm_check('/world freeclone 0', '/world freeclone 0', expect=['freeclone'])
         try:
             run_fuel(mark)
         finally:
             gm('/world fuelburn %s' % (prior['fuelburn'] or '0'))
             gm('/world freeupkeep %s' % (prior['freeupkeep'] or '1'))
+            gm('/world freeclone %s' % (prior['freeclone'] or '1'))
 
     # -- end of the scenario body ------------------------------------------
     # PRELUDE (part 2) -- identical in every scenario.  Always writes the
