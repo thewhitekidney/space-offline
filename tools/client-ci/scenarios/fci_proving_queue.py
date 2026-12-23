@@ -1460,6 +1460,29 @@ def eoci_main(EOCI_NAME):
                 return r
         return None
 
+    def hull_candidates(list_id):
+        def run():
+            import evetypes
+            return sorted(evetypes.GetTypeIDsByListID(list_id))
+        ok, v = safe(run)
+        return list(v) if ok and v else []
+
+    def pick_hull(list_id):
+        """GM-make a hull from the list until one boards.  `(type_id, detail)`."""
+        tried = []
+        for t in hull_candidates(list_id)[:8]:
+            gm('/createitem %s' % text(t))
+            item, why = find_hangar_item(t, timeout_ms=8000)
+            if item is None:
+                tried.append('%s: not in the hangar' % text(t))
+                continue
+            grant_skills_for(t)
+            ok, detail = board_ship(t)
+            if ok:
+                return t, detail
+            tried.append('%s: %s' % (text(t), text(detail)[:80]))
+        return None, '; '.join(tried)
+
     def eoci_body():
         sm_ = builtin('sm')
         cfg_ = builtin('cfg')
@@ -1483,11 +1506,12 @@ def eoci_main(EOCI_NAME):
         # 2. the event and its filament
         ok, events = safe(lambda: svc.GetActiveEvents())
         check('GetActiveEvents answers', ok and len(events or []) > 0, text(events)[:200])
-        fil = 0
+        fil, restrict = 0, None
         for ev in (events if ok else []):
             tid = getattr_safe(ev, 'filamentTypeID', 0)
             if tid:
                 fil = tid
+                restrict = getattr_safe(ev, 'shipRestrictions')
                 break
         import evetypes
         ok_t, group = safe(lambda: evetypes.GetGroupID(fil))
@@ -1509,6 +1533,11 @@ def eoci_main(EOCI_NAME):
               'ok %s, answer %s, codes %s, error %s' % (
                   text(ok), text(ans), text(codes), text(err)[:200]))
 
+        # The event takes only the hulls of its own list (refusal 4 otherwise).
+        if restrict:
+            hull, detail = pick_hull(restrict)
+            if not precondition('a hull the event allows', hull is not None, text(detail)[:300]):
+                return
         # 4. undocked: the join answers
         ok, detail = undock()
         if not precondition('undocked', ok, detail):
