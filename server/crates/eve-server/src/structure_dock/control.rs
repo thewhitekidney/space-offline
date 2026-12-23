@@ -196,17 +196,21 @@ pub fn board() -> ServiceError {
 }
 
 /// What a `List(flag=...)` on the inventory of a structure `actor` controls
-/// answers: the bay or slot's own rows that the owning corporation holds. `None` when the call is not one of those, and
-/// the caller reads the inventory as the hangar, as before.
+/// answers: the bay or slot's own rows that the owning corporation holds. With
+/// no flag, the pilot's hangar and every bay and slot: the client's
+/// `DogmaLocation.LoadItemsInLocation` lists the structure that way when it
+/// becomes the ship, and loads the rows at a fitting flag (`:598-605`) **[V]**,
+/// so a module missing here cannot be taken offline. `None` when the call is
+/// not one of those, and the caller reads the inventory as the hangar.
 pub fn bay_rows(
     reg: &mut Registry,
     actor: Option<i64>,
     container: Option<i64>,
     flag: Option<i64>,
 ) -> Option<Vec<PyValue>> {
-    let (actor, flag) = (actor?, flag?);
+    let actor = actor?;
     let id = resolve_container(reg, actor, container?);
-    if !is_bay_flag(flag) || controlling(reg, actor) != Some(id) {
+    if flag.is_some_and(|f| !is_bay_flag(f)) || controlling(reg, actor) != Some(id) {
         return None;
     }
     // The setting is rechecked: a profile may have changed since he sat down.
@@ -216,11 +220,16 @@ pub fn bay_rows(
         drop_control(reg, actor, true);
         return None;
     }
-    Some(
+    let mut rows = match flag {
+        Some(_) => Vec::new(),
+        None => reg.hangar_item_rows(Some(actor)),
+    };
+    rows.extend(
         reg.store()
             .contents_of(id)
-            .filter(|i| i.flag_id == flag && i.owner_id == s.owner_corp)
-            .map(|i| reg.item_row_value(i))
-            .collect(),
-    )
+            .filter(|i| i.owner_id == s.owner_corp && is_bay_flag(i.flag_id))
+            .filter(|i| flag.is_none_or(|f| f == i.flag_id))
+            .map(|i| reg.item_row_value(i)),
+    );
+    Some(rows)
 }

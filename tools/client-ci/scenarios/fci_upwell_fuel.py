@@ -1608,7 +1608,7 @@ def eoci_main(EOCI_NAME):
     FLAG_FUEL = 172               # flagStructureFuel
     FLAG_HANGAR = 4
     GROUP_FUEL_BLOCK = 1136
-    FUEL_UNITS = 400
+    FUEL_UNITS = 1000             # one online costs 540 blocks and an hour's use
     HOUR_TICKS = 36000000000      # blue.os: 10^7 ticks a second, 3600 s
     CAP_HOURS = 876600
 
@@ -1696,7 +1696,7 @@ def eoci_main(EOCI_NAME):
         """The client's `GetFuelExpiryTime` arithmetic, from its own numbers:
         `(top of this hour + min(units / int(per hour), 876600) hours)`, and the
         same one hour on (the wall clock may roll between the two reads)."""
-        blue = builtin('blue')
+        import blue
         per = int(per_hour_raw or 0)
         units = fuel_units(item_id)
         if not per or units is None:

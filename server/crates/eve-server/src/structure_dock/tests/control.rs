@@ -53,8 +53,12 @@ fn stock(reg: &mut Registry, id: i64, flag: i64) {
 }
 
 fn list_flag(reg: &mut Registry, who: i64, container: i64, flag: i64) -> usize {
+    list(reg, who, container, vec![("flag", PyValue::Int(flag))])
+}
+
+fn list(reg: &mut Registry, who: i64, container: i64, kwargs: Vec<(&str, PyValue)>) -> usize {
     let bound = PyValue::Tuple(vec![PyValue::Int(container), PyValue::None]);
-    let kwargs = crate::pyutil::pypairs(vec![("flag", PyValue::Int(flag))]);
+    let kwargs = crate::pyutil::pypairs(kwargs);
     let req = Request {
         service: "invbroker::inventory",
         method: "List",
@@ -340,12 +344,16 @@ fn the_controller_lists_the_bays_and_the_slots_as_themselves() {
     stock(&mut reg, id, 164);
     // Before control the structure's id reads as the hangar, bays or not.
     let before = list_flag(&mut reg, BOSS, id, ctl::FLAG_FUEL);
+    let hangar = list(&mut reg, BOSS, id, vec![]);
     take(&mut reg, BOSS, id).unwrap();
     assert_eq!(list_flag(&mut reg, BOSS, id, ctl::FLAG_FUEL), 2);
     assert_eq!(list_flag(&mut reg, BOSS, id, ctl::FLAG_DEED), 1);
     assert_eq!(list_flag(&mut reg, BOSS, id, 164), 1);
     assert_eq!(list_flag(&mut reg, BOSS, id, 165), 0);
-    // The hangar is still the hangar, with no flag or with its own.
+    // With no flag: the hangar, and the four rows of the bays and slots.
+    assert_eq!(list(&mut reg, BOSS, id, vec![]), hangar + 4);
+    assert_eq!(list(&mut reg, PAL, id, vec![]), 1);
+    // The hangar's own flag is still only the hangar.
     assert_eq!(list_flag(&mut reg, BOSS, id, crate::model::FLAG_HANGAR), 1);
     // A pilot who does not hold the controls gets the old answer.
     assert_eq!(list_flag(&mut reg, PAL, id, ctl::FLAG_FUEL), before);
