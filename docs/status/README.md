@@ -1,6 +1,6 @@
 # Status of the reimplementation
 
-**61% proved** (241 of 392) · **96% built** (376 of 392) · 1 parked, not counted.
+**61% proved** (241 of 396) · **96% built** (380 of 396) · 1 parked, not counted.
 
 Latest client wave: **11**, 135 of 136 passed (full).
 
@@ -18,6 +18,10 @@ Latest client wave: **11**, 135 of 136 passed (full).
 
 - [ ] A build 3857798 client's crimewatch lookup of another pilot's corporation, alliance and militia is answered (charMgr.GetCurrentOrganizationInfo): *built-unproved*, service/character.rs answers it with GetPublicInfo's KeyVal (the three keys crimewatch reads unguarded [V], T3.2 read of #319); test get_current_organization_info_answers_the_three_keys_crimewatch_reads
 - [ ] A GM /giveskill all [level] raises every skill to a level (default 5, 1 to 5) on any world, not only a --dev one: *built-unproved*, slash.rs giveskill_all: the bundle's whole skill table (the set /devskills all5 uses), never lowers a trained level, told as a bulk change (forced refresh and an empty skills-changed dict, as /givestarterskills) and to dogma by a brain update; level clamped 1..5; tests giveskill_all_puts_every_skill_at_five_on_a_normal_world, giveskill_all_takes_a_level_and_never_lowers_one, giveskill_all_with_nothing_to_raise_pushes_nothing, giveskill_all_clamps_its_level_to_one_through_five, giveskill_all_refuses_a_bad_level; no client run yet
+- [ ] Maintenance bots repair the ship or drone they are ordered onto, at the end of each cycle, as help under crimewatch: *built-unproved*, drones.rs engage and drones/utility.rs repair_cycle; drones/utility_tests.rs (invented ids); that the client draws the repair beam from the OnSpecialFX is [I]; no client scenario yet
+- [ ] Salvage drones salvage a named wreck, or the pilot's own wrecks one after another: *built-unproved*, drones/utility.rs salvage and salvage_cycle over salvage.rs work_wreck (the salvager module's attempt); drones/utility_tests.rs; no client scenario yet
+- [ ] Drones can be abandoned and reconnected: *built-unproved*, drones/utility.rs let_go and reconnect (CmdAbandonDrone, CmdReconnectToDrones, client droneFunctions.pyc); drones/utility_tests.rs; no client scenario yet
+- [ ] Electronic warfare drones web, neutralise, paint, dampen, disrupt and jam their target through the same rules as the modules: *built-unproved*, drones.rs Role::Ewar and drones/ewar_drones.rs feed ewar.rs held and reconcile; drones/ewar_drones.rs tests (invented ids); the drones' icons and beams on a client are [I]; the one gun drone that also carries the web effect does not web; no client scenario yet
 - [ ] Bots enlist at a militia office: *built-unproved*, socket tests in tests/bots/fwlp.rs: a plexer (stepped and driver-spawned) flies through a gate to a militia office, docks and enlists; a bot with no office is refused (#7); not yet seen on a client
 - [ ] Militia on drone and fighter slims: *built-unproved*, facwar_mgr::slim_extras resolves a drone's or squadron's owner; the drone launch AddBalls2 carries the extras; unit tests; fci_fw_kill_lp: A (Incursus) launches a Hobgoblin; B checks its slim's warFactionID and CheckAtWarMilitia; [I] TQ sends it, from CATEGORIES_WITH_WARFACTIONID; fci_fw_kill_lp green 11-16 (A 60/60, B 32/32): B sees A's Hobgoblin slim carry A's militia and CheckAtWarMilitia is true; fighters unit-tested only
 - [ ] Bots use filaments: *built-unproved*, commit 7bbc445; unit tests; socket test tests/bots/hunt.rs a_hunter_with_a_filament_jumps_hunts_the_new_space_and_flies_home (stock, jump through randomJumpMgr, scan, roam home); escort.rs no longer unloads a stocked filament as loot (it kept the hunter docked)
@@ -208,12 +212,12 @@ Latest client wave: **11**, 135 of 136 passed (full).
 |---|--:|--:|--:|--:|--:|
 | Login and sessions | 9 | 5 | 0 | 0 | 0 |
 | Space and movement | 14 | 1 | 0 | 1 | 0 |
-| Combat | 31 | 13 | 0 | 0 | 0 |
+| Combat | 31 | 16 | 0 | 0 | 0 |
 | Fitting and ships | 14 | 7 | 0 | 0 | 0 |
 | Modules | 14 | 5 | 0 | 0 | 0 |
 | Market and wallet | 24 | 11 | 0 | 0 | 0 |
 | Bots | 11 | 49 | 2 | 0 | 1 |
-| Industry and mining | 18 | 5 | 0 | 1 | 0 |
+| Industry and mining | 18 | 6 | 0 | 1 | 0 |
 | Corp and social | 19 | 3 | 2 | 0 | 0 |
 | Fleet | 11 | 0 | 0 | 0 | 0 |
 | Sovereignty | 7 | 6 | 1 | 0 | 0 |
@@ -311,7 +315,7 @@ Closed by default; each line says how much of the system is proved.
 
 </details>
 
-<details><summary><b>Combat</b>: 31 of 44 proved, 13 open</summary>
+<details><summary><b>Combat</b>: 31 of 47 proved, 16 open</summary>
 
 - [x] Turrets hit and miss by the client's formula: *client-proved* (build 3670638, 2026-11-07), fci_doc_0 W10
 - [x] A gun stops when its target is gone: *client-proved* (build 3670638, 2026-11-07), fci_engine_fix W10
@@ -352,6 +356,9 @@ Closed by default; each line says how much of the system is proved.
 - [x] A lock still being acquired is not a lock at a gun's cycle boundary; a jam, a cloak, CONCORD's cap, a clear or leaving space drops a lock in progress with its completion recalled: *client-proved* (build 3670638, 2026-11-07), targeting.rs: a lock completes when its add is delivered (Completes, Delivered flag); targets_of (completed) and held_of (with pending); modules, ewar, cloak, concord and targeting tests; fci_engine_fix, fci_ess_panel, fci_ecm_burst, fci_cloak, fci_concord, fci_hacking_can and fci_t3_salvage green on 11-08 (ci-1108f)
 - [ ] A gun cannot fire on a lock still being acquired: Activate on a pending lock is refused, a re-lock answers "not yet" (also on a full computer), and bots await the add: *built-unproved*, targeting.rs is_pending and the held branch before the limit; modules.rs activate on targets_of; Conn::lock_and_wait; arena Wait turn; tests a_relock_of_a_pending_pair_answers_not_yet, a_relock_of_a_held_pair_on_a_full_computer_is_not_refused, activate_on_a_pending_lock_is_refused_until_the_add, a_pending_lock_is_a_wait_not_a_fire_and_not_a_close_in, and the socket tests
 - [ ] Target painters and flown signature shorten or lengthen lock time: *built-unproved*, targeting.rs acquisition_delay (signature from dogma::hull, fallback table row * ewar::signature_factor); ewar tests a_painter_shortens_the_lock_on_a_ship, a_drones_lock_uses_its_flown_signature_and_its_paint; the client lock bar uses the type signature [I], so it may finish later than the actual lock; client run on a painted target not done
+- [ ] Maintenance bots repair the ship or drone they are ordered onto, at the end of each cycle, as help under crimewatch: *built-unproved*, drones.rs engage and drones/utility.rs repair_cycle; drones/utility_tests.rs (invented ids); that the client draws the repair beam from the OnSpecialFX is [I]; no client scenario yet
+- [ ] Drones can be abandoned and reconnected: *built-unproved*, drones/utility.rs let_go and reconnect (CmdAbandonDrone, CmdReconnectToDrones, client droneFunctions.pyc); drones/utility_tests.rs; no client scenario yet
+- [ ] Electronic warfare drones web, neutralise, paint, dampen, disrupt and jam their target through the same rules as the modules: *built-unproved*, drones.rs Role::Ewar and drones/ewar_drones.rs feed ewar.rs held and reconcile; drones/ewar_drones.rs tests (invented ids); the drones' icons and beams on a client are [I]; the one gun drone that also carries the web effect does not web; no client scenario yet
 - [ ] Module cycle timers on the new HUD (startTime): *built-unproved*, modules.rs ShipEffect::to_push and ship_info_entries send the cycle anchor as startTime on a cycling start; three unit tests; off by default, opt-in via Esc > Feature Previews
 - [ ] Drone limits follow the sheet: the active drone count and the control range: *built-unproved*, drone_skills.rs max_active and control_range read attributes 352 and 458 off the sheet's character node (dogma.rs CHARACTER_READS), so a hull's assigned drone count and a rig's range penalty count and the augmentor is no longer added by hand; drones/restat_tests.rs the_active_drone_count_comes_off_the_sheets_character_node, the_control_range_comes_off_the_sheets_character_node; the drones test fixture gains the Drones skill and Drone Avionics effects on 352 and 458; no client scenario yet
 - [ ] The new ship HUD works on our server when a player opts in (off by default): *built-unproved*, tools/client-ci/scenarios/fci_hud_new.py (two clients, regress.list): turns the preview on in-client and off again in finally; cycle timer and clock, charge counts, consumption gauge, stop window, reload, overload, remote repair, jam, stance; round f on 3707965: 78 of 81 checks passed, the three misses were the scenario's own expectations and are fixed, rerun pending
@@ -518,11 +525,12 @@ Closed by default; each line says how much of the system is proved.
 
 </details>
 
-<details><summary><b>Industry and mining</b>: 18 of 24 proved, 6 open</summary>
+<details><summary><b>Industry and mining</b>: 18 of 25 proved, 7 open</summary>
 
 - [x] Mining and the mining hold: *client-proved* (build 3670638, 2026-11-07), fci_mining_hold W10
 - [x] Ice: *client-proved* (build 3670638, 2026-11-07), fci_x_ice W10
 - [x] Mining drones: *client-proved* (build 3670638, 2026-11-07), fci_drone_mining W10
+- [ ] Salvage drones salvage a named wreck, or the pilot's own wrecks one after another: *built-unproved*, drones/utility.rs salvage and salvage_cycle over salvage.rs work_wreck (the salvager module's attempt); drones/utility_tests.rs; no client scenario yet
 - [x] Mining crits and residue: *client-proved* (build 3670638, 2026-11-07), fci_mine_crit W10
 - [x] Moon survey: *client-proved* (build 3670638, 2026-11-07), fci_mn_d W10
 - [x] Compression in space: *client-proved* (build 3670638, 2026-11-07), fci_prog_mine W10

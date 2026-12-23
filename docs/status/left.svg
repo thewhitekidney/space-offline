@@ -31,7 +31,11 @@ text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}
 <rect x="286.0" y="13.5" width="3" height="3" class="built"/>
 <rect x="290.0" y="13.5" width="3" height="3" class="built"/>
 <rect x="294.0" y="13.5" width="3" height="3" class="built"/>
-<text x="302.0" y="18.0" class="s xs">13</text>
+<rect x="298.0" y="13.5" width="3" height="3" class="built"/>
+<rect x="302.0" y="13.5" width="3" height="3" class="built"/>
+<rect x="306.0" y="13.5" width="3" height="3" class="built"/>
+<rect x="310.0" y="13.5" width="3" height="3" class="built"/>
+<text x="318.0" y="18.0" class="s xs">17</text>
 <text x="16.0" y="34.0" class="t">3.2 Client update to the 2026…</text>
 <rect x="246.0" y="29.5" width="3" height="3" class="built"/>
 <rect x="250.0" y="29.5" width="3" height="3" class="built"/>
