@@ -1128,8 +1128,7 @@ pub const DISTANCE_SKILL_FOR_ACTIVITY: [(i64, i64); 6] = [
 /// whoever needs them next.
 ///
 /// It applies only in a **safe-sec** system, which `eveuniverse/security.pyc`
-/// defines as `securityStatus >= 0.95`. See [`Facility::safe_sec`] for why
-/// ours is `false` and why that is a null result rather than a guess.
+/// defines as `securityStatus >= 0.95`. See [`Facility::safe_sec`].
 pub const INDUSTRY_SECURITY_TAX_RATE: f64 = 0.05;
 
 /// What an NPC station takes of a job's base cost. **[I]**, **[V2]**.
@@ -2324,15 +2323,9 @@ pub struct Facility {
     /// Whether the system is `securityClassSafeSec` (`securityStatus >= 0.95`),
     /// which is the only thing [`INDUSTRY_SECURITY_TAX_RATE`] keys off.
     ///
-    /// **`false`, and it is a null result rather than a choice.** The client
-    /// reads it from `cfg.mapSystemCache[id].securityStatus`, which is a
-    /// *server*-supplied cache; `bin64/staticdata/mapObjects.db` has only
-    /// `celestials` and `npcStations` and no security column, and
-    /// `res:/staticdata/starmapcache.pickle`'s `solarSystems[30000001]` is
-    /// `{center, sunTypeID, regionID, planetItemIDs, planetCountByType,
-    /// neighbours, factionID, constellationID}` -- no security either. So
-    /// the client ships no security level for any system and this cannot be
-    /// verified from it at all.
+    /// Set where a facility is made for a request, from the universe table's
+    /// class of its system (`market_fees::safe_sec`), which the client's own
+    /// job window reads too. [`Facility::npc_station`] leaves it `false`.
     pub safe_sec: bool,
     /// #57: what an Upwell structure adds (`structure_industry::facility`);
     /// `None` for an NPC station, which is every existing constructor.
@@ -2430,6 +2423,14 @@ impl Facility {
             structure: None,
         }
     }
+}
+
+/// The pilot's industry facility, with its system's safe-sec flag set: every
+/// quote, preview and install goes through it.
+pub fn facility_of(reg: &crate::service::Registry, actor: Option<i64>) -> Option<Facility> {
+    let mut f = reg.industry_facility(actor)?;
+    f.safe_sec = crate::market_fees::safe_sec(reg, f.solar_system_id);
+    Some(f)
 }
 
 /// One industry job, with every field `industryCommon.JobData` reads.
@@ -4476,7 +4477,7 @@ type\t990723\t990701\t16\t1\t1\t0\t0\t0\t0\t0\t\t\tSkill none
         let bp = rifter();
         assert!(
             !station().safe_sec,
-            "our system is not safe-sec; see Facility::safe_sec"
+            "a new station facility is not safe-sec until its system is looked up"
         );
         assert_eq!(
             job_cost(t(), bp, 1, MANUFACTURING, &station(), 1.0).security_tax,

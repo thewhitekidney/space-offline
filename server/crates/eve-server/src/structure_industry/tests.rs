@@ -749,6 +749,34 @@ fn the_real_facility_puts_the_hull_terms_into_the_job() {
     assert!(at_structure.cost.cost < at_station.cost.cost);
 }
 
+#[test]
+fn a_structure_in_a_safe_sec_system_charges_the_security_tax() {
+    for (sec, safe) in [(0.96, true), (0.94, false)] {
+        let mut reg = world();
+        fit_the_plant(&mut reg);
+        let mut content = content();
+        content.insert(
+            "universe",
+            crate::celestial::Universe::parse(
+                &[format!(
+                    "{SYSTEM}\t19990001\t29000001\t\t\t{sec}\t\t0\t0\t0\t0\t0\t0\t\t0\t\t\tx"
+                )],
+                &[],
+                &[],
+            )
+            .expect("the invented row parses"),
+        );
+        let mut reg = reg.with_content(std::sync::Arc::new(content));
+        let before = reg.character(BOSS).expect("boss").balance;
+        let install = plan_for(&mut reg, BOSS, 1, MANUFACTURING).expect("installs");
+        let cost = install.cost;
+        assert_eq!(cost.security_tax > 0, safe, "{sec}");
+        reg.install_job(install).expect("installed");
+        let paid = before - reg.character(BOSS).expect("boss").balance;
+        assert_eq!(paid, cost.total() as f64);
+    }
+}
+
 /// A guest's tax is credited to the owner corporation's Master Wallet as a
 /// transfer, journalled on both sides; the rest of the fee is a sink; the
 /// counterparty is the structure's owner, and the owner pays no tax.

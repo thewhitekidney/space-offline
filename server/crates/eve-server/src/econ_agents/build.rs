@@ -290,7 +290,7 @@ fn install_one(
     runs: i64,
     now: i64,
 ) -> Result<i64, String> {
-    let Some(facility) = reg.industry_facility(Some(character)) else {
+    let Some(facility) = crate::industry::facility_of(reg, Some(character)) else {
         return Err("no facility".to_owned());
     };
     let request = industry::InstallRequest {

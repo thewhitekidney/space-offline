@@ -959,7 +959,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                 let owner = opt_id(Args::new(req).get(0)).or(req.actor);
                 // `facilityID is None` means "everywhere"; a number filters.
                 let facility = opt_id(Args::new(req).get(1));
-                let facility_here = reg.industry_facility(req.actor);
+                let facility_here = crate::industry::facility_of(reg, req.actor);
                 let held: Vec<crate::industry::BlueprintItem> = reg
                     .store()
                     .items()
@@ -1007,7 +1007,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
             // degrades gracefully.
             "GetBlueprintData" => {
                 let want = opt_id(Args::new(req).get(0));
-                let facility_here = reg.industry_facility(req.actor);
+                let facility_here = crate::industry::facility_of(reg, req.actor);
                 let found = reg
                     .store()
                     .items()
@@ -1058,7 +1058,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
             // `(timeModifiers, materialModifiers, costModifiers, categories,
             // groups, invTypes)`.
             "GetFacilities" => Ok(PyValue::List(
-                reg.industry_facility(req.actor)
+                crate::industry::facility_of(reg, req.actor)
                     .map(|f| vec![facility_row(&f, cost_index(reg))])
                     .unwrap_or_default(),
             )),
@@ -1079,8 +1079,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                     }
                     other => opt_id(other).into_iter().collect(),
                 };
-                let rows = reg
-                    .industry_facility(req.actor)
+                let rows = crate::industry::facility_of(reg, req.actor)
                     .filter(|f| want.is_empty() || want.contains(&f.facility_id))
                     .map(|f| vec![facility_row(&f, cost_index(reg))])
                     .unwrap_or_default();
@@ -1117,7 +1116,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
             // Why these must be `industry.job.Location` and not `KeyVal` is
             // on `location_row`, and it is an `__eq__` that does not exist.
             "GetFacilityLocations" => {
-                let Some(f) = reg.industry_facility(req.actor) else {
+                let Some(f) = crate::industry::facility_of(reg, req.actor) else {
                     return Ok(PyValue::List(vec![]));
                 };
                 let Some(owner) = req.actor else {
@@ -1217,8 +1216,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
             // a failure.
             "GetFacility" => {
                 let want = opt_id(Args::new(req).get(0));
-                match reg
-                    .industry_facility(req.actor)
+                match crate::industry::facility_of(reg, req.actor)
                     .filter(|f| want.is_none_or(|w| w == f.facility_id))
                 {
                     Some(f) => Ok(facility_row(&f, cost_index(reg))),
@@ -1375,7 +1373,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                 let Some(actor) = req.actor else {
                     return Err(industry_user_error("IndustryJobAccessDenied"));
                 };
-                let Some(facility) = reg.industry_facility(Some(actor)) else {
+                let Some(facility) = crate::industry::facility_of(reg, Some(actor)) else {
                     // Only a character with no station at all reaches this:
                     // `industry_facility` is "my station", not a docked gate,
                     // and installing from space is retail's remote install
@@ -2779,6 +2777,44 @@ mod tests {
         );
         assert_eq!(new[0].amount, -(cost as f64), "a debit is negative");
         assert_eq!(new[0].reference_id, job_id, "the row names the job");
+    }
+
+    /// The quoted cost and the wallet agree in and outside safe sec, and only
+    /// the safe-sec job carries the tax.
+    #[test]
+    fn the_install_charges_the_security_tax_in_a_safe_sec_system_only() {
+        let run = |sec: f64| {
+            let (reg, station, blueprint_id) = with_a_blueprint(1);
+            let system = reg
+                .industry_facility(Some(ACTOR))
+                .expect("docked")
+                .solar_system_id;
+            let mut reg = crate::market_fees::with_security(reg, &[(system, sec)]);
+            let facility = crate::industry::facility_of(&reg, Some(ACTOR)).expect("docked");
+            let before = reg.character(ACTOR).expect("a pilot").balance;
+            let entries = reg.journal().entries().len();
+            let PyValue::Int(job_id) = call_in(
+                &mut reg,
+                "industryManager",
+                "InstallJob",
+                &[install_dump(blueprint_id, station, 1)],
+            )
+            .expect("installs") else {
+                panic!("the job id")
+            };
+            let cost = reg.jobs().get(job_id).expect("the job").cost;
+            let paid = before - reg.character(ACTOR).expect("a pilot").balance;
+            assert_eq!(paid, cost as f64);
+            let rows: f64 = reg.journal().entries()[entries..]
+                .iter()
+                .map(|e| e.amount)
+                .sum();
+            assert_eq!(rows, -paid);
+            (facility.safe_sec, cost)
+        };
+        let ((safe, dear), (not_safe, plain)) = (run(0.96), run(0.94));
+        assert!(safe && !not_safe);
+        assert!(dear > plain, "{dear} {plain}");
     }
 
     /// A job nobody can afford the materials for is refused in the shape the

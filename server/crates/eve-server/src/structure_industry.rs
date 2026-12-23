@@ -263,7 +263,7 @@ pub fn facility(reg: &Registry, c: &crate::model::Character) -> Option<Facility>
         material_multiplier: 1.0,
         cost_multiplier: 1.0,
         distance: 0,
-        safe_sec: false,
+        safe_sec: crate::market_fees::safe_sec(reg, s.system),
         structure: Some(terms),
     })
 }
