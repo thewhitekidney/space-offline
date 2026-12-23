@@ -1209,6 +1209,93 @@ fn deliver_to_corp_hangar(reg: &mut Registry, req: &Request<'_>) -> Result<PyVal
     })
 }
 
+/// `invbroker.DeliverToCorpMember(memberID, stationID, itemIDs, qty,
+/// ownerID, flagID)`: the item menu's "Deliver to corp member" and "Deliver
+/// to myself" **[V]** (`invItemFunctions`). Each item goes to the member's
+/// hangar at the station where it already is. It comes from the caller's own
+/// hangar there, or from a corporation hangar division or the deliveries
+/// hangar under the take role. `ownerID` and `flagID` are not trusted: where
+/// an item is kept is read off the item.
+fn deliver_to_corp_member(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceError> {
+    let (actor, corp, s) = my_standing(reg, req)?;
+    let a = Args::new(req);
+    let (Some(member), Some(station)) = (a.int(0), a.int(1)) else {
+        return Err(a.bad("(memberID, stationID, itemIDs, qty, ownerID, flagID)"));
+    };
+    if standing(reg, member).is_none_or(|(c, _)| c != corp) {
+        return Err(access_denied(
+            "You can only deliver to a member of your corporation.",
+        ));
+    }
+    let mut ids = args::as_id_or_ids(a.get(2));
+    ids.sort_unstable();
+    ids.dedup();
+    let qty = a.int(3).filter(|_| ids.len() == 1);
+    each(ids, |id| {
+        deliver_one(reg, (actor, corp, s), member, station, id, qty)
+    })
+}
+
+/// One item of [`deliver_to_corp_member`]. What is inside a ship or a
+/// container changes owner with it.
+fn deliver_one(
+    reg: &mut Registry,
+    (actor, corp, s): (i64, i64, Standing),
+    member: i64,
+    station: i64,
+    item_id: i64,
+    qty: Option<i64>,
+) -> Result<(), ServiceError> {
+    let gone = || custom_notify("That item is not there to deliver.");
+    let item = reg.item(item_id).cloned().ok_or_else(gone)?;
+    if reg.character(actor).is_some_and(|c| c.ship_id == item_id) {
+        return Err(refuse("CanNotPlaceActiveShipInAnotherHangar", vec![]));
+    }
+    // Where it is kept by the corporation, or `None` for the caller's own
+    // hangar.
+    let from = if item.owner_id == actor {
+        if item.location_id != station || item.flag_id != crate::model::FLAG_HANGAR {
+            return Err(gone());
+        }
+        None
+    } else {
+        let k = kept(reg, item_id)
+            .filter(|_| item.owner_id == corp)
+            .ok_or_else(gone)?;
+        may_take_from(corp, s, k)?;
+        let (at, flag, location) = match k {
+            Kept::Division { office, flag } => (office.station, Some(flag), office.office_id),
+            Kept::Deliveries { station, .. } => (station, None, station),
+        };
+        if at != station {
+            return Err(gone());
+        }
+        Some((flag, location))
+    };
+    let to = Slot::new(member, station, crate::model::FLAG_HANGAR);
+    if item.slot() == to {
+        return Ok(());
+    }
+    let first = move_edit(reg, item_id, qty, to)?;
+    let whole = matches!(first, Edit::Move { .. });
+    let mut edits = vec![first];
+    if whole {
+        for inner in descendants(reg, item_id) {
+            if let Some(i) = reg.item(inner) {
+                edits.push(Edit::Move {
+                    item_id: inner,
+                    to: Slot::new(member, i.location_id, i.flag_id),
+                });
+            }
+        }
+    }
+    reg.apply_items(&edits).map_err(plan_failed)?;
+    if let Some((flag, location)) = from {
+        invalidate_readers(reg, corp, flag, actor, vec![location]);
+    }
+    Ok(())
+}
+
 /// The `invbroker` calls that are a corporation's: offered first by
 /// `inventory::dispatch`. `None` means "not mine, carry on".
 pub(crate) fn inventory_call(
@@ -1217,6 +1304,9 @@ pub(crate) fn inventory_call(
 ) -> Option<Result<PyValue, ServiceError>> {
     if req.service == "invbroker" && req.method == "DeliverToCorpHangar" {
         return Some(deliver_to_corp_hangar(reg, req));
+    }
+    if req.service == "invbroker" && req.method == "DeliverToCorpMember" {
+        return Some(deliver_to_corp_member(reg, req));
     }
     if req.service != "invbroker::inventory" {
         return None;

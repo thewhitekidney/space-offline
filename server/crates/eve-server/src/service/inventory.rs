@@ -45,7 +45,7 @@ pub(crate) const READ_METHODS: &[(&str, &str)] = &[
 
 /// The read twin of what [`dispatch`] answers for these: neither the customs
 /// nor the corp-office preamble claims `invbroker`'s handle-getters
-/// (`invbroker::inventory` and `DeliverToCorpHangar` only), neither has an
+/// (`invbroker::inventory` and the two corp delivery calls only), neither has an
 /// `invbroker` arm, and `gaps2::invbroker` answers `None` for them -- so the
 /// write path ends in `NoSuchMethod`, which `handle_object_returning_call`
 /// swallows before it mints. The differential test pins this.

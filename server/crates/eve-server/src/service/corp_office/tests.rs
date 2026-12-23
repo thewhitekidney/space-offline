@@ -1517,3 +1517,120 @@ fn a_search_tells_no_more_than_the_list_does() {
     // Outside the corporation there is nothing.
     assert_eq!(search(&mut reg, DAVE, "offices", [None; 4]), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Deliver to a corp member
+// ---------------------------------------------------------------------------
+
+fn deliver(
+    reg: &mut Registry,
+    who: i64,
+    member: i64,
+    ids: &[i64],
+    qty: Option<i64>,
+) -> Result<PyValue, ServiceError> {
+    let args = vec![
+        PyValue::Int(member),
+        PyValue::Int(STATION),
+        PyValue::List(ids.iter().map(|i| PyValue::Int(*i)).collect()),
+        qty.map_or(PyValue::None, PyValue::Int),
+        PyValue::Int(who),
+        PyValue::Int(crate::model::FLAG_HANGAR),
+    ];
+    reg.dispatch(&Request {
+        service: "invbroker",
+        method: "DeliverToCorpMember",
+        args: &args,
+        kwargs: &[],
+        actor: Some(who),
+        bind_params: None,
+    })
+}
+
+/// Every unit of `type_id` anywhere.
+fn census(reg: &Registry, type_id: i64) -> i64 {
+    reg.store()
+        .items()
+        .iter()
+        .filter(|i| i.type_id == type_id)
+        .map(|i| if i.singleton { 1 } else { i.quantity })
+        .sum()
+}
+
+#[test]
+fn a_delivery_from_the_hangar_moves_part_or_all_and_conserves_the_items() {
+    let (mut reg, _corp) = world();
+    let hangar = crate::model::FLAG_HANGAR;
+    let stack = ore(&mut reg, ALICE, 100);
+    let type_id = reg.item(stack).expect("the ore").type_id;
+    let before = census(&reg, type_id);
+    deliver(&mut reg, ALICE, BOB, &[stack], Some(40)).expect("a part");
+    assert_eq!(units_at(&reg, BOB, STATION, hangar), 40);
+    assert_eq!(units_at(&reg, ALICE, STATION, hangar), 60);
+    // The same id twice is one delivery, and no refusal.
+    deliver(&mut reg, ALICE, BOB, &[stack, stack], None).expect("the rest");
+    assert_eq!(units_at(&reg, BOB, STATION, hangar), 100);
+    assert_eq!(census(&reg, type_id), before);
+    // It is Bob's now: Alice cannot send it on.
+    let e = deliver(&mut reg, ALICE, CAROL, &[stack], None).unwrap_err();
+    assert!(refused(&e, "CustomNotify"), "{e:?}");
+    assert_eq!(census(&reg, type_id), before);
+}
+
+#[test]
+fn a_delivery_takes_what_is_inside_a_ship_along() {
+    let (mut reg, _corp) = world();
+    let hull = ore(&mut reg, ALICE, 1);
+    let inside = reg.spawn_items(ORE, 7, ALICE, hull).expect("stowed").0[0];
+    deliver(&mut reg, ALICE, BOB, &[hull], None).expect("delivered");
+    let item = reg.item(inside).expect("still there");
+    assert_eq!((item.owner_id, item.location_id), (BOB, hull));
+}
+
+#[test]
+fn a_delivery_is_refused_for_the_active_ship_another_station_or_an_outsider() {
+    let (mut reg, _corp) = world();
+    let ship = reg.character(ALICE).unwrap().ship_id;
+    let e = deliver(&mut reg, ALICE, BOB, &[ship], None).unwrap_err();
+    assert!(refused(&e, "CanNotPlaceActiveShipInAnotherHangar"), "{e:?}");
+    let away = reg
+        .spawn_items(ORE, 3, ALICE, STATION + 1)
+        .expect("granted")
+        .0[0];
+    let e = deliver(&mut reg, ALICE, BOB, &[away], None).unwrap_err();
+    assert!(refused(&e, "CustomNotify"), "{e:?}");
+    let stack = ore(&mut reg, ALICE, 3);
+    let e = deliver(&mut reg, ALICE, DAVE, &[stack], None).unwrap_err();
+    assert!(refused(&e, "CrpAccessDenied"), "{e:?}");
+    let daves = ore(&mut reg, DAVE, 3);
+    let e = deliver(&mut reg, DAVE, DAVE, &[daves], None).unwrap_err();
+    assert!(refused(&e, "CrpAccessDenied"), "{e:?}");
+    assert_eq!(reg.item(stack).unwrap().owner_id, ALICE);
+    assert_eq!(reg.item(away).unwrap().owner_id, ALICE);
+    // Another pilot's item cannot be sent by naming it.
+    let e = deliver(&mut reg, ALICE, BOB, &[daves], None).unwrap_err();
+    assert!(refused(&e, "CustomNotify"), "{e:?}");
+    assert_eq!(reg.item(daves).unwrap().owner_id, DAVE);
+}
+
+#[test]
+fn a_corporation_item_is_delivered_only_under_the_take_role() {
+    let (mut reg, corp, office) = with_office();
+    let hangar = crate::model::FLAG_HANGAR;
+    let stack = ore(&mut reg, ALICE, 10);
+    let type_id = reg.item(stack).expect("the ore").type_id;
+    add(&mut reg, ALICE, office, stack, STATION, DIV2, None).unwrap();
+    let boxed = deliver_to_corp(&mut reg, corp, STATION, type_id, 5).expect("delivered");
+    let before = census(&reg, type_id);
+    let e = deliver(&mut reg, BOB, CAROL, &[stack], None).unwrap_err();
+    assert!(refused(&e, "CrpAccessDenied"), "{e:?}");
+    let e = deliver(&mut reg, BOB, CAROL, &[boxed], None).unwrap_err();
+    assert!(refused(&e, "CrpAccessDenied"), "{e:?}");
+    set_roles(&mut reg, BOB, co::ROLE_HANGAR_TAKE[1]);
+    deliver(&mut reg, BOB, CAROL, &[stack], Some(4)).expect("from division 2");
+    deliver(&mut reg, ALICE, ALICE, &[boxed], None).expect("to myself");
+    assert_eq!(units_at(&reg, CAROL, STATION, hangar), 4);
+    assert_eq!(units_at(&reg, corp, office, DIV2), 6);
+    assert_eq!(units_at(&reg, ALICE, STATION, hangar), 5);
+    assert_eq!(census(&reg, type_id), before);
+}
