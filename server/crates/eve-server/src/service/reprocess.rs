@@ -348,12 +348,12 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                 //
                 // The tables come from the world's `Content` (plan §1.5), so
                 // a test can hand the server other rows.
+                // A refusal raises the gate's own key. An empty answer would
+                // not do: `GetStationEfficiencyForType` subscripts `[None]`,
+                // and `controller.AddItems` hides its loading overlay in a
+                // `finally` **[V]**.
+                let facility = facility_at(reg, actor, station)?;
                 let table = reg.content().get::<crate::reprocess::Table>();
-                let facility = crate::reprocess::Facility::npc_station_at(
-                    table,
-                    station,
-                    owner_standing(reg, actor),
-                );
                 // **The character's own skills**, which is new: this said
                 // "no skills and no implants, and both are table gaps rather
                 // than choices" on the grounds that `crate::skill::SKILLS`
@@ -371,7 +371,10 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                 let mut quotes: Vec<(PyValue, PyValue)> = Vec::new();
                 for input in &inputs {
                     if !efficiencies.iter().any(|(t, _)| *t == input.type_id) {
-                        efficiencies.push((input.type_id, PyValue::Real(facility.efficiency)));
+                        efficiencies.push((
+                            input.type_id,
+                            PyValue::Real(facility.efficiency_for(input.class)),
+                        ));
                     }
                     if let Some(q) =
                         crate::reprocess::quote(table, *input, &facility, &pilot, false)
@@ -452,16 +455,13 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                 let Some(station) = reg.docked_station(actor) else {
                     return Err(notify("You must be docked to use reprocessing."));
                 };
+                // The same facility as the quote, which is the point: a quote
+                // and a refine that disagree would be a player watching the
+                // numbers change as they click. Before anything is planned, so
+                // a structure that refuses consumes nothing.
+                let facility = facility_at(reg, actor, station)?;
                 let ids = item_ids(Args::new(req).get(0));
                 let inputs = inputs_for(reg, actor, station, &ids);
-                // The same station's own terms as the quote, which is the
-                // point: a quote and a refine that disagree would be a
-                // player watching the numbers change as they click.
-                let facility = crate::reprocess::Facility::npc_station_at(
-                    reg.content().get::<crate::reprocess::Table>(),
-                    station,
-                    owner_standing(reg, actor),
-                );
                 // **The same skills as the quote, which they were not.**
                 // `GetQuotes` was moved onto `reg.skills_for` when the
                 // eighteen reprocessing skills landed and this call site was
@@ -599,7 +599,16 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                         // noise rather than history, and an output with no
                         // price makes it a real case. Same rule as the
                         // install fee.
-                        if plan.total_isk_cost > 0.0 {
+                        if crate::structure_dock::is_structure(reg, station) {
+                            // In a structure the tax goes to the owner
+                            // corporation's Master Wallet.
+                            crate::reprocess::structure::pay_tax(
+                                reg,
+                                actor,
+                                station,
+                                plan.total_isk_cost,
+                            );
+                        } else if plan.total_isk_cost > 0.0 {
                             // The station's owner is the counterparty, read
                             // from the character because that is who the
                             // tax is paid to and the character is docked in
@@ -649,6 +658,24 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
         // error and not a panic in front of a player.
         other => Err(ServiceError::NoSuchService(other.to_owned())),
     }
+}
+
+/// The refinery `actor` is docked at: a structure's own terms
+/// ([`crate::reprocess::structure::facility`]), else the NPC station's.
+fn facility_at(
+    reg: &Registry,
+    actor: i64,
+    station: i64,
+) -> Result<crate::reprocess::Facility, ServiceError> {
+    if crate::structure_dock::is_structure(reg, station) {
+        return crate::reprocess::structure::facility(reg, actor)
+            .map_err(|r| crate::modules::user_error(r.key(), Vec::new()));
+    }
+    Ok(crate::reprocess::Facility::npc_station_at(
+        reg.content().get::<crate::reprocess::Table>(),
+        station,
+        owner_standing(reg, actor),
+    ))
 }
 
 /// The actor's standing with the owner of the station they are docked in;

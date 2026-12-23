@@ -46,13 +46,8 @@
 //!
 //! ## `reprocessingFamily` is not here, deliberately
 //!
-//! EvEJS computes a family (`ore` / `moon_ore` / `ice` / `gas` / `general`)
-//! for every type. It is read in exactly two places --
-//! `resolveStructureRigEfficiency` and the structure yield bonus -- and both
-//! are structure-only. At an NPC station the family is never consulted. When
-//! structures land, derive the family from the ore's own group through the
-//! client's `attributeRefiningYieldNormalOre` (2444) / `MoonOre` (2445) /
-//! `Ice` (2448) rig attributes rather than from a skill-id allowlist.
+//! EvEJS computes a family for every type. It matters only in a structure,
+//! where [`structure::OreClass`] reads it off the item's own group.
 //!
 //! # The yield formula, from the client's own bytecode
 //!
@@ -104,10 +99,8 @@
 //!
 //! # What this module is not
 //!
-//! - **No structures.** No rigs, no `rigSize`, no security-band multipliers,
-//!   no refinery yield bonus, no gas decompression bonus. The attribute ids
-//!   are recorded in the constants below so the next lane does not have to
-//!   find them again, and nothing here reads them.
+//! - **A structure's side is [`structure`]**: its module, rigs, hull bonus,
+//!   gate and tax. Gas decompression is `crate::compression`'s.
 //! - **No Equinox gateway.** EvEJS's `reprocessingGatewayProto.js` is
 //!   protobuf over HTTPS, a transport we cannot speak at all
 //!   (`docs/port-tracker.md` §10.4).
@@ -131,6 +124,10 @@
 //!   `GetAdjustedAveragePrice`, so [`Quote::total_isk_cost`] is the right shape
 //!   and an approximate number. **[A]**; falsified by a capture of a real
 //!   quote's `iskCost` disagreeing with `P_ref * received * take`.
+
+pub mod structure;
+#[cfg(test)]
+mod structure_tests;
 
 use crate::item::{self, Edit, Slot};
 use crate::skill::Skills;
@@ -175,8 +172,8 @@ pub const ATTR_REFINING_YIELD_MUTATOR: i64 = 379;
 /// by design.
 pub const ATTR_REFINING_YIELD_PERCENTAGE: i64 = 378;
 
-/// Structure-only attributes, recorded so the next lane need not re-find
-/// them. **Nothing in this module reads these.** All six verified against
+/// Structure-only attributes, read by [`structure`] and
+/// `crate::compression`. All six verified against
 /// `dogma/const.pyc`; note that 3260 is spelled with a capital G in our
 /// build, where EvEJS looks it up as `"gasDecompressionEfficiencyBonus"`.
 pub mod structure_attrs {
@@ -1085,6 +1082,8 @@ pub struct Input {
     pub type_id: i64,
     pub quantity: i64,
     pub slot: Slot,
+    /// Which of a structure's yields it refines at.
+    pub class: structure::OreClass,
 }
 
 impl Input {
@@ -1098,6 +1097,7 @@ impl Input {
             // `getInventoryQuantity`.
             quantity: if item.singleton { 1 } else { item.quantity },
             slot: item.slot(),
+            class: structure::OreClass::of(item.group_id, item.category_id),
         }
     }
 }
@@ -1228,12 +1228,14 @@ impl Plan {
 /// The station's side of the quote.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facility {
-    /// `GetStationEfficiencyForTypeID`. Per-type in principle -- a structure
-    /// with an ore rig refines ore better than ice -- which is why the quote
-    /// carries it per type even though an NPC station answers one number.
+    /// `GetStationEfficiencyForTypeID`: an NPC station's one number, and in a
+    /// structure the number for everything that is not an asteroid.
     pub efficiency: f64,
-    /// `GetStationTaxRate`, after standing.
+    /// `GetStationTaxRate`, after standing (a station) or the profile's rate
+    /// (a structure).
     pub tax: f64,
+    /// A structure's `[normal, moon, ice]` ore yields; `None` at a station.
+    pub ores: Option<[f64; 3]>,
 }
 
 impl Facility {
@@ -1247,6 +1249,7 @@ impl Facility {
         Facility {
             efficiency: NPC_STATION_EFFICIENCY,
             tax: station_tax(NPC_STATION_TAX, standing),
+            ores: None,
         }
     }
 
@@ -1276,6 +1279,21 @@ impl Facility {
         Facility {
             efficiency: table.station_efficiency(station_id),
             tax: station_tax(table.station_base_tax(station_id), standing),
+            ores: None,
+        }
+    }
+
+    /// The yield before skills for an input of `class`.
+    pub fn efficiency_for(&self, class: structure::OreClass) -> f64 {
+        use structure::OreClass;
+        let Some([normal, moon, ice]) = self.ores else {
+            return self.efficiency;
+        };
+        match class {
+            OreClass::Normal => normal,
+            OreClass::Moon => moon,
+            OreClass::Ice => ice,
+            OreClass::Other => self.efficiency,
         }
     }
 }
@@ -1324,7 +1342,10 @@ pub fn quote(
     if portions <= 0 {
         return None;
     }
-    let efficiency = effective_yield(facility.efficiency, multiplier(input.type_id));
+    let efficiency = effective_yield(
+        facility.efficiency_for(input.class),
+        multiplier(input.type_id),
+    );
 
     let mut recoverables = Vec::new();
     let mut total_isk_cost = 0.0;
@@ -1607,6 +1628,7 @@ mod tests {
             type_id,
             quantity,
             slot: Slot::new(PILOT, STATION_PLAIN, crate::model::FLAG_HANGAR),
+            class: structure::OreClass::Other,
         }
     }
 
@@ -2348,6 +2370,7 @@ mod tests {
             type_id: ORE,
             quantity: stack,
             slot: it.slot(),
+            class: structure::OreClass::Other,
         }];
         let p = plan_of(&t, &inputs, RICH).expect("plans");
         let changes = store
@@ -2380,6 +2403,7 @@ mod tests {
             type_id: ORE,
             quantity: portion + 49,
             slot: it.slot(),
+            class: structure::OreClass::Other,
         }];
         let p = plan_of(&t, &inputs, RICH).expect("plans");
         store.apply_in(&cx, &p.consume).expect("applies");
