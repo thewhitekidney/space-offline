@@ -640,6 +640,17 @@ fn capped(s: String, max: usize) -> String {
     }
 }
 
+/// `appConst.corpRoleAuditor` **[V]**.
+const CORP_ROLE_AUDITOR: i64 = 4096;
+
+/// The event types the auditing tab labels "left" and "joined" **[V]**
+/// (`corp_ui_member_auditing.ShowJournal`).
+const AUDIT_LEFT: i64 = 14;
+const AUDIT_JOINED: i64 = 44;
+
+/// Most rows of one kind in an audit answer; the client asks for 10.
+const AUDIT_ROWS_MAX: usize = 100;
+
 /// `appConst.corpRoleDirector` and `corpRolePersonnelManager` **[V]**.
 pub(crate) const CORP_ROLE_DIRECTOR: i64 = 1;
 pub(crate) const CORP_ROLE_PERSONNEL_MANAGER: i64 = 128;
@@ -2525,6 +2536,8 @@ fn corpmgr(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceErro
             ))
         }
         // The Corporation > Assets tab (`corp_ui_accounts.ShowAssets`).
+        // Corporation > Members > Auditing.
+        "AuditMember" => Ok(audit_member(reg, req)),
         "GetAssetInventory" => Ok(super::corp_office::asset_inventory(reg, req).to_pyvalue()),
         "GetAssetInventoryForLocation" => {
             Ok(super::corp_office::asset_inventory_for_location(reg, req).to_pyvalue())
@@ -3960,6 +3973,79 @@ fn move_hq(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceErro
         ],
     });
     Ok(PyValue::None)
+}
+
+/// What an audit may look at: the corporation of a CEO, director or auditor
+/// (the tab asks for `corpRoleAuditor` **[V]**), and a pilot who is or was in
+/// it.
+fn audited(reg: &Registry, actor: Option<i64>, target: i64) -> Option<i64> {
+    let actor = actor?;
+    let m = reg.corporations.membership(actor)?;
+    let corp = m.corporation_id;
+    reg.corporations.get(corp).filter(|c| !c.deleted)?;
+    let officer = (m.roles | m.roles_at_other) & (CORP_ROLE_DIRECTOR | CORP_ROLE_AUDITOR) != 0;
+    if !officer && !is_ceo(reg, actor) {
+        return None;
+    }
+    let member = reg
+        .corporations
+        .membership(target)
+        .is_some_and(|t| t.corporation_id == corp)
+        || employment_rows(reg, target).iter().any(|(_, c)| *c == corp);
+    member.then_some(corp)
+}
+
+/// `corpmgr.AuditMember(memberID, fromDate, toDate, rowsPerPage)`: the pair
+/// `(events, roleHistory)` the tab unpacks **[V]**, each newest first, inside
+/// the dates and at most `rowsPerPage` long. A call that may not look gets
+/// the empty pair: a refusal would break the page.
+fn audit_member(reg: &Registry, req: &Request<'_>) -> PyValue {
+    let a = Args::new(req);
+    let int = |n: usize| args::as_int_lax(a.get(n));
+    let from = int(1).unwrap_or(i64::MIN);
+    let to = int(2).unwrap_or(i64::MAX);
+    let rows = int(3).map_or(AUDIT_ROWS_MAX, |n| {
+        usize::try_from(n).unwrap_or(0).min(AUDIT_ROWS_MAX)
+    });
+    let mut events = Vec::new();
+    let mut roles = Vec::new();
+    let target = opt_id(a.get(0));
+    if let Some((target, corp)) = target.and_then(|t| audited(reg, req.actor, t).map(|c| (t, c))) {
+        // Each move is a leave of the old corporation and a join of the new.
+        let history = employment_rows(reg, target);
+        for (i, (time, joined)) in history.iter().enumerate() {
+            events.push((*time, AUDIT_JOINED, *joined));
+            if let Some((_, left)) = history.get(i + 1) {
+                events.push((*time, AUDIT_LEFT, *left));
+            }
+        }
+        events.retain(|(time, ..)| (from..=to).contains(time));
+        events.truncate(rows);
+        roles = role_history(reg, corp, target, from..=to, rows);
+    }
+    let events = events
+        .into_iter()
+        .map(|(time, kind, corp)| {
+            keyval(vec![
+                ("eventDateTime", PyValue::Int(time)),
+                ("eventTypeID", PyValue::Int(kind)),
+                ("corporationID", PyValue::Int(corp)),
+            ])
+        })
+        .collect();
+    PyValue::Tuple(vec![PyValue::List(events), PyValue::List(roles)])
+}
+
+/// The role changes of `member` in `corp` inside `dates`, newest first. No
+/// change is recorded yet.
+fn role_history(
+    _reg: &Registry,
+    _corp: i64,
+    _member: i64,
+    _dates: std::ops::RangeInclusive<i64>,
+    _rows: usize,
+) -> Vec<PyValue> {
+    Vec::new()
 }
 
 /// `UpdateLogo(shape1, shape2, shape3, color1, color2, color3, typeface)`
@@ -6414,6 +6500,57 @@ mod tests {
         let mut reg = two();
         let e = on(&mut reg, BOB, "corpStationMgr", "MoveCorpHQHere", &[]).unwrap_err();
         assert_eq!(key_of(&e), "CrpAccessDenied");
+    }
+
+    /// `AuditMember` as the tab calls it: the pair's two lists.
+    fn audit(reg: &mut Registry, who: i64, target: i64, rows: i64) -> (Vec<PyValue>, Vec<PyValue>) {
+        let args = [
+            PyValue::Int(target),
+            PyValue::Int(0),
+            PyValue::Int(i64::MAX),
+            PyValue::Int(rows),
+        ];
+        let got = on(reg, who, "corpmgr", "AuditMember", &args).expect("never a refusal");
+        let PyValue::Tuple(pair) = got else {
+            panic!("a pair")
+        };
+        let [PyValue::List(events), PyValue::List(roles)] = &pair[..] else {
+            panic!("two lists")
+        };
+        (events.clone(), roles.clone())
+    }
+
+    #[test]
+    fn an_audit_lists_the_joins_and_leaves_of_members_and_former_members() {
+        let (mut reg, corp) = alice_and_bob_in_one_corp();
+        let (events, _) = audit(&mut reg, ALICE, BOB, 10);
+        let joined = |e: &PyValue| {
+            attr(e, "eventTypeID") == PyValue::Int(AUDIT_JOINED)
+                && attr(e, "corporationID") == PyValue::Int(corp)
+        };
+        assert!(events.iter().any(joined), "{events:?}");
+        assert_eq!(audit(&mut reg, ALICE, BOB, 1).0.len(), 1);
+        move_character(&mut reg, BOB, None);
+        let (events, _) = audit(&mut reg, ALICE, BOB, 10);
+        assert!(
+            events.iter().any(|e| {
+                attr(e, "eventTypeID") == PyValue::Int(AUDIT_LEFT)
+                    && attr(e, "corporationID") == PyValue::Int(corp)
+            }),
+            "a former member: {events:?}"
+        );
+    }
+
+    #[test]
+    fn an_audit_answers_an_empty_pair_without_the_role_or_for_a_stranger() {
+        let (mut reg, _corp) = alice_and_bob_in_one_corp();
+        let empty = (Vec::new(), Vec::new());
+        assert_eq!(audit(&mut reg, BOB, ALICE, 10), empty, "no role");
+        assert_eq!(audit(&mut reg, ALICE, 90_000_099, 10), empty, "a stranger");
+        reg.corporations.member_mut(BOB).expect("Bob").roles = CORP_ROLE_AUDITOR;
+        assert!(!audit(&mut reg, BOB, ALICE, 10).0.is_empty(), "an auditor");
+        move_character(&mut reg, BOB, None);
+        assert_eq!(audit(&mut reg, BOB, ALICE, 10), empty, "an NPC corporation");
     }
 
     #[test]
