@@ -1170,12 +1170,7 @@ fn spawn_dungeon_pocket(w: &mut Registry, k: (i64, i64), c: &Current) -> Result<
         .get(id)
         .map(|inst| crate::site_spawn::open(w, inst).groups)
         .unwrap_or_default();
-    let squads = groups.len();
-    let ships: usize = groups
-        .iter()
-        .filter(|g| !g.gated)
-        .map(|g| g.members.len())
-        .sum();
+    let (mut squads, mut ships) = on_arrival(&groups);
     // A squad with no ship (no NPC row fills it) is nothing to kill, and a
     // pocket with nothing to kill is never cleared.
     let here: Vec<i64> = groups.into_iter().flat_map(|g| g.members).collect();
@@ -1186,6 +1181,8 @@ fn spawn_dungeon_pocket(w: &mut Registry, k: (i64, i64), c: &Current) -> Result<
         match beyond_the_entry_room(w, k.0, c, did) {
             Ok(None) => {}
             Ok(Some(fleet)) => {
+                squads = fleet.len();
+                ships = fleet.iter().map(|s| s.squad.members.len()).sum();
                 w.ext_mut::<Live>().stand_ins.insert(id, fleet);
             }
             Err(why) => {
@@ -1214,6 +1211,13 @@ fn spawn_dungeon_pocket(w: &mut Registry, k: (i64, i64), c: &Current) -> Result<
         k.0
     );
     Ok(())
+}
+
+/// How many squads the entry room's `groups` are, and their ships that wait
+/// on no trigger.
+fn on_arrival(groups: &[crate::site_spawn::Group]) -> (usize, usize) {
+    let ships = groups.iter().filter(|g| !g.gated).map(|g| g.members.len());
+    (groups.len(), ships.sum())
 }
 
 /// The inventory group of the capsule **[V]** (`inventorycommon/const.py`).
