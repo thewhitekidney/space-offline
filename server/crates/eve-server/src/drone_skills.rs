@@ -249,7 +249,7 @@ pub fn stats(
         }
     }
     out.damage_multiplier = multiplier;
-    if let Some(v) = c(crate::drones::attr::MAX_RANGE) {
+    if let Some(v) = c(base.role.range_attribute()) {
         out.optimal = v;
     }
     if let Some(v) = c(ATTR_FALLOFF) {

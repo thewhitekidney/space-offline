@@ -55,7 +55,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod ewar_drones;
 mod utility;
+
+pub(crate) use ewar_drones::{ewar_attribute, ewar_running, ewar_targets};
 
 /// `const.flagDroneBay` (`inventorycommon/const`) **[V]**; also
 /// `invCtrl.ShipDroneBay.locationFlag` (`invControllers.py:809`) **[V]**.
@@ -166,11 +169,14 @@ pub enum Role {
     /// A maintenance bot, and the layer it repairs.
     Repair(Layer),
     Salvage,
+    /// An electronic warfare drone, and what it does to its target.
+    Ewar(crate::ewar::Kind),
 }
 
 impl Role {
     /// `None` for an effect this server does not fly.
     pub fn of(default_effect: Option<i64>) -> Option<Role> {
+        use crate::ewar::Kind;
         Some(match default_effect? {
             EFFECT_TARGET_ATTACK => Role::Combat,
             EFFECT_MINING => Role::Mining,
@@ -178,12 +184,43 @@ impl Role {
             EFFECT_REPAIR_SHIELD => Role::Repair(Layer::Shield),
             EFFECT_REPAIR_HULL => Role::Repair(Layer::Hull),
             EFFECT_SALVAGE => Role::Salvage,
+            EFFECT_EWAR_WEB => Role::Ewar(Kind::Web),
+            EFFECT_EWAR_NEUT => Role::Ewar(Kind::Neut),
+            EFFECT_EWAR_PAINT => Role::Ewar(Kind::Paint),
+            EFFECT_EWAR_DAMP => Role::Ewar(Kind::Damp),
+            EFFECT_EWAR_TRACKING => Role::Ewar(Kind::Tracking),
+            EFFECT_EWAR_ECM => Role::Ewar(Kind::Ecm),
             _ => return None,
         })
     }
 
-    /// The attribute that says how much one cycle does, for the roles that
-    /// are neither a gun nor a mining beam.
+    /// Whether it takes part in a fight: ordered onto a target as an
+    /// attack, and able to assist, guard and defend.
+    pub fn fights(self) -> bool {
+        matches!(self, Role::Combat | Role::Ewar(_))
+    }
+
+    /// The effect's `durationAttributeID` **[V-data]**.
+    pub fn cycle_attribute(self) -> i64 {
+        match self {
+            Role::Combat => attr::SPEED,
+            Role::Ewar(crate::ewar::Kind::Neut) => attr::NEUT_DURATION,
+            Role::Ewar(crate::ewar::Kind::Ecm) => attr::ECM_DURATION,
+            _ => ATTR_DURATION,
+        }
+    }
+
+    /// The effect's `rangeAttributeID` **[V-data]**.
+    pub fn range_attribute(self) -> i64 {
+        match self {
+            Role::Ewar(crate::ewar::Kind::Neut) => attr::NEUT_RANGE,
+            Role::Ewar(crate::ewar::Kind::Ecm) => attr::ECM_RANGE,
+            _ => attr::MAX_RANGE,
+        }
+    }
+
+    /// The attribute that says how much one cycle does, for the maintenance
+    /// bots and the salvage drone.
     pub fn power_attribute(self) -> Option<i64> {
         use crate::remote_rep::attr as rep;
         match self {
@@ -191,13 +228,13 @@ impl Role {
             Role::Repair(Layer::Shield) => Some(rep::SHIELD_BONUS),
             Role::Repair(Layer::Hull) => Some(rep::STRUCTURE_AMOUNT),
             Role::Salvage => Some(crate::salvage::ATTR_ACCESS_DIFFICULTY_BONUS),
-            Role::Combat | Role::Mining => None,
+            Role::Combat | Role::Mining | Role::Ewar(_) => None,
         }
     }
 
     /// The effect's `guid` in `dogmaeffects` **[V-data]** and whether it is
-    /// offensive. That the client draws a repair or salvage drone's beam
-    /// from these is **[I]**.
+    /// offensive. That the client draws a drone's beam from these, other
+    /// than the gun's, is **[I]**.
     fn fx(self) -> (&'static str, bool) {
         match self {
             Role::Combat => (WEAPON_GUID, true),
@@ -205,6 +242,10 @@ impl Role {
             Role::Repair(Layer::Shield) => ("effects.ShieldTransfer", false),
             Role::Repair(_) => ("effects.RemoteArmorRepairDrone", false),
             Role::Salvage => ("effects.Salvaging", false),
+            Role::Ewar(crate::ewar::Kind::Web) => ("effects.ModifyTargetSpeed", true),
+            Role::Ewar(crate::ewar::Kind::Neut) => ("effects.EnergyDestabilization", true),
+            Role::Ewar(crate::ewar::Kind::Paint) => ("effects.TargetPaint", true),
+            Role::Ewar(_) => ("effects.ElectronicAttributeModifyTarget", true),
         }
     }
 }
@@ -221,14 +262,13 @@ pub struct DroneType {
     /// Attribute 1272 `droneBandwidthUsed`.
     pub bandwidth: f64,
     pub hull: Hull,
-    /// The cycle, in milliseconds: attribute 51 `speed` for a gun (effect
-    /// 10's `durationAttributeID` **[V-data]**), 73 `duration` otherwise.
+    /// The cycle, in milliseconds: [`Role::cycle_attribute`]'s value.
     pub weapon_period_ms: i64,
     /// Attributes 114/116/117/118, on the drone itself.
     pub damage: Damage,
     /// Attribute 64 `damageMultiplier`.
     pub damage_multiplier: f64,
-    /// Attribute 54 `maxRange`: effect 10's `rangeAttributeID` **[V-data]**.
+    /// [`Role::range_attribute`]'s value, attribute 54 `maxRange` for most.
     pub optimal: f64,
     /// Attribute 416 `entityFlyRange`: the orbit range.
     pub orbit_range: f64,
@@ -430,11 +470,17 @@ pub mod attr {
     pub const ENTITY_CRUISE_SPEED: i64 = 508;
     /// `droneBandwidthUsed`.
     pub const DRONE_BANDWIDTH_USED: i64 = 1272;
+    /// A neutralizer drone's cycle and range, and an ECM drone's: effects
+    /// 6691 and 6695 **[V-data]**.
+    pub const NEUT_DURATION: i64 = 942;
+    pub const NEUT_RANGE: i64 = 98;
+    pub const ECM_DURATION: i64 = 929;
+    pub const ECM_RANGE: i64 = 936;
 }
 
 /// `targetAttack`, effect 10 **[V]**: a combat drone's default effect (the
 /// gun [`WEAPON_GUID`] draws). A drone type whose default effect
-/// [`Role::of`] does not know (an ewar drone) is not one this server can fly.
+/// [`Role::of`] does not know is not one this server can fly.
 pub const EFFECT_TARGET_ATTACK: i64 = 10;
 
 /// The maintenance bots' default effects and the salvage drone's
@@ -443,6 +489,14 @@ pub const EFFECT_REPAIR_ARMOR: i64 = 6_687;
 pub const EFFECT_REPAIR_SHIELD: i64 = 6_688;
 pub const EFFECT_REPAIR_HULL: i64 = 6_689;
 pub const EFFECT_SALVAGE: i64 = 5_163;
+
+/// The electronic warfare drones' default effects **[V-data]**.
+pub const EFFECT_EWAR_WEB: i64 = 6_690;
+pub const EFFECT_EWAR_NEUT: i64 = 6_691;
+pub const EFFECT_EWAR_PAINT: i64 = 6_692;
+pub const EFFECT_EWAR_DAMP: i64 = 6_693;
+pub const EFFECT_EWAR_TRACKING: i64 = 6_694;
+pub const EFFECT_EWAR_ECM: i64 = 6_695;
 
 /// `mining`, effect 17 **[V-data]**: a mining drone's default effect
 /// (`crate::mining::EFFECT_MINING`). Its cycle is `durationAttributeID` 73,
@@ -508,7 +562,7 @@ fn drone_type_by(row: &typedata::TypeRow, name: &'static str, a: impl Fn(i64) ->
         power: role.power_attribute().map_or(0.0, &a),
         bandwidth: a(attr::DRONE_BANDWIDTH_USED),
         hull: row_hull_by(row, &a),
-        weapon_period_ms: a(if combat { attr::SPEED } else { ATTR_DURATION }) as i64,
+        weapon_period_ms: a(role.cycle_attribute()) as i64,
         damage: Damage {
             em: a(dmg::EM_DAMAGE),
             explosive: a(dmg::EXPLOSIVE_DAMAGE),
@@ -516,7 +570,7 @@ fn drone_type_by(row: &typedata::TypeRow, name: &'static str, a: impl Fn(i64) ->
             thermal: a(dmg::THERMAL_DAMAGE),
         },
         damage_multiplier: a(typedata::attr::DAMAGE_MULTIPLIER),
-        optimal: a(attr::MAX_RANGE),
+        optimal: a(role.range_attribute()),
         orbit_range: orbit_range_of(a(attr::ENTITY_FLY_RANGE)),
         cruise_fraction: if max_velocity <= 0.0 {
             0.0
@@ -752,6 +806,9 @@ pub struct Drone {
     /// Let go by `CmdAbandonDrone`: nobody controls it until
     /// `CmdReconnectToDrones`.
     pub abandoned: bool,
+    /// An electronic warfare drone's cycles started, all orders together:
+    /// `next_shot_at` is where the last one ends.
+    pub cycles: i64,
     /// The standing escort order, if any.
     pub escort: Option<Escort>,
     /// The escort the owner was last told (`OnDroneActivityChange`).
@@ -782,6 +839,7 @@ impl Drone {
             activity_target: None,
             lost_since: None,
             abandoned: false,
+            cycles: 0,
             escort: None,
             told_escort: None,
         }
@@ -1397,7 +1455,9 @@ fn state(d: &Drone, activity: i64, target: Option<i64>, out: &mut Vec<Intent>) {
 ///
 /// **Repair and salvage are the same flight** and, like mining, land at the
 /// end of the cycle **[A]** (falsifier: a repair drone whose first repair
-/// shows as it arrives). A repair drone shows "engaging" on the way and
+/// shows as it arrives). An electronic warfare drone takes hold as its cycle
+/// starts, and one that was interrupted waits for that cycle's end before it
+/// starts another, as a module does. A repair drone shows "engaging" on the way and
 /// "fighting" while it works **[A]** (falsifier: the drone window of the
 /// live server showing anything else).
 fn engaged(d: &mut Drone, t: i64, at: [f64; 3], view: &View, out: &mut Vec<Intent>) {
@@ -1426,7 +1486,8 @@ fn engaged(d: &mut Drone, t: i64, at: [f64; 3], view: &View, out: &mut Vec<Inten
     if d.firing.is_some_and(|f| f != t) {
         gun_off(d, out);
     }
-    if d.firing.is_none() && dist <= k.optimal {
+    let ready = !matches!(k.role, Role::Ewar(_)) || view.now >= d.next_shot_at;
+    if d.firing.is_none() && dist <= k.optimal && ready {
         out.push(Intent::FireStart(t));
         d.firing = Some(t);
         d.next_shot_at = if gun {
@@ -1600,7 +1661,7 @@ fn tick_system(w: &mut Registry, system: i64, now: BlueTime) {
             utility::retarget_salvage(w, &mut drone);
         }
         let settings = w.modules().drones().settings_of(drone.owner_id);
-        let aggressive = settings.aggressive && drone.kind.role == Role::Combat;
+        let aggressive = settings.aggressive && drone.kind.role.fights();
         let threat = match (home, aggressive && drone.order == Order::Idle) {
             (Some(home), true) => {
                 let list = threats.entry(drone.controller_id).or_insert_with(|| {
@@ -1732,7 +1793,7 @@ fn view_of(w: &Registry, d: &Drone, now: BlueTime) -> Option<View> {
     let (target, target_radius) = match d.order {
         // A structure's surface is what the drone orbits (#46 **[I]**).
         Order::Engage(t) => (
-            position_in(w, t, d.solar_system_id),
+            position_in(w, t, d.solar_system_id).filter(|_| ewar_drones::may_hold(w, d, t)),
             // Only a non-ship can be a structure: a ship costs no probe.
             if w.roster().by_ship(t).is_none() {
                 crate::structure_combat::fixed_target(w, t).map_or(0.0, |s| s.radius)
@@ -1819,6 +1880,13 @@ fn apply(w: &mut Registry, d: &Drone, intent: Intent, now: BlueTime, actions: &m
             return;
         }
         Intent::Shoot { target, at } => {
+            if matches!(d.kind.role, Role::Ewar(_)) {
+                // A cycle starts: `crate::ewar` counts it.
+                if let Some(r) = w.modules_mut().drones_mut().get_mut(id) {
+                    r.cycles += 1;
+                }
+                return;
+            }
             match d.order {
                 Order::Mine(_) => mine_cycle(w, d, target, at),
                 Order::Repair(_) => utility::repair_cycle(w, d, target, now),
@@ -2516,7 +2584,7 @@ pub fn engage(w: &mut Registry, actor: Option<i64>, ids: &[i64], target: i64) ->
         // CW-1: an attack, or for a maintenance bot an act of help, that the
         // pilot's safety forbids is refused in the client's own words.
         let forbidden = match d.kind.role {
-            Role::Combat => {
+            Role::Combat | Role::Ewar(_) => {
                 crate::crimewatch::attack_refusal(w, actor, Some(d.kind.type_id), target, now)
             }
             Role::Repair(_) => {
@@ -2549,7 +2617,7 @@ pub fn engage(w: &mut Registry, actor: Option<i64>, ids: &[i64], target: i64) ->
                 refused.push((id, refusal_text("Your drones cannot repair that target.")));
                 continue;
             }
-            Role::Combat | Role::Repair(_) => {}
+            Role::Combat | Role::Repair(_) | Role::Ewar(_) => {}
         }
         // Surface to surface for a target with a radius (a structure's can be
         // tens of kilometres): the gap guns use (`surface_gap`) **[I]**; falsifier:
@@ -2801,7 +2869,7 @@ pub fn escort(
             refused.push((id, refusal_text("Mining drones do not attack.")));
             continue;
         }
-        if d.kind.role != Role::Combat {
+        if !d.kind.role.fights() {
             refused.push((id, refusal_text("That drone does not attack.")));
             continue;
         }
@@ -2872,7 +2940,7 @@ fn escort_pick(
     home: [f64; 3],
     reach: f64,
 ) -> Option<Threat> {
-    if d.kind.role != Role::Combat {
+    if !d.kind.role.fights() {
         return None;
     }
     let from = w.roster().get(d.id).map_or(home, |p| p.motion.position);

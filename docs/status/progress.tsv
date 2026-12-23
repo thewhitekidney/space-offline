@@ -143,6 +143,7 @@ Industry and mining	Mining drones	client-proved	fci_drone_mining W10
 Combat	Maintenance bots repair the ship or drone they are ordered onto, at the end of each cycle, as help under crimewatch	built-unproved	drones.rs engage and drones/utility.rs repair_cycle; drones/utility_tests.rs (invented ids); that the client draws the repair beam from the OnSpecialFX is [I]; no client scenario yet			
 Industry and mining	Salvage drones salvage a named wreck, or the pilot's own wrecks one after another	built-unproved	drones/utility.rs salvage and salvage_cycle over salvage.rs work_wreck (the salvager module's attempt); drones/utility_tests.rs; no client scenario yet			
 Combat	Drones can be abandoned and reconnected	built-unproved	drones/utility.rs let_go and reconnect (CmdAbandonDrone, CmdReconnectToDrones, client droneFunctions.pyc); drones/utility_tests.rs; no client scenario yet			
+Combat	Electronic warfare drones web, neutralise, paint, dampen, disrupt and jam their target through the same rules as the modules	built-unproved	drones.rs Role::Ewar and drones/ewar_drones.rs feed ewar.rs held and reconcile; drones/ewar_drones.rs tests (invented ids); the drones' icons and beams on a client are [I]; the one gun drone that also carries the web effect does not web; no client scenario yet			
 Industry and mining	Mining crits and residue	client-proved	fci_mine_crit W10			
 Industry and mining	Moon survey	client-proved	fci_mn_d W10			
 Industry and mining	Compression in space	client-proved	fci_prog_mine W10			

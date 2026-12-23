@@ -273,6 +273,20 @@ impl Kind {
         }
     }
 
+    /// The kind of an electronic warfare **drone's** effect
+    /// (`crate::drones::Role::Ewar`).
+    fn of_drone(effect_id: i64) -> Option<Kind> {
+        match crate::drones::Role::of(Some(effect_id))? {
+            crate::drones::Role::Ewar(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// The kind of a running source's effect, a module's or a drone's.
+    fn of_source(effect_id: i64) -> Option<Kind> {
+        Kind::of(effect_id).or_else(|| Kind::of_drone(effect_id))
+    }
+
     /// `jammingType` [V] (`buffBarConst.Slot_*`).
     pub fn jamming(self) -> &'static str {
         match self {
@@ -322,6 +336,33 @@ pub fn is_ewar(effect_id: i64) -> bool {
 // The reads
 // ---------------------------------------------------------------------------
 
+/// `Data` with a drone's numbers read off the drone: it is no fitted module,
+/// so no sheet or module row answers for it.
+struct WithDrones<'a>(&'a dyn Data);
+
+impl Data for WithDrones<'_> {
+    fn ship_attr(&self, w: &Registry, ship_id: i64, attribute_id: i64) -> Option<f64> {
+        self.0.ship_attr(w, ship_id, attribute_id)
+    }
+
+    fn module_attr(&self, w: &Registry, r: &Running, attribute_id: i64) -> Option<f64> {
+        if is_drone(w, r) {
+            crate::drones::ewar_attribute(w, r, attribute_id)
+        } else {
+            self.0.module_attr(w, r, attribute_id)
+        }
+    }
+
+    fn type_attr(&self, w: &Registry, type_id: i64, attribute_id: i64) -> Option<f64> {
+        self.0.type_attr(w, type_id, attribute_id)
+    }
+}
+
+/// Whether the source `r` is a drone: its ball is its own "module".
+fn is_drone(w: &Registry, r: &Running) -> bool {
+    r.ship_id == r.module_id && w.modules().drones().get(r.module_id).is_some()
+}
+
 /// A target's attribute: its own sheet's (fitting, skills, implants), else
 /// its type's. A pilot's ship has a sheet; an NPC has its type only.
 fn target_attr(w: &Registry, d: &dyn Data, ship: i64, attribute: i64) -> Option<f64> {
@@ -369,11 +410,23 @@ fn weight_of(
     if r.stop_at.is_some_and(|s| s <= now) {
         return None;
     }
-    let source = w.roster().get(r.character_id)?;
+    let drone = is_drone(w, r);
+    // A drone is its own ball and holds no lock; its flight is its range.
+    let source = if drone {
+        w.roster().by_ship(r.ship_id)?
+    } else {
+        w.roster().get(r.character_id)?
+    };
     if source.ship_id != r.ship_id || source.solar_system_id != target.solar_system_id {
         return None;
     }
-    if !w.locks().targets_of(r.ship_id).contains(&target.ship_id) {
+    if !drone && !w.locks().targets_of(r.ship_id).contains(&target.ship_id) {
+        return None;
+    }
+    // A ship that refuses hostile modules (872) refuses a drone's too; a
+    // module is refused at activation (`check_activation`).
+    if drone && target_attr(w, d, target.ship_id, attr::DISALLOW_OFFENSIVE).is_some_and(|v| v > 0.0)
+    {
         return None;
     }
     let range = d.module_attr(w, r, attr::MAX_RANGE).unwrap_or(0.0);
@@ -393,8 +446,8 @@ fn weight_of(
         .map(|id| id as i64);
     // A disruptor or a tracking computer names none either: the effect row's
     // own resistance stands in [V `dogmaeffects`].
-    let named = named.or(Kind::of(r.effect.effect_id).and_then(Kind::resistance));
-    let energy = Kind::of(r.effect.effect_id).is_some_and(Kind::is_energy);
+    let named = named.or(Kind::of_source(r.effect.effect_id).and_then(Kind::resistance));
+    let energy = Kind::of_source(r.effect.effect_id).is_some_and(Kind::is_energy);
     // A player neutralizer or nosferatu names no resistance (no 2138): the
     // target's 2045 stands in [V typedata].
     let named = named.or(energy.then_some(attr::ENERGY_RESISTANCE));
@@ -438,11 +491,13 @@ pub fn held(w: &Registry, ship: i64, now: BlueTime, d: &dyn Data) -> Vec<Held> {
     if crate::invuln::ship_protected(w, ship, now) {
         return Vec::new();
     }
-    w.modules()
-        .running_against(ship)
+    let d = &WithDrones(d);
+    let mut sources = w.modules().running_against(ship);
+    sources.extend(crate::drones::ewar_running(w, ship));
+    sources
         .into_iter()
         .filter_map(|r| {
-            let kind = Kind::of(r.effect.effect_id)?;
+            let kind = Kind::of_source(r.effect.effect_id)?;
             let weight = weight_of(w, &r, &target, now, d)?;
             Some(Held {
                 running: r,
@@ -1072,6 +1127,7 @@ fn targets(w: &Registry) -> BTreeSet<i64> {
         .into_iter()
         .filter(|r| is_ewar(r.effect.effect_id))
         .filter_map(|r| r.target_id)
+        .chain(crate::drones::ewar_targets(w))
         .collect()
 }
 
@@ -1079,6 +1135,7 @@ fn targets(w: &Registry) -> BTreeSet<i64> {
 /// ECM cycle, the aggression of each new cycle, the icons, the factors and
 /// what the target's client is told about each.
 pub fn reconcile(w: &mut Registry, now: BlueTime, d: &dyn Data) {
+    let d: &dyn Data = &WithDrones(d);
     bursts(w, now, d);
     let mut ships = targets(w);
     ships.extend(w.ext::<Ewars>().ships.keys().copied());

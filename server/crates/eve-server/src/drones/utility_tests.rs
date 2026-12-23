@@ -4,14 +4,13 @@
 use super::tests::{ALICE, ALICE_SHIP, BIG_BAY, STACK, SYSTEM, request, rows, undock, world_in};
 use super::*;
 
-const BOB: i64 = 90_000_002;
-const BOB_SHIP: i64 = 100_000_002;
+pub(super) const BOB: i64 = 90_000_002;
+pub(super) const BOB_SHIP: i64 = 100_000_002;
 
 const ARMOR_BOT: i64 = 990_582_001;
 const SHIELD_BOT: i64 = 990_582_002;
 const HULL_BOT: i64 = 990_582_003;
 const SALVAGER: i64 = 990_582_004;
-const WEBBER: i64 = 990_582_005;
 const GUN_DRONE: i64 = super::tests::DRONE;
 const SCRAP: i64 = 990_582_010;
 /// A wreck type the store can create.
@@ -19,15 +18,15 @@ const WRECK: i64 = crate::item::WRECK_TYPES[0].type_id;
 /// A player who is nobody's friend.
 const STRANGER: i64 = 90_000_555;
 
-const CYCLE_MS: i64 = 5_000;
-const PERIOD: BlueTime = CYCLE_MS * BLUE_PER_MS;
-const OPTIMAL: f64 = 5_000.0;
+pub(super) const CYCLE_MS: i64 = 5_000;
+pub(super) const PERIOD: BlueTime = CYCLE_MS * BLUE_PER_MS;
+pub(super) const OPTIMAL: f64 = 5_000.0;
 const AMOUNT: f64 = 30.0;
 /// A salvage drone this good never misses: the roll is clamped high.
 const SURE: f64 = 1_000.0;
 const HURT: f64 = 100.0;
 
-fn drone_row(id: i64, group: i64, effect: i64, attrs: &str, name: &str) -> String {
+pub(super) fn drone_row(id: i64, group: i64, effect: i64, attrs: &str, name: &str) -> String {
     format!(
         "type\t{id}\t{group}\t18\t1\t1\t4.0\t0.0\t2000.0\t10.0\t{effect}\t{effect}\t\
 9=100.0;37=1000.0;54={OPTIMAL};70=50.0;73={CYCLE_MS}.0;263=40.0;265=60.0;416=500.0;479=100000.0;482=1.0;552=20.0;1272=5.0;{attrs}\t{name}\n"
@@ -35,6 +34,12 @@ fn drone_row(id: i64, group: i64, effect: i64, attrs: &str, name: &str) -> Strin
 }
 
 fn content() -> crate::content::Content {
+    content_of("")
+}
+
+/// The test world's rows and `extra` ones. Bob's hull has a capacitor that
+/// does not refill within a test.
+pub(super) fn content_of(extra: &str) -> crate::content::Content {
     let drones = [
         drone_row(
             ARMOR_BOT,
@@ -64,13 +69,15 @@ fn content() -> crate::content::Content {
             &format!("902={SURE}"),
             "Fixture Salvage Drone",
         ),
-        drone_row(WEBBER, 641, 6_690, "20=-10.0", "Fixture Web Drone"),
     ]
     .concat();
     let text = format!(
-        "{}{}{drones}type\t{SCRAP}\t754\t17\t1\t1\t0.01\t0.0\t0.0\t1.0\t0\t\t\tFixture Scrap\n",
+        "{}{}{drones}{extra}type\t{SCRAP}\t754\t17\t1\t1\t0.01\t0.0\t0.0\t1.0\t0\t\t\tFixture Scrap\n",
         typedata::FIXTURE,
-        rows(),
+        rows().replace(
+            "9=300.0\tFixture No Bay Hull",
+            "9=300.0;55=1000000000000.0;482=1000.0\tFixture No Bay Hull"
+        ),
     );
     let table = typedata::Table::parse(&text).expect("the test rows parse");
     let mut c = crate::content::Content::fixture();
@@ -89,7 +96,14 @@ fn content() -> crate::content::Content {
 /// Alice and Bob in space side by side, Alice with `drones` (type, count)
 /// launched; their ids in that order.
 fn world(drones: &[(i64, i64)]) -> (Registry, Vec<i64>) {
-    let mut reg = world_in(content(), BIG_BAY, 0, &[(SKILL_DRONES, 5)], GUN_DRONE);
+    world_of(content(), drones)
+}
+
+pub(super) fn world_of(
+    content: crate::content::Content,
+    drones: &[(i64, i64)],
+) -> (Registry, Vec<i64>) {
+    let mut reg = world_in(content, BIG_BAY, 0, &[(SKILL_DRONES, 5)], GUN_DRONE);
     let mut ids = Vec::new();
     let mut stacks = Vec::new();
     for &(type_id, n) in drones {
@@ -133,21 +147,21 @@ fn world(drones: &[(i64, i64)]) -> (Registry, Vec<i64>) {
     (reg, ids)
 }
 
-fn place(reg: &mut Registry, who: i64, at: [f64; 3]) {
+pub(super) fn place(reg: &mut Registry, who: i64, at: [f64; 3]) {
     let p = reg.roster_mut().get_mut(who).expect("in space");
     p.motion = Motion::arrived(at, [0.0; 3]);
     p.since = crate::space_state::now_seconds();
 }
 
-fn entity(reg: &mut Registry, method: &str, args: &[PyValue]) -> PyValue {
+pub(super) fn entity(reg: &mut Registry, method: &str, args: &[PyValue]) -> PyValue {
     dispatch(reg, &request("entity", method, args, Some(ALICE))).expect("answered")
 }
 
-fn list(ids: &[i64]) -> PyValue {
+pub(super) fn list(ids: &[i64]) -> PyValue {
     PyValue::List(ids.iter().map(|i| PyValue::Int(*i)).collect())
 }
 
-fn command(reg: &mut Registry, method: &str, ids: &[i64], target: Option<i64>) -> usize {
+pub(super) fn command(reg: &mut Registry, method: &str, ids: &[i64], target: Option<i64>) -> usize {
     let args = [list(ids), target.map_or(PyValue::None, PyValue::Int)];
     let PyValue::Dict(refused) = entity(reg, method, &args) else {
         panic!("a dict")
@@ -155,7 +169,7 @@ fn command(reg: &mut Registry, method: &str, ids: &[i64], target: Option<i64>) -
     refused.len()
 }
 
-fn drone(reg: &Registry, id: i64) -> Drone {
+pub(super) fn drone(reg: &Registry, id: i64) -> Drone {
     *reg.modules().drones().get(id).expect("a live drone")
 }
 
@@ -256,7 +270,6 @@ fn each_effect_gives_a_role_its_cycle_and_its_amount() {
         assert_eq!(k.optimal, OPTIMAL, "{id}");
         assert_eq!(k.cruise_fraction, CRUISE_FRACTION_DEFAULT, "{id}");
     }
-    assert!(find_in(&c, WEBBER).is_none());
 }
 
 #[test]
