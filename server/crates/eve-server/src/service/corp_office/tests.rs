@@ -1439,3 +1439,81 @@ fn a_refine_naming_another_place_is_refused_and_takes_nothing() {
     let e = reprocess(&mut reg, BOB, carols, None, Some(STATION + 1), DIV2).unwrap_err();
     assert!(refused(&e, "MrNothingToRefine"), "{e:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Searching the assets
+// ---------------------------------------------------------------------------
+
+/// The places `SearchAssets` answers, by `locationID`.
+fn search(reg: &mut Registry, who: i64, w: &str, filters: [Option<i64>; 4]) -> usize {
+    let mut args = vec![crate::pyutil::bstr(w)];
+    args.extend(filters.map(|f| f.map_or(PyValue::None, PyValue::Int)));
+    let req = Request {
+        service: "corpmgr",
+        method: "SearchAssets",
+        args: &args,
+        kwargs: &[],
+        actor: Some(who),
+        bind_params: None,
+    };
+    reg.dispatch(&req).expect("the search answers");
+    search_assets(reg, &req).len()
+}
+
+#[test]
+fn a_search_finds_a_place_only_when_one_item_passes_every_filter() {
+    let (mut reg, _corp, office) = with_office();
+    let stack = ore(&mut reg, ALICE, 10);
+    let item = reg.item(stack).expect("the ore").clone();
+    add(&mut reg, ALICE, office, stack, STATION, DIV2, None).unwrap();
+    let (c, g, t) = (item.category_id, item.group_id, item.type_id);
+    for filters in [
+        [None; 4],
+        [Some(c), None, None, None],
+        [None, Some(g), None, None],
+        [None, None, Some(t), None],
+        [None, None, None, Some(10)],
+        [Some(c), Some(g), Some(t), Some(1)],
+    ] {
+        assert_eq!(
+            search(&mut reg, ALICE, "offices", filters),
+            1,
+            "{filters:?}"
+        );
+    }
+    for filters in [
+        [Some(c + 1), None, None, None],
+        [None, Some(g + 1), None, None],
+        [None, None, Some(t + 1), None],
+        [None, None, None, Some(11)],
+        [Some(c), Some(g), Some(t + 1), None],
+    ] {
+        assert_eq!(
+            search(&mut reg, ALICE, "offices", filters),
+            0,
+            "{filters:?}"
+        );
+    }
+    assert_eq!(search(&mut reg, ALICE, "impounded", [None; 4]), 0);
+    assert_eq!(search(&mut reg, ALICE, "property", [None; 4]), 0);
+}
+
+#[test]
+fn a_search_tells_no_more_than_the_list_does() {
+    let (mut reg, corp, office) = with_office();
+    let stack = ore(&mut reg, ALICE, 10);
+    let type_id = reg.item(stack).expect("the ore").type_id;
+    add(&mut reg, ALICE, office, stack, STATION, DIV2, None).unwrap();
+    deliver_to_corp(&mut reg, corp, STATION, type_id, 5).expect("delivered");
+    // Bob has no role: neither the division nor the deliveries hangar.
+    assert_eq!(search(&mut reg, BOB, "offices", [None; 4]), 0);
+    assert_eq!(search(&mut reg, BOB, "deliveries", [None; 4]), 0);
+    // Another division's query bit does not show this one.
+    set_roles(&mut reg, BOB, co::ROLE_HANGAR_QUERY[2]);
+    assert_eq!(search(&mut reg, BOB, "offices", [None; 4]), 0);
+    set_roles(&mut reg, BOB, co::ROLE_HANGAR_QUERY[1]);
+    assert_eq!(search(&mut reg, BOB, "offices", [None; 4]), 1);
+    assert_eq!(search(&mut reg, ALICE, "deliveries", [None; 4]), 1);
+    // Outside the corporation there is nothing.
+    assert_eq!(search(&mut reg, DAVE, "offices", [None; 4]), 0);
+}

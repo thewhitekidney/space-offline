@@ -550,6 +550,20 @@ pub(crate) fn office_manager(
     }
 }
 
+/// An empty rowset of asset places with these columns.
+fn location_rowset(cols: Vec<(&str, DbType)>) -> eve_rowset::CRowset {
+    let descriptor = DbRowDescriptor::new(
+        cols.into_iter()
+            .map(|(n, t)| Column {
+                name: n.as_bytes().to_vec(),
+                db_type: t,
+            })
+            .collect(),
+    )
+    .expect("the asset location columns are a valid layout");
+    eve_rowset::CRowset::new(descriptor)
+}
+
 /// `corpmgr.GetAssetInventory(corpID, which)`: the Corporation > Assets
 /// tab's list of places, one row per location **[V]**
 /// (`corp_ui_accounts.ShowAssets`). The client reads `locationID` and
@@ -574,16 +588,7 @@ pub(crate) fn asset_inventory(reg: &Registry, req: &Request<'_>) -> eve_rowset::
     if counted {
         cols.push(("itemCount", DbType::I4));
     }
-    let descriptor = DbRowDescriptor::new(
-        cols.into_iter()
-            .map(|(n, t)| Column {
-                name: n.as_bytes().to_vec(),
-                db_type: t,
-            })
-            .collect(),
-    )
-    .expect("the asset location columns are a valid layout");
-    let mut rowset = eve_rowset::CRowset::new(descriptor);
+    let mut rowset = location_rowset(cols);
     let mut put = |station: i64, system: i64, count: i64| {
         let mut v = vec![DbValue::Int(station), DbValue::Int(system)];
         if counted {
@@ -648,7 +653,26 @@ pub(crate) fn asset_inventory_for_location(
     if opt_id(Args::new(req).get(0)) != Some(corp) {
         return rowset;
     }
-    let items: Vec<&crate::item::Item> = match which.as_str() {
+    let items = items_at(reg, corp, s, &which, place);
+    for i in items {
+        rowset
+            .push_row(reg.item_row(i))
+            .expect("an item row has the item descriptor");
+    }
+    rowset
+}
+
+/// The items at `place` that a member of `corp` holding `s` is told about on
+/// the Assets tab's `which` page. The list and the search both read this, so a
+/// search never tells more than the list does.
+fn items_at<'a>(
+    reg: &'a Registry,
+    corp: i64,
+    s: Standing,
+    which: &str,
+    place: i64,
+) -> Vec<&'a crate::item::Item> {
+    match which {
         "offices" | "impounded" => {
             let office = if which == "offices" {
                 co::live_at(reg.deltas(), corp, place)
@@ -667,11 +691,63 @@ pub(crate) fn asset_inventory_for_location(
             .filter(|i| i.location_id == place && i.flag_id == co::FLAG_CORP_DELIVERIES)
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// `corpmgr.SearchAssets(which, categoryID, groupID, typeID, qty)`: the
+/// Assets tab's search, a row per place of the `which` page holding at least
+/// one item that passes every filter given, `None` being no filter. The
+/// client reads `locationID` off each row and, when a row is opened, asks
+/// for that place's items and filters them the same way: an assembled item
+/// is a stack of one, and `qty` is the least a stack holds **[V]**
+/// (`corp_ui_accounts.Search` and `GetSubContent`). The corporation is the
+/// caller's own.
+pub(crate) fn search_assets(reg: &Registry, req: &Request<'_>) -> eve_rowset::CRowset {
+    let a = Args::new(req);
+    let which = a.text(0).unwrap_or_default();
+    let filter = |n: usize| args::as_int_lax(a.get(n));
+    let (category, group, type_id, qty) = (filter(1), filter(2), filter(3), filter(4));
+    let mut rowset = location_rowset(vec![
+        ("locationID", DbType::I8),
+        ("solarsystemID", DbType::I4),
+    ]);
+    let Some((corp, s)) = req.actor.and_then(|a| standing(reg, a)) else {
+        return rowset;
     };
-    for i in items {
-        rowset
-            .push_row(reg.item_row(i))
-            .expect("an item row has the item descriptor");
+    let places: std::collections::BTreeMap<i64, i64> = match which.as_str() {
+        "offices" => co::live_of(reg.deltas(), corp)
+            .into_iter()
+            .map(|o| (o.station, o.system))
+            .collect(),
+        "impounded" => co::all(reg.deltas())
+            .into_iter()
+            .filter(|o| o.corp == corp && !o.live())
+            .map(|o| (o.station, o.system))
+            .collect(),
+        "deliveries" => reg
+            .store()
+            .owned_by(corp)
+            .filter(|i| i.flag_id == co::FLAG_CORP_DELIVERIES)
+            .map(|i| (i.location_id, station_system(reg, i.location_id, None).0))
+            .collect(),
+        _ => Default::default(),
+    };
+    let passes = |i: &crate::item::Item| {
+        let stack = if i.singleton { 1 } else { i.quantity };
+        category.is_none_or(|c| i.category_id == c)
+            && group.is_none_or(|g| i.group_id == g)
+            && type_id.is_none_or(|t| i.type_id == t)
+            && qty.is_none_or(|q| stack >= q)
+    };
+    for (place, system) in places {
+        if items_at(reg, corp, s, &which, place)
+            .into_iter()
+            .any(passes)
+        {
+            rowset
+                .push_values(vec![DbValue::Int(place), DbValue::Int(system)])
+                .expect("the asset row matches its descriptor");
+        }
     }
     rowset
 }

@@ -2484,6 +2484,7 @@ fn corpmgr(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceErro
         "GetAssetInventoryForLocation" => {
             Ok(super::corp_office::asset_inventory_for_location(reg, req).to_pyvalue())
         }
+        "SearchAssets" => Ok(super::corp_office::search_assets(reg, req).to_pyvalue()),
         _ => Err(reg.no_method(req)),
     }
 }
