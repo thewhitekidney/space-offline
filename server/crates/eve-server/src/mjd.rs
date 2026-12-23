@@ -10,6 +10,33 @@
 //! end of the cycle the ship is moved [`DISTANCE`] metres along its heading
 //! and keeps its velocity and its command.
 //!
+//! # The field generators
+//!
+//! The Micro Jump Field Generators (`microJumpPortalDrive` 6208, capital
+//! 12126) spool the same way. At the end the generator and the ships within
+//! `mjfgRadius` (2067) of it move `mjdJumpRange` (2066) metres along **the
+//! generator's** heading, each keeping its place relative to it, its velocity
+//! and its command. `mjdShipJumpCap` (2832) bounds how many others go,
+//! nearest first; the capital one also bounds the capitals among them
+//! (`mjdCapitalShipJumpCap`, 5686), and the small one takes none. Left behind:
+//! a ship in warp, under undock protection, held by a scrambler, or unable to
+//! move at all. Only ships go: no drones, wrecks, containers or structures.
+//! `disallowInHighSec` (1970) refuses the activation in high security.
+//! A moved NPC's home moves with it, unless it is already flying home.
+//!
+//! **[A]**, each with what would falsify it: the radius is centre to centre (a
+//! live field moving a ship whose centre is outside it); the generator is not
+//! counted in the cap (live footage of one that counts itself); only ships go
+//! (footage of a field that moves drones); a protected ship stays (footage of
+//! one that moves a tethered ship); a ship that cannot move stays (a sieged
+//! ship that is jumped); the capital cap counts inside the ship cap (more
+//! ships moved than 2832); moving someone else's ship starts no aggression
+//! timer (a live suspect or weapons timer after moving a stranger). This
+//! server holds no structure tether, so there is nothing to refuse while it
+//! spools. The capital one's scramble after the jump
+//! (`mjdPostActivationScramDuration`, 5687) is **not applied**: there is no
+//! timed hold that is not a module's.
+//!
 //! # Facts
 //!
 //! - **[V]** the distance is `appConst.microJumpDriveDistance = 100000`, not
@@ -45,13 +72,27 @@
 //! - **[A]** a deactivation during the spool still jumps (it schedules a stop
 //!   at the cycle's end, which is the moment of the jump).
 
-use crate::modules::{Running, user_error};
+use crate::celestial::{SecurityClass, Universe};
+use crate::modules::{ModuleType, Running, user_error};
 use crate::movement_guard::Refusal;
 use crate::service::{Registry, ServiceError};
+use crate::space_state::Presence;
 use eve_marshal::PyValue;
 
 /// `microJumpDrive` **[V-data]**: the module's effect.
 pub const EFFECT: i64 = crate::dogma::effect::MICRO_JUMP_DRIVE;
+
+/// The field generators' effects **[V-data]**.
+pub const FIELD: i64 = crate::dogma::effect::MICRO_JUMP_FIELD;
+pub const FIELD_CAPITAL: i64 = crate::dogma::effect::MICRO_JUMP_FIELD_CAPITAL;
+
+/// `mjdJumpRange`, `mjfgRadius`, `mjdShipJumpCap`, `mjdCapitalShipJumpCap`,
+/// `disallowInHighSec`.
+pub const ATTR_RANGE: i64 = 2066;
+pub const ATTR_RADIUS: i64 = 2067;
+pub const ATTR_SHIP_CAP: i64 = 2832;
+pub const ATTR_CAPITAL_CAP: i64 = 5686;
+const ATTR_NOT_IN_HIGH_SEC: i64 = 1970;
 
 /// `appConst.microJumpDriveDistance` **[V]**, metres.
 pub const DISTANCE: f64 = 100_000.0;
@@ -66,14 +107,16 @@ const MOVING: f64 = 1.0;
 /// activating." **[V]**
 pub const SPOOLING: &str = "MicroJumpDriveSpoolupPhase";
 
-/// Whether `effect_id` is the Micro Jump Drive's.
+/// Whether `effect_id` is the Micro Jump Drive's or a field generator's.
 pub fn is_mjd(effect_id: i64) -> bool {
-    effect_id == EFFECT
+    matches!(effect_id, EFFECT | FIELD | FIELD_CAPITAL)
 }
 
-/// Whether the ship has a Micro Jump Drive spooling now.
+/// Whether the ship has a drive or a field generator spooling now.
 pub fn spooling_on(w: &Registry, ship_id: i64) -> bool {
-    w.modules().effect_running_on(ship_id, EFFECT)
+    [EFFECT, FIELD, FIELD_CAPITAL]
+        .into_iter()
+        .any(|e| w.modules().effect_running_on(ship_id, e))
 }
 
 /// **The `WARP_GUARDS` / `JUMP_GUARDS` row**: nothing moves while the drive
@@ -94,10 +137,32 @@ pub fn refuse_dock(w: &Registry, actor: Option<i64>) -> Result<(), ServiceError>
     }
 }
 
-/// **The activation check** `modules::activate` makes for the drive: an
-/// immobile ship (maximum velocity 0) cannot jump
-/// (`CantActivateMJDBecauseOfZeroVelocity`, no arguments).
-pub fn check_activation(w: &Registry, ship_id: i64) -> Result<(), ServiceError> {
+/// **The activation check** `modules::activate` makes: an immobile ship
+/// (maximum velocity 0) cannot jump (`CantActivateMJDBecauseOfZeroVelocity`,
+/// no arguments), and a field generator that carries `disallowInHighSec` does
+/// not start in high security (`CantInHighSecSpace`, the client's own refusal
+/// for that attribute **[V]** `moduleRestrictions.py:34`).
+pub fn check_activation(
+    w: &Registry,
+    ship_id: i64,
+    module: &ModuleType,
+    effect_id: i64,
+) -> Result<(), ServiceError> {
+    if effect_id != EFFECT
+        && module
+            .attribute(ATTR_NOT_IN_HIGH_SEC)
+            .is_some_and(|v| v > 0.0)
+        && w.roster().by_ship(ship_id).is_some_and(|p| {
+            matches!(
+                w.content()
+                    .get::<Universe>()
+                    .security_class(p.solar_system_id),
+                Some(SecurityClass::High | SecurityClass::Safe)
+            )
+        })
+    {
+        return Err(user_error("CantInHighSecSpace", Vec::new()));
+    }
     match crate::dogma::hull(w, ship_id) {
         Some(h) if h.max_velocity <= 0.0 => Err(user_error(
             "CantActivateMJDBecauseOfZeroVelocity",
@@ -211,19 +276,26 @@ pub struct Jumped {
     pub to: [f64; 3],
 }
 
-/// **The jump**: move the ship [`DISTANCE`] along its heading, keep its
-/// velocity and command, tell everyone who holds it, and bring the grids up
-/// to the new place. `None` when the pilot is not in space or is in a warp
-/// tunnel (nothing moves).
+/// **The jump** at the end of the spool: the drive moves its ship
+/// [`DISTANCE`] along its heading, a field generator moves its ship and the
+/// ships round it by its own range. Velocity and command are kept. `None`
+/// when the pilot is not in space or is in a warp tunnel (nothing moves);
+/// else where the pilot's ship went from and to.
 ///
-/// The scram re-check is the caller's ([`blocked`]): it also needs the stop's
-/// error.
+/// The scram re-check of the jumping module is the caller's ([`blocked`]): it
+/// also needs the stop's error.
 pub fn jump(w: &mut Registry, clock: bool, r: &Running) -> Option<Jumped> {
     let here = w.roster().get(r.character_id).copied()?;
     if here.ship_id != r.ship_id {
         return None;
     }
-    w.advance_character(r.character_id);
+    let field = r.effect.effect_id != EFFECT;
+    if field {
+        // Every ship read at one instant.
+        w.advance_system(here.solar_system_id);
+    } else {
+        w.advance_character(r.character_id);
+    }
     let p = w.roster().get(r.character_id).copied()?;
     if p.motion.warp_active() {
         return None;
@@ -233,54 +305,178 @@ pub fn jump(w: &mut Registry, clock: bool, r: &Running) -> Option<Jumped> {
         _ => None,
     };
     let dir = facing(p.motion.position, p.motion.velocity, goto);
-    let from = p.motion.position;
-    let to = [
-        from[0] + dir[0] * DISTANCE,
-        from[1] + dir[1] * DISTANCE,
-        from[2] + dir[2] * DISTANCE,
-    ];
-    let action = crate::destiny::Action::SetBallPosition {
-        ball: r.ship_id,
-        point: to,
+    let range = if field {
+        module_value(w, r, ATTR_RANGE)
+    } else {
+        DISTANCE
     };
-    if let Some(pr) = w.roster_mut().get_mut(r.character_id) {
-        pr.motion.after(action);
+    let offset = [dir[0] * range, dir[1] * range, dir[2] * range];
+    let from = p.motion.position;
+    let mut ships = vec![Mover {
+        key: r.character_id,
+        ship: r.ship_id,
+        from,
+    }];
+    if field {
+        ships.extend(neighbours(w, r, &p, r.next_boundary()));
     }
-    let system = p.solar_system_id;
+    relocate(w, clock, r, p.solar_system_id, &ships, offset);
+    Some(Jumped {
+        from,
+        to: add(from, offset),
+    })
+}
+
+/// A ship about to be moved: its roster key, ball and place.
+#[derive(Debug, Clone, Copy)]
+struct Mover {
+    key: i64,
+    ship: i64,
+    from: [f64; 3],
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+/// A generator attribute as its ship's sheet has it, else its type's, else 0.
+fn module_value(w: &Registry, r: &Running, attribute: i64) -> f64 {
+    crate::dogma::module_attribute(w, r.ship_id, r.module_id, attribute)
+        .or_else(|| crate::typedata::attribute_in(w.content(), r.type_id, attribute))
+        .unwrap_or(0.0)
+}
+
+/// The ship type of a roster entry: `None` for one that is no ship.
+fn ship_type_of(w: &Registry, p: &Presence) -> Option<i64> {
+    if let Some(npc) = w.npcs().get(p.character_id) {
+        return Some(npc.kind.type_id);
+    }
+    w.item(p.ship_id)
+        .filter(|i| i.category_id == crate::typedata::CATEGORY_SHIP)
+        .map(|i| i.type_id)
+}
+
+/// Whether the ship has no speed at all (a siege mode, a sentry).
+fn immobile(w: &Registry, ship_id: i64, type_id: i64) -> bool {
+    crate::dogma::hull(w, ship_id)
+        .or_else(|| crate::destiny::hull::find_in(w.content(), type_id).copied())
+        .is_some_and(|h| h.max_velocity <= 0.0)
+}
+
+/// **The ships a field takes with it**, nearest first, chosen before anything
+/// moves. The module header has the rules.
+fn neighbours(w: &Registry, r: &Running, generator: &Presence, at: i64) -> Vec<Mover> {
+    let origin = generator.motion.position;
+    let radius = module_value(w, r, ATTR_RADIUS);
+    let cap = module_value(w, r, ATTR_SHIP_CAP).max(0.0) as usize;
+    let mut capitals_left = if r.effect.effect_id == FIELD_CAPITAL {
+        module_value(w, r, ATTR_CAPITAL_CAP).max(0.0) as usize
+    } else {
+        0
+    };
+    let mut near: Vec<(f64, Mover, bool)> = w
+        .roster()
+        .ids_in(generator.solar_system_id)
+        .filter(|id| *id != r.character_id)
+        .filter_map(|id| {
+            let p = w.roster().get(id)?;
+            let gap = crate::space_state::distance(origin, p.motion.position);
+            if gap > radius || p.ship_id == r.ship_id || p.motion.warp_active() {
+                return None;
+            }
+            let type_id = ship_type_of(w, p)?;
+            if crate::invuln::ship_protected(w, p.ship_id, at)
+                || crate::tackle::drive_blocked(w, p.ship_id, at)
+                || immobile(w, p.ship_id, type_id)
+            {
+                return None;
+            }
+            let mover = Mover {
+                key: id,
+                ship: p.ship_id,
+                from: p.motion.position,
+            };
+            let capital = crate::typedata::is_capital_hull_in(w.content(), type_id);
+            Some((gap, mover, capital))
+        })
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.key.cmp(&b.1.key)));
+    near.into_iter()
+        .filter(|(_, _, capital)| {
+            if !*capital {
+                return true;
+            }
+            let room = capitals_left > 0;
+            capitals_left = capitals_left.saturating_sub(1);
+            room
+        })
+        .map(|(_, m, _)| m)
+        .take(cap)
+        .collect()
+}
+
+/// Put every ship of `ships` `offset` from where it is: one `SetBallPosition`
+/// each in one stamp, then each viewer's flashes, then the grids.
+fn relocate(
+    w: &mut Registry,
+    clock: bool,
+    r: &Running,
+    system: i64,
+    ships: &[Mover],
+    offset: [f64; 3],
+) {
+    let actions: Vec<crate::destiny::Action> = ships
+        .iter()
+        .map(|m| crate::destiny::Action::SetBallPosition {
+            ball: m.ship,
+            point: add(m.from, offset),
+        })
+        .collect();
+    for (m, action) in ships.iter().zip(&actions) {
+        if let Some(pr) = w.roster_mut().get_mut(m.key) {
+            pr.motion.after(*action);
+        }
+        // An NPC's leash is measured from its home: it goes along, or the
+        // rat would turn back at once. One already flying home keeps the
+        // place it is flying to.
+        w.npcs_mut().shift_home(m.key, offset);
+    }
     let mut audience = vec![r.character_id];
     audience.extend(w.roster().others_in_system(system, r.character_id));
     audience.retain(|id| w.character(*id).is_some());
     let stamp = w.next_destiny_stamp();
-    // One stamp: the position first, then each viewer's flash. No
-    // `SetBallVelocity`: the velocity is kept.
-    if let Some(update) = crate::destiny::ActionUpdate::new(audience.clone(), stamp, vec![action]) {
+    // One stamp: the positions first, then each viewer's flashes. No
+    // `SetBallVelocity`: velocities are kept.
+    if let Some(update) = crate::destiny::ActionUpdate::new(audience.clone(), stamp, actions) {
         emit(w, clock, update);
     }
     for viewer in audience {
-        // The viewer's ego position now. The pilot's own ball has moved.
-        let ego = if viewer == r.character_id {
-            to
-        } else {
-            w.advance_character(viewer);
-            w.roster()
-                .get(viewer)
-                .map_or([0.0; 3], |v| v.motion.position)
+        // The viewer's ego position now. A moved viewer's ball has moved.
+        let ego = match ships.iter().find(|m| m.key == viewer) {
+            Some(m) => add(m.from, offset),
+            None => {
+                w.advance_character(viewer);
+                w.roster()
+                    .get(viewer)
+                    .map_or([0.0; 3], |v| v.motion.position)
+            }
         };
-        emit(
-            w,
-            clock,
-            JumpFx {
-                to: viewer,
-                stamp,
-                ship: r.ship_id,
-                module_id: r.module_id,
-                type_id: r.type_id,
-                offset: [from[0] - ego[0], from[1] - ego[1], from[2] - ego[2]],
-            },
-        );
+        for m in ships {
+            emit(
+                w,
+                clock,
+                JumpFx {
+                    to: viewer,
+                    stamp,
+                    ship: m.ship,
+                    module_id: r.module_id,
+                    type_id: r.type_id,
+                    offset: [m.from[0] - ego[0], m.from[1] - ego[1], m.from[2] - ego[2]],
+                },
+            );
+        }
     }
     crate::grid::reconcile_in(w, system);
-    Some(Jumped { from, to })
 }
 
 /// `w.push` with the answer, `w.schedule` on the clock.

@@ -443,6 +443,27 @@ fn is_blockable(w: &Registry, type_id: i64, d: &dyn Data) -> bool {
         .any(|skill| BLOCKED_SKILLS.contains(&(skill as i64)))
 }
 
+/// Whether a running scrambler holds `ship_id` so that a drive fitted to it
+/// would be blocked.
+fn blocking_scrambler_on(w: &Registry, ship_id: i64, now: i64, d: &dyn Data) -> bool {
+    let blocked: f64 = sources(w, ship_id, now, d)
+        .iter()
+        .filter(|s| BLOCKING_EFFECTS.contains(&s.effect_id))
+        .map(|s| {
+            d.module_attr(w, &s.running, ATTR_BLOCK_STRENGTH)
+                .unwrap_or(0.0)
+        })
+        .sum();
+    // The client's own pre-check is `!= 0` [V] (`fittingDogmaLocation:612`).
+    blocked != 0.0
+}
+
+/// [`blocking_scrambler_on`] for a ship that names no module of its own (a
+/// neighbour of a Micro Jump Field Generator).
+pub fn drive_blocked(w: &Registry, ship_id: i64, now: i64) -> bool {
+    blocking_scrambler_on(w, ship_id, now, &Live)
+}
+
 /// [`activation_blocked`] over `d`.
 pub fn activation_blocked_by(
     w: &Registry,
@@ -454,16 +475,7 @@ pub fn activation_blocked_by(
     if !is_blockable(w, type_id, d) {
         return None;
     }
-    let blocked: f64 = sources(w, ship_id, now, d)
-        .iter()
-        .filter(|s| BLOCKING_EFFECTS.contains(&s.effect_id))
-        .map(|s| {
-            d.module_attr(w, &s.running, ATTR_BLOCK_STRENGTH)
-                .unwrap_or(0.0)
-        })
-        .sum();
-    // The client's own pre-check is `!= 0` [V] (`fittingDogmaLocation:612`).
-    (blocked != 0.0).then(|| Refusal {
+    blocking_scrambler_on(w, ship_id, now, d).then(|| Refusal {
         user_error: MODULE_IS_BLOCKED,
         args: crate::pyutil::pypairs(vec![("moduleName", crate::modules::type_arg(type_id))]),
     })

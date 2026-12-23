@@ -146,6 +146,7 @@ pub mod attr {
     /// `boosterDuration` (330): how long a booster lasts, in milliseconds [V].
     pub const BOOSTER_DURATION: i64 = 330;
     pub const BASE_WARP_SPEED: i64 = 1281;
+    pub const DISALLOW_TETHERING: i64 = 2343;
     /// `requiredSkill1..6`, the type's direct prerequisites. The client's
     /// `reqSkills` is `requiredskillsfortypes`, which `docs/re/dogma.md` §6
     /// shows agrees with these six attributes on every one of 9,573 rows.
@@ -160,6 +161,10 @@ pub mod effect {
     pub const MICROWARPDRIVE: i64 = 6730;
     /// The Micro Jump Drive's effect (`microJumpDrive`, MJD-MASS).
     pub const MICRO_JUMP_DRIVE: i64 = 4921;
+    /// `microJumpPortalDrive` and `microJumpPortalDriveCapital`: the Micro
+    /// Jump Field Generators.
+    pub const MICRO_JUMP_FIELD: i64 = 6208;
+    pub const MICRO_JUMP_FIELD_CAPITAL: i64 = 12126;
     /// `slotModifier` (T3-D): a fitted subsystem adds its `hiSlotModifier`,
     /// `medSlotModifier` and `lowSlotModifier` to the hull's slot counts. A
     /// Python effect with no `modifierInfo` [V-data]
@@ -1016,8 +1021,19 @@ impl<'t> Eval<'t> {
                 }
                 // The Micro Jump Drive's Python effect (`BaseMicroJumpDrive`)
                 // [V]: while it spools, the signature blooms by 973 percent.
-                // It carries no `modifierInfo`.
-                if effect_id == effect::MICRO_JUMP_DRIVE {
+                // It carries no `modifierInfo`. A field generator's
+                // (`BaseMicroJumpPortalDrive`) does the same and also adds the
+                // module's `disallowTethering` to the ship's [V].
+                if crate::mjd::is_mjd(effect_id) {
+                    if effect_id != effect::MICRO_JUMP_DRIVE {
+                        self.mods.push(Mod {
+                            op: op::MOD_ADD,
+                            attr: attr::DISALLOW_TETHERING,
+                            aim: Aim::Item(SHIP),
+                            source: Source::Attr(i, attr::DISALLOW_TETHERING),
+                            source_category: Some(self.nodes[i].category),
+                        });
+                    }
                     self.mods.push(Mod {
                         op: op::POST_PERCENT,
                         attr: attr::SIGNATURE_RADIUS,

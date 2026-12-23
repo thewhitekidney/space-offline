@@ -956,6 +956,18 @@ points at activation `[V]`. `[A]` it goes offline when that cycle ends, not at
 once: falsified by a live energizer that stops the moment it starts. A
 burnt-out module is refused activation until repaired.
 
+### 7.10 The Micro Jump Field Generators (`mjd.rs`)
+
+`microJumpPortalDrive` (6208) and `microJumpPortalDriveCapital` (12126) spool
+like the Micro Jump Drive; while they do, the signature blooms and the ship
+takes the module's `disallowTethering` `[V]` (`microJumpPortalDrive.py`). At the
+end the generator and the ships within `mjfgRadius` move `mjdJumpRange` along
+the generator's heading, at most `mjdShipJumpCap` others, and for the capital
+one at most `mjdCapitalShipJumpCap` capitals. What stays behind, and what would
+falsify each choice, is in the header of `mjd.rs`. `[A]` the radius is centre
+to centre. Not built: the scramble after a capital jump (5687), and no
+structure tether exists to refuse.
+
 ## 8. Falsifiable tests
 
 Properties, not our implementation. Each one can be written against a

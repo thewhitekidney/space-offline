@@ -2947,7 +2947,7 @@ pub fn activate(
     // The Micro Jump Drive: the spool is one cycle (`disallowRepeatingActivation`
     // below); an immobile ship cannot jump.
     if crate::mjd::is_mjd(effect.effect_id) {
-        crate::mjd::check_activation(w, f.ship_id)?;
+        crate::mjd::check_activation(w, f.ship_id, &t, effect.effect_id)?;
     }
     // `disallowRepeatingActivation` (1014) on the type: one cycle, whatever the
     // client asked for. Scanners, analyzers and the Micro Jump Drive carry it [V-data].

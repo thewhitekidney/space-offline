@@ -875,6 +875,20 @@ impl Npcs {
         self.live.get(&id)
     }
 
+    /// Carry NPC `id`'s home, the anchor of its leash, along by `offset`: it
+    /// was moved there. One already flying home keeps the place it is bound
+    /// for.
+    pub(crate) fn shift_home(&mut self, id: i64, offset: [f64; 3]) {
+        if let Some(npc) = self.get_mut(id)
+            && !npc.mind.returning
+        {
+            npc.mind.home = npc
+                .mind
+                .home
+                .map(|h| [h[0] + offset[0], h[1] + offset[1], h[2] + offset[2]]);
+        }
+    }
+
     fn get_mut(&mut self, id: i64) -> Option<&mut Npc> {
         self.live.get_mut(&id)
     }

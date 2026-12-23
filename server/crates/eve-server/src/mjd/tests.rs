@@ -523,3 +523,369 @@ fn a_change_of_speed_alone_sends_no_mass() {
         .expect("everything is sent");
     assert!(batch.0.contains("SetBallMass") && batch.0.contains("SetBallAgility"));
 }
+
+// ---------------------------------------------------------------------------
+// The field generators. Every number is invented, the types 990,641,2xx.
+// ---------------------------------------------------------------------------
+
+const GENERATOR: i64 = 990_641_201;
+const NARROW: i64 = 990_641_202;
+const CAPITAL_GENERATOR: i64 = 990_641_203;
+const DREAD: i64 = 990_641_210;
+const NOT_A_SHIP: i64 = 990_641_211;
+
+const DAVE: i64 = 90_641_004;
+const ERIN: i64 = 90_641_005;
+
+const FIELD_MODULE: i64 = 100_641_201;
+const NARROW_MODULE: i64 = 100_641_202;
+const CAPITAL_MODULE: i64 = 100_641_203;
+const ERIN_SCRAM: i64 = 100_641_204;
+
+/// Invented: how far a field jumps, how wide it is, what it takes.
+const RANGE: f64 = 80_000.0;
+const RADIUS: f64 = 5_000.0;
+
+const HIGH_SYSTEM: i64 = 30_641_002;
+
+fn field_content() -> crate::content::Content {
+    let mut c = content();
+    let generator = |id: i64, effect: i64, cap: i64, capital_cap: i64| {
+        format!(
+            "type\t{id}\t{GROUP_MJD}\t7\t1\t1\t50.0\t0.0\t0.0\t1.0\t{effect}\t13,16,{effect}\t\
+             73={SPOOL_MS}.0;182=4385.0;973={BLOOM};1014=1.0;1970=1.0;2066={RANGE};\
+             2067={RADIUS};2343=1.0;2832={cap}.0;5686={capital_cap}.0\tInvented Field\n"
+        )
+    };
+    let hull = |id: i64, group: i64, category: i64| {
+        format!(
+            "type\t{id}\t{group}\t{category}\t1\t1\t20000.0\t130.0\t1200000.0\t33.0\t0\t\t\
+             9=310.0;37=300.0;70=3.1;76=21000.0;263=420.0;265=440.0;552=100.0;600=5.0\tInvented Hull\n"
+        )
+    };
+    let mut rows = format!(
+        "{}attribute\t973\t0.0\tsignatureRadiusBonusPercent\n\
+         attribute\t20\t0.0\tspeedFactor\n\
+         attribute\t2343\t0.0\tdisallowTethering\n",
+        crate::typedata::FIXTURE
+    );
+    rows.push_str(&generator(GENERATOR, FIELD, 10, 0));
+    rows.push_str(&generator(NARROW, FIELD, 2, 0));
+    rows.push_str(&generator(CAPITAL_GENERATOR, FIELD_CAPITAL, 10, 1));
+    rows.push_str(&hull(DREAD, 485, 6));
+    rows.push_str(&hull(NOT_A_SHIP, 100, 18));
+    rows.push_str(&hull(IMMOBILE, 25, 6).replace("37=300.0", "37=0.0"));
+    rows.push_str(&format!(
+        "type\t{SCRAMBLER}\t{GROUP_MJD}\t7\t1\t1\t50.0\t0.0\t0.0\t1.0\t{SCRAMBLE}\t13,16,{SCRAMBLE}\t\
+         73=5000.0;1350=1.0;105=2.0\tInvented Scrambler\n\
+         effect\t{FIELD}\t1\t1\t73\t0\t0\t0\t0\tmicroJumpPortalDrive\t\n\
+         effect\t{FIELD_CAPITAL}\t1\t1\t73\t0\t0\t0\t0\tmicroJumpPortalDriveCapital\t\n\
+         effect\t{SCRAMBLE}\t2\t1\t73\t0\t54\t0\t0\twarpScrambleForEntity\teffects.WarpScramble\n\
+         effect\t13\t0\t0\t0\t0\t0\t0\t0\tmedPower\t\n"
+    ));
+    let table = crate::typedata::Table::parse(&rows).expect("the test rows parse");
+    c.insert("typedata", crate::typedata::Installed::build(table));
+    let sys = |id: i64, sec: &str, name: &str| {
+        format!("{id}\t10641001\t20641001\t\t\t{sec}\t\t0\t0\t0\t0\t0\t0\t\t0\t\t\t{name}")
+    };
+    let universe = crate::celestial::Universe::parse(
+        &[
+            sys(SYSTEM, "-0.45", "Invented Null"),
+            sys(HIGH_SYSTEM, "0.9", "Invented High"),
+        ],
+        &["10641001\t\t\t\t\tInvented Region".to_owned()],
+        &["20641001\t10641001\t\t\t\tInvented Constellation".to_owned()],
+    )
+    .expect("the test universe parses");
+    c.insert("universe", universe);
+    c
+}
+
+/// Alice, whose ship carries the three generators, at the origin flying +x.
+/// Bob 2 km, Carol 3 km and Dave 4 km from her at rest, Erin (with a
+/// scrambler) 20 km away.
+fn field_world() -> Registry {
+    let pilots = [ALICE, BOB, CAROL, DAVE, ERIN];
+    let content = std::sync::Arc::new(field_content());
+    let mut reg = Registry::new(crate::model::SandboxConfig {
+        characters: pilots
+            .iter()
+            .map(|&id| crate::model::Character {
+                character_id: id,
+                name: format!("Pilot {id}"),
+                ship_id: ship(id),
+                ship_type_id: FRIGATE,
+                solar_system_id: Some(SYSTEM),
+                corporation_id: CORP,
+                ..crate::model::Character::default()
+            })
+            .collect(),
+        ..crate::model::SandboxConfig::default()
+    })
+    .with_content(content.clone());
+    let mut items = reg.store().items().to_vec();
+    items.retain(|i| !pilots.iter().any(|&p| ship(p) == i.item_id));
+    for who in pilots {
+        items.push(crate::item::Item {
+            item_id: ship(who),
+            type_id: FRIGATE,
+            owner_id: who,
+            location_id: SYSTEM,
+            flag_id: 0,
+            quantity: 1,
+            group_id: 25,
+            category_id: 6,
+            singleton: true,
+        });
+    }
+    items.extend([
+        item(&content, FIELD_MODULE, GENERATOR, ALICE, MED_SLOT_0),
+        item(&content, NARROW_MODULE, NARROW, ALICE, MED_SLOT_0 + 1),
+        item(
+            &content,
+            CAPITAL_MODULE,
+            CAPITAL_GENERATOR,
+            ALICE,
+            MED_SLOT_0 + 2,
+        ),
+        item(&content, ERIN_SCRAM, SCRAMBLER, ERIN, MED_SLOT_0),
+    ]);
+    reg.apply_snapshot(crate::store::Snapshot {
+        items,
+        next_item_id: 100_642_000,
+        ..crate::store::Snapshot::default()
+    });
+    place(&mut reg, ALICE, [0.0; 3], [100.0, 0.0, 0.0]);
+    place(&mut reg, BOB, [0.0, 2_000.0, 0.0], [0.0; 3]);
+    place(&mut reg, CAROL, [0.0, 0.0, 3_000.0], [0.0; 3]);
+    place(&mut reg, DAVE, [0.0, -4_000.0, 0.0], [0.0; 3]);
+    place(&mut reg, ERIN, [0.0, 0.0, -20_000.0], [0.0; 3]);
+    let _ = pushes(&mut reg);
+    reg
+}
+
+fn retype(reg: &mut Registry, who: i64, type_id: i64) {
+    let mut items = reg.store().items().to_vec();
+    for i in items.iter_mut().filter(|i| i.item_id == ship(who)) {
+        i.type_id = type_id;
+        let t = crate::item::find_in(reg.content(), type_id).expect("a test type");
+        i.group_id = t.group_id;
+        i.category_id = t.category_id;
+    }
+    reg.apply_snapshot(crate::store::Snapshot {
+        items,
+        next_item_id: 100_642_000,
+        ..crate::store::Snapshot::default()
+    });
+}
+
+fn field(reg: &mut Registry, module: i64) -> Result<PyValue, ServiceError> {
+    let effect = if module == CAPITAL_MODULE {
+        "microJumpPortalDriveCapital"
+    } else {
+        "microJumpPortalDrive"
+    };
+    crate::modules::activate(reg, Some(ALICE), module, effect, None, 1, T0)
+}
+
+fn jump_with(reg: &mut Registry, module: i64) {
+    field(reg, module).expect("activates");
+    let _ = pushes(reg);
+    crate::modules::tick(reg, T0 + SPOOL);
+}
+
+/// Who has moved by the jump, of the four others.
+fn moved(reg: &Registry, before: &Registry) -> Vec<i64> {
+    [BOB, CAROL, DAVE, ERIN]
+        .into_iter()
+        .filter(|&who| !close(position(reg, who), position(before, who), 5.0))
+        .collect()
+}
+
+fn lock_and_scram(reg: &mut Registry, target: i64) {
+    assert!(reg.locks_mut().add(ship(ERIN), ship(target)));
+    reg.modules_mut().insert_running(Running {
+        character_id: ERIN,
+        ship_id: ship(ERIN),
+        module_id: ERIN_SCRAM,
+        type_id: SCRAMBLER,
+        effect: Effect {
+            effect_id: SCRAMBLE,
+            name: "warpScrambleForEntity",
+            category: 2,
+            guid: "effects.WarpScramble",
+            is_offensive: true,
+            duration_attribute: 73,
+            warp_safe: None,
+        },
+        target_id: Some(ship(target)),
+        started: T0,
+        period: 5_000 * MSEC,
+        repeat: 1000,
+        cycles: 1,
+        stop_at: None,
+    });
+}
+
+#[test]
+fn a_field_takes_the_ships_in_its_radius_by_the_generators_heading() {
+    let mut reg = field_world();
+    let before = field_world();
+    field(&mut reg, FIELD_MODULE).expect("activates");
+    let _ = pushes(&mut reg);
+    crate::modules::tick(&mut reg, T0 + SPOOL);
+    assert_eq!(moved(&reg, &before), vec![BOB, CAROL, DAVE]);
+    for who in [ALICE, BOB, CAROL, DAVE] {
+        let from = position(&before, who);
+        let want = [from[0] + RANGE, from[1], from[2]];
+        let got = position(&reg, who);
+        assert!(close(got, want, 5.0), "{who}: {got:?}");
+    }
+    let v = reg.roster().get(ALICE).expect("in space").motion.velocity;
+    assert!(close(v, [100.0, 0.0, 0.0], 1.0), "velocity kept: {v:?}");
+    let sent = pushes(&mut reg);
+    let lines = text(&sent);
+    assert!(lines.iter().all(|(t, _)| !t.contains("SetBallVelocity")));
+    assert!(lines.iter().any(|(t, _)| t.contains("SetBallPosition")));
+    // Each of the five viewers gets a flash for each of the four ships.
+    assert_eq!(flashes(&sent).len(), 20);
+}
+
+#[test]
+fn a_full_field_takes_the_nearest() {
+    let mut reg = field_world();
+    let before = field_world();
+    jump_with(&mut reg, NARROW_MODULE);
+    assert_eq!(moved(&reg, &before), vec![BOB, CAROL]);
+}
+
+#[test]
+fn a_held_protected_or_immobile_ship_stays_and_so_does_what_is_no_ship() {
+    let before = field_world();
+    let mut reg = field_world();
+    lock_and_scram(&mut reg, BOB);
+    crate::invuln::set_enabled(&mut reg, true);
+    crate::invuln::grant(&mut reg, CAROL, ship(CAROL), T0);
+    retype(&mut reg, DAVE, IMMOBILE);
+    jump_with(&mut reg, FIELD_MODULE);
+    assert!(
+        moved(&reg, &before).is_empty(),
+        "{:?}",
+        moved(&reg, &before)
+    );
+    assert!(position(&reg, ALICE)[0] > RANGE / 2.0, "she went");
+
+    let mut reg = field_world();
+    retype(&mut reg, BOB, NOT_A_SHIP);
+    jump_with(&mut reg, FIELD_MODULE);
+    assert_eq!(moved(&reg, &before), vec![CAROL, DAVE]);
+}
+
+#[test]
+fn a_ship_in_warp_stays() {
+    let before = field_world();
+    let mut reg = field_world();
+    reg.roster_mut().get_mut(BOB).expect("in space").motion.mode = Mode::Warp {
+        goto: [1.0e12, 0.0, 0.0],
+        effect_stamp: crate::space_state::now_seconds() as i32,
+        total_distance: 1.0e12,
+        stop_distance: 0.0,
+        warp_factor: 3_000,
+    };
+    field(&mut reg, FIELD_MODULE).expect("activates");
+    crate::modules::tick(&mut reg, T0 + SPOOL);
+    let bob = position(&reg, BOB);
+    assert!(
+        bob[0] < RANGE / 2.0 || bob[0] > 2.0 * RANGE,
+        "warp goes on: {bob:?}"
+    );
+    assert_eq!(
+        moved(&reg, &before).iter().filter(|&&w| w != BOB).count(),
+        2
+    );
+}
+
+#[test]
+fn a_scrambled_generator_jumps_nobody() {
+    let before = field_world();
+    let mut reg = field_world();
+    field(&mut reg, FIELD_MODULE).expect("activates");
+    let _ = pushes(&mut reg);
+    lock_and_scram(&mut reg, ALICE);
+    crate::modules::tick(&mut reg, T0 + SPOOL);
+    assert!(moved(&reg, &before).is_empty());
+    assert!(close(position(&reg, ALICE), [0.0; 3], 5.0));
+    let sent = text(&pushes(&mut reg));
+    assert!(
+        sent.iter().any(|(t, _)| t.contains("ModuleIsBlocked")),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn only_the_capital_field_takes_capitals_and_only_so_many() {
+    let before = field_world();
+    let mut reg = field_world();
+    retype(&mut reg, BOB, DREAD);
+    retype(&mut reg, CAROL, DREAD);
+    jump_with(&mut reg, FIELD_MODULE);
+    assert_eq!(moved(&reg, &before), vec![DAVE]);
+
+    let mut reg = field_world();
+    retype(&mut reg, BOB, DREAD);
+    retype(&mut reg, CAROL, DREAD);
+    jump_with(&mut reg, CAPITAL_MODULE);
+    assert_eq!(
+        moved(&reg, &before),
+        vec![BOB, DAVE],
+        "one capital, the nearest"
+    );
+}
+
+#[test]
+fn a_spooling_field_blooms_disallows_tethering_and_holds_the_ship() {
+    let mut reg = field_world();
+    let quiet = signature(&reg, ALICE);
+    let tethering = |reg: &Registry| {
+        crate::dogma::sheet(reg, ship(ALICE))
+            .expect("a sheet")
+            .ship(2343)
+    };
+    assert_eq!(tethering(&reg), 0.0);
+    field(&mut reg, FIELD_MODULE).expect("activates");
+    assert_eq!(signature(&reg, ALICE), quiet * (1.0 + BLOOM / 100.0));
+    assert_eq!(tethering(&reg), 1.0);
+    assert!(spooling(&reg, ALICE).is_some());
+    crate::modules::tick(&mut reg, T0 + SPOOL);
+    assert_eq!(signature(&reg, ALICE), quiet);
+    assert_eq!(tethering(&reg), 0.0);
+    assert!(spooling(&reg, ALICE).is_none());
+}
+
+#[test]
+fn a_field_generator_does_not_start_in_high_security() {
+    let mut reg = field_world();
+    let p = reg.roster_mut().leave(ALICE).expect("in space");
+    reg.roster_mut()
+        .arrive(Presence::arriving(ALICE, p.ship_id, HIGH_SYSTEM, p.motion));
+    let e = field(&mut reg, FIELD_MODULE).expect_err("high security");
+    assert_eq!(key(&e), "CantInHighSecSpace");
+}
+
+#[test]
+fn a_moved_rat_takes_its_home_with_it() {
+    let mut reg = field_world();
+    let at = [1_000.0, 1_000.0, 0.0];
+    let rat = crate::npc::spawn(&mut reg, &crate::npc::FIXTURE_RAT, SYSTEM, at).expect("a rat");
+    jump_with(&mut reg, FIELD_MODULE);
+    let now = reg.roster().get(rat).expect("in space").motion.position;
+    assert!(close(now, [at[0] + RANGE, at[1], at[2]], 5.0), "{now:?}");
+    let home = reg
+        .npcs()
+        .get(rat)
+        .expect("alive")
+        .mind
+        .home
+        .expect("a home");
+    assert!(close(home, [at[0] + RANGE, at[1], at[2]], 5.0), "{home:?}");
+}
