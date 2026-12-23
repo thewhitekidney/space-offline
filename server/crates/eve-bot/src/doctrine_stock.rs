@@ -632,12 +632,32 @@ pub fn run_stage(
             .insert(corp, (plan.key.clone(), staging, now));
         out.extend(line);
     }
-    out.extend(fund(conn, hall, me, corp, &plan)?);
+    out.extend(fund(conn, hall, me, corp, &plan, now)?);
     Ok(out)
 }
 
+/// The share of the Master Wallet that may go into doctrine stock now: the
+/// knob, and nothing while the corporation saves for its alliance
+/// ([`corp_ops::OpsState::saving`]).
+fn stock_share(hall: &Hall, corp: i64, now: u64) -> f64 {
+    let st = hall.lock();
+    let saving = st.ops.get(&corp).is_some_and(|o| o.saving(now, st.day));
+    if saving {
+        0.0
+    } else {
+        st.knobs.lead.stock_wallet
+    }
+}
+
 /// **Fund the procurement member** from the Master Wallet (U2's fallback).
-fn fund(conn: &mut Conn, hall: &Hall, me: i64, corp: i64, plan: &StockPlan) -> Result<Vec<String>> {
+fn fund(
+    conn: &mut Conn,
+    hall: &Hall,
+    me: i64,
+    corp: i64,
+    plan: &StockPlan,
+    now: u64,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let (member, float, held) = {
         let st = hall.lock();
@@ -691,7 +711,7 @@ fn fund(conn: &mut Conn, hall: &Hall, me: i64, corp: i64, plan: &StockPlan) -> R
             cost += p * n.units as f64;
         }
     }
-    let share = hall.lock().knobs.lead.stock_wallet;
+    let share = stock_share(hall, corp, now);
     let budget = stock_budget(master, corp_ops::pay_reserve(), share);
     let isk = fund_amount(cost, float, budget);
     if isk > 0.0 {
@@ -966,7 +986,7 @@ pub fn run_procure(
                 master,
                 escrow,
                 corp_ops::pay_reserve(),
-                hall.lock().knobs.lead.stock_wallet,
+                stock_share(hall, corp, now),
             )
         } else {
             float
@@ -1472,6 +1492,22 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].age_s, 60);
         assert_eq!((got[0].victim, got[0].hull, got[0].isk), (5, HULL, 2.5));
+    }
+
+    #[test]
+    fn a_corp_that_saves_for_its_alliance_puts_nothing_in_stock() {
+        let (corp, other, now) = (98_000_001, 98_000_002, 50_000);
+        let hall = Hall::new(1_000);
+        let knob = hall.lock().knobs.lead.stock_wallet;
+        assert!(knob > 0.0);
+        assert_eq!(stock_share(&hall, corp, now), knob);
+        {
+            let mut st = hall.lock();
+            let day = st.day;
+            st.ops.entry(corp).or_default().found_short(now, day);
+        }
+        assert_eq!(stock_share(&hall, corp, now), 0.0);
+        assert_eq!(stock_share(&hall, other, now), knob);
     }
 
     #[test]

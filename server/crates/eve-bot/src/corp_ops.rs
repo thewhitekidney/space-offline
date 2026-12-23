@@ -52,6 +52,12 @@ pub const TAX_DILIGENCE: f64 = 0.02;
 pub const PAY_SHARE: f64 = 0.5;
 /// How often a payout runs, game-days **[A]**.
 pub const PAY_EVERY_DAYS: f64 = 1.0;
+/// The longest a corporation saves for its alliance without paying anybody,
+/// game-days **[A]**. After it pay and doctrine stock go on, and the fee has
+/// to come from what is left. Falsified by corporations that reach the limit
+/// with most of the fee in hand (too short), or by members quitting for pay
+/// before it (too long).
+pub const SAVE_MAX_DAYS: f64 = 10.0;
 /// A payout under this is not made (dust), ISK **[A]**.
 pub const PAY_MIN: f64 = 10_000.0;
 /// A member is active when its last social turn was within this many
@@ -94,15 +100,35 @@ pub struct OpsState {
     /// When the CEO last found the alliance fee short. The corporation pays
     /// its members nothing meanwhile ([`Self::saving`]).
     pub short_at: Option<u64>,
+    /// When this saving began: the first of the unbroken run of short
+    /// findings that `short_at` ends.
+    pub short_since: Option<u64>,
 }
 
 impl OpsState {
-    /// Is the corporation still saving for an alliance: the fee was short
-    /// within the last [`PAY_EVERY_DAYS`]` * 2` game-days of `day` seconds
-    /// (a plan that is dropped stops the saving by itself).
-    pub fn saving(&self, now: u64, day: u64) -> bool {
+    /// The CEO found the alliance fee short.
+    pub fn found_short(&mut self, now: u64, day: u64) {
+        if !self.short_lately(now, day) {
+            self.short_since = Some(now);
+        }
+        self.short_at = Some(now);
+    }
+
+    /// Was the fee short within the last [`PAY_EVERY_DAYS`]` * 2` game-days
+    /// of `day` seconds?
+    fn short_lately(&self, now: u64, day: u64) -> bool {
         self.short_at
             .is_some_and(|t| now.saturating_sub(t) < (2.0 * PAY_EVERY_DAYS * day as f64) as u64)
+    }
+
+    /// Is the corporation still saving for an alliance: the fee was short
+    /// lately (a plan that is dropped stops the saving by itself), and the
+    /// saving is younger than [`SAVE_MAX_DAYS`].
+    pub fn saving(&self, now: u64, day: u64) -> bool {
+        self.short_lately(now, day)
+            && self
+                .short_since
+                .is_some_and(|t| now.saturating_sub(t) < (SAVE_MAX_DAYS * day as f64) as u64)
     }
 }
 
@@ -756,11 +782,33 @@ mod tests {
         let day = 1_000;
         let mut ops = OpsState::default();
         assert!(!ops.saving(5_000, day));
-        ops.short_at = Some(5_000);
+        ops.found_short(5_000, day);
         assert!(ops.saving(5_000, day));
         assert!(ops.saving(5_000 + (PAY_EVERY_DAYS * day as f64) as u64, day));
         // The plan was dropped: nobody asks again, and pay resumes.
         assert!(!ops.saving(5_000 + (3.0 * PAY_EVERY_DAYS * day as f64) as u64, day));
+    }
+
+    #[test]
+    fn a_saving_that_goes_on_too_long_ends_and_a_later_one_starts_afresh() {
+        let day = 1_000;
+        let start = 5_000;
+        let end = start + (SAVE_MAX_DAYS * day as f64) as u64;
+        let step = (PAY_EVERY_DAYS * day as f64) as u64;
+        let mut ops = OpsState::default();
+        let mut now = start;
+        while now < end {
+            ops.found_short(now, day);
+            assert!(ops.saving(now, day), "at {now}");
+            now += step;
+        }
+        // Still short, but the members have waited long enough.
+        ops.found_short(end, day);
+        assert!(!ops.saving(end, day));
+        // The plan was dropped for a while: the next saving is a new one.
+        let later = end + 3 * step;
+        ops.found_short(later, day);
+        assert!(ops.saving(later, day));
     }
 
     #[test]

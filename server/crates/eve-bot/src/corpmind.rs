@@ -3531,10 +3531,14 @@ fn execute(
                     _ => None,
                 })
                 .unwrap_or(0.0);
-            // The two wallets together: what the corporation holds counts.
-            let has = wallet + held;
+            // The two wallets together: what the corporation holds counts,
+            // and the CEO keeps enough to fly the next ship.
+            let has = held + (wallet - society::FOUND_RESERVE).max(0.0);
             if has < ALLIANCE_FEE {
-                hall.lock().ops.entry(corp).or_default().short_at = Some(now);
+                let mut st = hall.lock();
+                let day = st.day;
+                st.ops.entry(corp).or_default().found_short(now, day);
+                drop(st);
                 out.push(format!(
                     "found an alliance: saving, {has:.0} of {ALLIANCE_FEE:.0} ISK"
                 ));
