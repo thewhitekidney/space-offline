@@ -1688,12 +1688,19 @@ def eoci_main(EOCI_NAME):
             text(getattr_safe(job, 'inputLocation')), text(getattr_safe(job, 'outputLocation')),
             len(list(getattr_safe(job, 'locations') or [])))
 
+    def known_level(type_id):
+        """The skill's level as the client knows it; 0 when it has none."""
+        _ok, info = safe(lambda: get_svc('skills').GetSkill(type_id))
+        return first_attr(info, 'activeSkillLevel', 'effectiveSkillLevel', 'trainedSkillLevel') or 0
+
     def stock(job):
         """Skills the client lists, then the materials it lists.  `(mats, why)`."""
         for s in (getattr_safe(job, 'required_skills') or []):
             tid, lvl = getattr_safe(s, 'typeID'), getattr_safe(s, 'level')
             if tid:
                 gm('/giveskill %s %s' % (text(tid), text(lvl or 1)))
+                # The quote uses the client's own skill, which a notification brings.
+                wait_for(lambda: known_level(tid) >= (lvl or 1), timeout_ms=20000, step_ms=250)
         mats = mats_of(job)
         for tid, q in mats:
             grant(tid, max(0, q - (hangar_qty(tid) or 0)))
