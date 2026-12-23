@@ -1074,3 +1074,103 @@ fn a_plain_move_is_left_alone() {
     assert!(plan(&w.reg, &c, Dest::Hangar, A_STUFF, None).is_none());
     assert!(plan(&w.reg, &c, hangar_of(ship(ALICE)), 1, None).is_none());
 }
+
+/// A guest's ship stays the guest's when the carrier changes hands, and the
+/// guest still takes it out the usual way, a launch in space, once the new
+/// owner lets them into the bay.
+#[test]
+fn a_guest_launches_from_a_carrier_that_changed_hands() {
+    let mut w = space();
+    let carrier = ship(ALICE);
+    let guest_hull = 100_660_600;
+    let guest_stuff = 100_660_601;
+    let mut items = w.reg.store().items().to_vec();
+    items.push(make(
+        &w.content, guest_hull, HULL_S, BOB, carrier, FLAG_SMB, 1, true,
+    ));
+    items.push(make(
+        &w.content,
+        guest_stuff,
+        STUFF,
+        BOB,
+        guest_hull,
+        FLAG_CARGO,
+        5,
+        false,
+    ));
+    w.reg.apply_snapshot(crate::store::Snapshot {
+        items,
+        next_item_id: 100_662_000,
+        ..crate::store::Snapshot::default()
+    });
+    let slot = w.item(carrier).slot();
+    let edits = w.reg.store().with_contents(Edit::Move {
+        item_id: carrier,
+        to: Slot::new(CAROL, slot.location_id, slot.flag_id),
+    });
+    w.reg.apply_items(&edits).expect("handed over");
+    assert_eq!(w.item(A_STUFF).owner_id, CAROL);
+    assert_eq!(w.item(guest_hull).owner_id, BOB);
+    assert_eq!(w.item(guest_stuff).owner_id, BOB);
+    // Carol flies it; Bob joins her corporation and she opens the bay to it.
+    let _ = w.reg.roster_mut().leave(ALICE);
+    let _ = w.reg.roster_mut().leave(CAROL);
+    w.reg.character_mut(ALICE).expect("Alice").ship_id = 0;
+    let carol = w.reg.character_mut(CAROL).expect("Carol");
+    carol.ship_id = carrier;
+    carol.ship_type_id = CARRIER;
+    w.reg.roster_mut().arrive(Presence::arriving(
+        CAROL,
+        carrier,
+        SYSTEM,
+        Motion::arrived([1.0e7, 2.0e6, -3.0e6], [0.0; 3]),
+    ));
+    w.reg.character_mut(BOB).expect("Bob").corporation_id = CORP_A;
+    w.set(CAROL, &[(KEY_SMB_CORP, true)]);
+    space::launch(&mut w.reg, Some(BOB), carrier, guest_hull).expect("launched");
+    let out = w.item(guest_hull);
+    assert_eq!((out.owner_id, out.location_id), (BOB, SYSTEM));
+    assert_eq!(w.item(guest_stuff).owner_id, BOB);
+}
+
+/// A courier package put into another pilot's fleet hangar becomes theirs to
+/// hold; the goods inside stay the contract's.
+#[test]
+fn a_package_in_a_fleet_hangar_stays_sealed() {
+    let mut w = space();
+    let package = 100_660_700;
+    let goods = 100_660_701;
+    let escrow = crate::contracts::ESCROW_OWNER;
+    let mut items = w.reg.store().items().to_vec();
+    items.push(Item {
+        item_id: package,
+        type_id: crate::contracts::TYPE_PLASTIC_WRAP,
+        owner_id: BOB,
+        location_id: ship(BOB),
+        flag_id: FLAG_CARGO,
+        quantity: 1,
+        group_id: 649,
+        category_id: 2,
+        singleton: true,
+    });
+    items.push(make(
+        &w.content,
+        goods,
+        STUFF,
+        escrow,
+        package,
+        FLAG_HANGAR,
+        5,
+        false,
+    ));
+    w.reg.apply_snapshot(crate::store::Snapshot {
+        items,
+        next_item_id: 100_662_000,
+        ..crate::store::Snapshot::default()
+    });
+    w.set(ALICE, &[(KEY_FLEET_HANGAR_FLEET, true)]);
+    w.mv(BOB, hangar_of(ship(ALICE)), package, None)
+        .expect("in");
+    assert_eq!(w.item(package).owner_id, ALICE);
+    assert_eq!(w.item(goods).owner_id, escrow);
+}

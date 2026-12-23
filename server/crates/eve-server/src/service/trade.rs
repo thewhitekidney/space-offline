@@ -758,11 +758,12 @@ mod tests {
     /// pilot is told, and a swap that fails leaves it all as it was.
     #[test]
     fn a_trade_carries_what_is_inside() {
-        use crate::item::loaded::{assert_owned, fill};
+        use crate::item::loaded::{assert_owned, fill, guest};
         const TRITANIUM: i64 = 34;
         let mut reg = world();
         let hull = fill(&mut reg, ALICE, ITEM, TRITANIUM);
         let other = fill(&mut reg, BOB, BOBS_ITEM, TRITANIUM);
+        let ferried = guest(&mut reg, CAROL, ITEM, TRITANIUM);
         let c = start(&mut reg);
         sess(&mut reg, ALICE, "Add", &[PyValue::Int(ITEM)]).unwrap();
         sess(&mut reg, BOB, "Add", &[PyValue::Int(BOBS_ITEM)]).unwrap();
@@ -781,6 +782,7 @@ mod tests {
         assert!(reg.trades.is_empty());
         assert_owned(&reg, &hull, BOB);
         assert_owned(&reg, &other, ALICE);
+        assert_owned(&reg, &ferried, CAROL);
         let sent = pushes(&mut reg);
         let told = sent
             .iter()

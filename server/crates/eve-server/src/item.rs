@@ -2186,6 +2186,8 @@ impl std::hash::Hasher for IdHasher {
 pub(crate) type IdMap<V> =
     std::collections::HashMap<i64, V, std::hash::BuildHasherDefault<IdHasher>>;
 
+type IdSet = std::collections::HashSet<i64, std::hash::BuildHasherDefault<IdHasher>>;
+
 /// Positions in `Store::items`: by item id (the first of a duplicated id,
 /// as `find` answers) and by location (ascending, so a walk is in the
 /// store's own order).
@@ -2391,35 +2393,70 @@ impl Store {
             .map(move |&pos| &self.items[pos])
     }
 
-    /// `edit`, and for a whole item that moves, the edits that give what is
-    /// inside it, at any depth, to the new owner, each staying where it sits:
-    /// a ship's modules, charges, rigs, drones and holds, a container's
-    /// contents. Every move that hands an item over goes through this, in one
-    /// plan with the move itself. A split stack holds nothing. A courier
-    /// package is sealed: its goods stay the contract's whoever holds it.
+    /// Everything inside `item_id`, at any depth, that goes where the item
+    /// goes when it changes hands: a ship's modules, charges, rigs, drones
+    /// and holds, a container's contents. Two things inside are not the
+    /// holder's and are left out: the goods in a courier package, which stay
+    /// the contract's, and another pilot's ship in a maintenance bay, with
+    /// all that is inside it ([`Store::is_guest_ship`]).
+    pub fn carried(&self, item_id: i64) -> Vec<&Item> {
+        let mut out = Vec::new();
+        let mut open = vec![item_id];
+        while let Some(id) = open.pop() {
+            let Some(host) = self.get(id) else {
+                continue;
+            };
+            if host.type_id == crate::contracts::TYPE_PLASTIC_WRAP {
+                continue;
+            }
+            for inner in self.contents_of(id) {
+                if !Self::is_guest_ship(host, inner) {
+                    open.push(inner.item_id);
+                    out.push(inner);
+                }
+            }
+        }
+        out
+    }
+
+    /// Is `inner` another pilot's ship in `host`'s maintenance bay? It stays
+    /// its owner's whoever holds `host`.
+    fn is_guest_ship(host: &Item, inner: &Item) -> bool {
+        inner.flag_id == crate::ship_config::FLAG_SMB && inner.owner_id != host.owner_id
+    }
+
+    /// Whether `item_id`, or anything it carries, has another pilot's ship in
+    /// its maintenance bay.
+    pub fn holds_guest_ship(&self, item_id: i64) -> bool {
+        std::iter::once(item_id)
+            .chain(self.carried(item_id).into_iter().map(|i| i.item_id))
+            .any(|id| {
+                self.get(id).is_some_and(|host| {
+                    self.contents_of(id)
+                        .any(|inner| Self::is_guest_ship(host, inner))
+                })
+            })
+    }
+
+    /// `edit`, and for a whole item that moves, the edits that give what it
+    /// [carries](Store::carried) to the new owner, each staying where it sits,
+    /// to be applied in one plan with the move. A split stack holds nothing.
+    /// Corporation hangar moves, an impound release, a trade, a delivery to a
+    /// member, contracts and the ship bays plan their moves through this.
     pub fn with_contents(&self, edit: Edit) -> Vec<Edit> {
         let mut edits = vec![edit];
         let Edit::Move { item_id, to } = edits[0] else {
             return edits;
         };
-        let mut open = vec![item_id];
-        while let Some(id) = open.pop() {
-            if self
-                .get(id)
-                .is_some_and(|i| i.type_id == crate::contracts::TYPE_PLASTIC_WRAP)
-            {
-                continue;
-            }
-            for inner in self.contents_of(id) {
-                open.push(inner.item_id);
-                if inner.owner_id != to.owner_id {
-                    edits.push(Edit::Move {
-                        item_id: inner.item_id,
-                        to: Slot::new(to.owner_id, inner.location_id, inner.flag_id),
-                    });
-                }
-            }
-        }
+        edits.extend(
+            self.carried(item_id)
+                .into_iter()
+                .filter(|inner| inner.owner_id != to.owner_id)
+                .map(|inner| Edit::Move {
+                    item_id: inner.item_id,
+                    to: Slot::new(to.owner_id, inner.location_id, inner.flag_id),
+                }),
+        );
         edits
     }
 
@@ -2564,21 +2601,19 @@ impl Store {
             },
         }
 
-        // A free function over the slice rather than a closure over `self`:
+        // A free function over the id map rather than a closure over `self`:
         // a closure would hold a borrow of `self` that phase two needs
         // mutably, and the resulting error points at the loop rather than at
         // the closure that caused it.
-        fn index_of(items: &[Item], id: i64) -> Result<usize, EditError> {
-            items
-                .iter()
-                .position(|i| i.item_id == id)
-                .ok_or(EditError::NoSuchItem(id))
+        fn index_of(by_id: &IdMap<usize>, id: i64) -> Result<usize, EditError> {
+            by_id.get(&id).copied().ok_or(EditError::NoSuchItem(id))
         }
 
         // One edit per item, and `Split` counts against its source. Collected
         // as we resolve so the conflict is reported with the id rather than
         // "something overlapped".
-        let mut touched: Vec<i64> = Vec::with_capacity(edits.len());
+        let mut touched = IdSet::default();
+        touched.reserve(edits.len());
         // **The one shared claim, and "Stack All" is why.**
         //
         // Stacking a hangar with three stacks of EMP S is two merges into one
@@ -2595,35 +2630,33 @@ impl Store {
         // source, moved, split, consumed, destroyed or repackaged in the same
         // plan, because `claim` refuses an id already held as a target and
         // `claim_merge_target` refuses one already held exclusively.
-        let mut merge_targets: Vec<i64> = Vec::new();
-        fn claim(id: i64, touched: &mut Vec<i64>, merge_targets: &[i64]) -> Result<(), EditError> {
-            if touched.contains(&id) || merge_targets.contains(&id) {
+        let mut merge_targets = IdSet::default();
+        fn claim(id: i64, touched: &mut IdSet, merge_targets: &IdSet) -> Result<(), EditError> {
+            if merge_targets.contains(&id) || !touched.insert(id) {
                 return Err(EditError::Conflict(id));
             }
-            touched.push(id);
             Ok(())
         }
         fn claim_merge_target(
             id: i64,
-            touched: &[i64],
-            merge_targets: &mut Vec<i64>,
+            touched: &IdSet,
+            merge_targets: &mut IdSet,
         ) -> Result<(), EditError> {
             if touched.contains(&id) {
                 return Err(EditError::Conflict(id));
             }
-            if !merge_targets.contains(&id) {
-                merge_targets.push(id);
-            }
+            merge_targets.insert(id);
             Ok(())
         }
 
         let mut plan: Vec<Resolved> = Vec::with_capacity(edits.len());
+        let by_id = &self.ix().by_id;
         for edit in edits {
             match *edit {
                 Edit::Move { item_id, to } => {
                     claim(item_id, &mut touched, &merge_targets)?;
                     plan.push(Resolved::Move {
-                        idx: index_of(&self.items, item_id)?,
+                        idx: index_of(by_id, item_id)?,
                         to,
                     });
                 }
@@ -2633,7 +2666,7 @@ impl Store {
                     to,
                 } => {
                     claim(item_id, &mut touched, &merge_targets)?;
-                    let idx = index_of(&self.items, item_id)?;
+                    let idx = index_of(by_id, item_id)?;
                     let have = self.items[idx].quantity;
                     if quantity <= 0 || quantity > have {
                         return Err(EditError::BadQuantity {
@@ -2669,8 +2702,8 @@ impl Store {
                     }
                     claim(from, &mut touched, &merge_targets)?;
                     claim_merge_target(into, &touched, &mut merge_targets)?;
-                    let fi = index_of(&self.items, from)?;
-                    let ii = index_of(&self.items, into)?;
+                    let fi = index_of(by_id, from)?;
+                    let ii = index_of(by_id, into)?;
                     let (a, b) = (&self.items[fi], &self.items[ii]);
                     let why = if a.type_id != b.type_id {
                         Some("different types")
@@ -2692,7 +2725,7 @@ impl Store {
                 }
                 Edit::Consume { item_id, quantity } => {
                     claim(item_id, &mut touched, &merge_targets)?;
-                    let idx = index_of(&self.items, item_id)?;
+                    let idx = index_of(by_id, item_id)?;
                     let have = self.items[idx].quantity;
                     if quantity <= 0 || quantity > have {
                         return Err(EditError::BadQuantity {
@@ -2709,7 +2742,7 @@ impl Store {
                 }
                 Edit::Grow { item_id, quantity } => {
                     claim(item_id, &mut touched, &merge_targets)?;
-                    let idx = index_of(&self.items, item_id)?;
+                    let idx = index_of(by_id, item_id)?;
                     let it = &self.items[idx];
                     if it.singleton {
                         return Err(EditError::NotMergeable {
@@ -2730,7 +2763,7 @@ impl Store {
                 Edit::Destroy { item_id } => {
                     claim(item_id, &mut touched, &merge_targets)?;
                     plan.push(Resolved::Destroy {
-                        idx: index_of(&self.items, item_id)?,
+                        idx: index_of(by_id, item_id)?,
                     });
                 }
                 Edit::Create {
@@ -2780,7 +2813,7 @@ impl Store {
                 }
                 Edit::Repackage { item_id } => {
                     claim(item_id, &mut touched, &merge_targets)?;
-                    let idx = index_of(&self.items, item_id)?;
+                    let idx = index_of(by_id, item_id)?;
                     let it = &self.items[idx];
                     // `CheckCanRepackage` in order, minus the two tests that
                     // need state we do not have: `IsNPC(ownerID)` --
@@ -2817,7 +2850,7 @@ impl Store {
                 }
                 Edit::Assemble { item_id, to } => {
                     claim(item_id, &mut touched, &merge_targets)?;
-                    let idx = index_of(&self.items, item_id)?;
+                    let idx = index_of(by_id, item_id)?;
                     let it = &self.items[idx];
                     if it.singleton {
                         return Err(EditError::NotAssemblable {
@@ -3544,6 +3577,37 @@ mod tests {
         reg.apply_items(&edits).expect("moved");
         assert_eq!(reg.item(package).expect("package").owner_id, 1_003);
         loaded::assert_owned(&reg, &goods, 1_002);
+    }
+
+    #[test]
+    fn a_hull_of_two_thousand_stacks_changes_hands_whole() {
+        let mut reg = crate::testkit::registry_with(|_| {});
+        let create = |location, flag| Edit::Create {
+            type_id: 34,
+            quantity: 3,
+            to: Slot::new(1_001, location, flag),
+        };
+        let hull = reg.apply_items(&[create(5_000, 4)]).expect("hull")[0].item_id();
+        let plan: Vec<Edit> = (0..2_000).map(|_| create(hull, 5)).collect();
+        reg.apply_items(&plan).expect("filled");
+        let was: Vec<Item> = reg.store().contents_of(hull).cloned().collect();
+        let count = reg.store().items().len();
+        let edits = reg.store().with_contents(Edit::Move {
+            item_id: hull,
+            to: Slot::new(1_002, 6_000, 4),
+        });
+        assert_eq!(edits.len(), 2_001);
+        // A plan naming one of them twice is refused whole.
+        let mut twice = edits.clone();
+        twice.push(edits[1_000].clone());
+        assert_eq!(
+            reg.apply_items(&twice),
+            Err(EditError::Conflict(was[999].item_id))
+        );
+        loaded::assert_owned(&reg, &was, 1_001);
+        reg.apply_items(&edits).expect("moved");
+        loaded::assert_owned(&reg, &was, 1_002);
+        assert_eq!(reg.store().items().len(), count);
     }
 
     #[test]
@@ -4770,6 +4834,25 @@ pub(crate) mod loaded {
         let outer = put(ship, 5);
         let inner = put(outer, 0);
         ids.extend([outer, inner, put(inner, 0)]);
+        ids.into_iter()
+            .map(|id| reg.item(id).expect("made").clone())
+            .collect()
+    }
+
+    /// Put another pilot's ship in `hull`'s maintenance bay, with cargo of its
+    /// own. Answers the ship and the cargo.
+    pub(crate) fn guest(reg: &mut Registry, owner: i64, hull: i64, type_id: i64) -> Vec<Item> {
+        let mut put = |location: i64, flag: i64| {
+            reg.apply_items(&[Edit::Create {
+                type_id,
+                quantity: 3,
+                to: Slot::new(owner, location, flag),
+            }])
+            .expect("made")[0]
+                .item_id()
+        };
+        let ship = put(hull, crate::ship_config::FLAG_SMB);
+        let ids = [ship, put(ship, 5)];
         ids.into_iter()
             .map(|id| reg.item(id).expect("made").clone())
             .collect()

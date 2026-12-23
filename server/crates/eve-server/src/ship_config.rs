@@ -643,7 +643,7 @@ fn plan_inner(
             to
         }
     };
-    let mut edits = vec![match part {
+    let first = match part {
         Some(quantity) => Edit::Split {
             item_id: item.item_id,
             quantity,
@@ -653,21 +653,13 @@ fn plan_inner(
             item_id: item.item_id,
             to,
         },
-    }];
+    };
     // A container's contents change hands with it (one way).
-    if part.is_none() && to.owner_id != item.owner_id {
-        let mut open = vec![item.item_id];
-        while let Some(container) = open.pop() {
-            for i in w.store().contents_of(container) {
-                edits.push(Edit::Move {
-                    item_id: i.item_id,
-                    to: Slot::new(to.owner_id, i.location_id, i.flag_id),
-                });
-                open.push(i.item_id);
-            }
-        }
-    }
-    Ok(edits)
+    Ok(if to.owner_id != item.owner_id {
+        w.store().with_contents(first)
+    } else {
+        vec![first]
+    })
 }
 
 /// Plan and apply a bay move for `actor`; `None` when the move touches no

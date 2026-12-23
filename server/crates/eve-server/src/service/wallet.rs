@@ -1576,6 +1576,11 @@ fn create_contract(
         if item.slot() != hangar || qty < 1 || qty > item.quantity || seen.contains(&item_id) {
             return Err(con_error("ConCannotTradeItemSanity", vec![]));
         }
+        // Another pilot's ship in a maintenance bay is not the issuer's to
+        // sell, and would be out of its owner's reach in escrow.
+        if reg.store().holds_guest_ship(item_id) {
+            return Err(con_error("ConCannotTradeItemSanity", vec![]));
+        }
         seen.push(item_id);
         // `Store::used_volume`'s sum, taken before anything moves so a
         // refusal moves nothing.
@@ -1628,7 +1633,8 @@ fn create_contract(
             parent_id: 0,
             flag_id: 0,
         });
-        for inner in contents(reg.store(), item.item_id) {
+        // What is sold with it: not a sealed package's goods.
+        for inner in reg.store().carried(item.item_id) {
             lines.push(con::Line {
                 item_id: Some(inner.item_id),
                 type_id: inner.type_id,
@@ -2923,6 +2929,46 @@ mod tests {
             .is_err()
         );
         assert!(reg.contracts.all().is_empty());
+    }
+
+    #[test]
+    fn a_ship_with_a_guests_ship_aboard_is_not_contracted() {
+        use crate::item::loaded::{assert_owned, fill, guest};
+        let mut reg = world();
+        let ship = make(&mut reg, RIFTER, 1, hangar(ALICE));
+        let inside = fill(&mut reg, ALICE, ship, TRITANIUM);
+        let ferried = guest(&mut reg, CAROL, ship, TRITANIUM);
+        let d = draft(0, &[(ship, 1)], &[], 1.0, 0.0);
+        proxy(&mut reg, ALICE, "CreateContract", &[d], &[]).unwrap_err();
+        assert!(reg.contracts.all().is_empty());
+        assert_eq!(reg.store().get(ship).map(|i| i.slot()), Some(hangar(ALICE)));
+        assert_owned(&reg, &inside, ALICE);
+        assert_owned(&reg, &ferried, CAROL);
+    }
+
+    #[test]
+    fn a_contract_does_not_list_the_goods_in_a_package_aboard() {
+        let mut reg = world();
+        let ship = make(&mut reg, RIFTER, 1, hangar(ALICE));
+        let slot = |owner, location| crate::item::Slot::new(owner, location, 5);
+        let package = make(&mut reg, con::TYPE_PLASTIC_WRAP, 1, slot(ALICE, ship));
+        let goods = make(&mut reg, TRITANIUM, 9, slot(con::ESCROW_OWNER, package));
+        let id = create(&mut reg, ALICE, draft(0, &[(ship, 1)], &[], 1.0, 0.0));
+        let listed: Vec<i64> = reg
+            .contracts
+            .get(id)
+            .expect("the contract")
+            .lines
+            .iter()
+            .filter_map(|l| l.item_id)
+            .collect();
+        assert_eq!(listed, vec![ship, package]);
+        accept(&mut reg, BOB, id).expect("bought");
+        assert_eq!(reg.store().get(package).map(|i| i.owner_id), Some(BOB));
+        assert_eq!(
+            reg.store().get(goods).map(|i| i.owner_id),
+            Some(con::ESCROW_OWNER)
+        );
     }
 
     /// My Contracts: the envelope's `contracts` is a list and `items` a dict
