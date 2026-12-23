@@ -40,6 +40,15 @@
 //! needs an online Standup Cloning Center and a structure with no online
 //! module goes to low power ([`has_online_module`], `structure_space::env_for`).
 //!
+//! # Rigs
+//!
+//! A structure rig (category 66 with the rig-slot effect) is fitted by the
+//! same `Add` at flag 92..=94 (or the autofit), under the same right as a
+//! service module, held to the hull's rig size (1547), rig slots (1137) and
+//! calibration (1132). It has no online state. Removing one (the client's
+//! `DestroyFitting` [V] `fittingSlotController`) destroys it: a rig never
+//! goes back to a hangar.
+//!
 //! # What is not here
 //!
 //! The quantum core is #42 part a's ([`crate::structure_bays`]). The fuel is
@@ -275,6 +284,38 @@ fn row_key(structure: i64, module: i64) -> Vec<String> {
 /// Whether `slot` is one of a structure's service slot flags.
 pub fn is_slot(flag: i64) -> bool {
     (FIRST_SLOT..=LAST_SLOT).contains(&flag)
+}
+
+/// The rigs fitted to `s`: the corporation's singletons at its rig slots, in
+/// slot order.
+pub fn rigs<'a>(reg: &'a Registry, s: &Structure) -> Vec<&'a Item> {
+    let mut out: Vec<&Item> = reg
+        .store()
+        .contents_of(s.id)
+        .filter(|i| {
+            crate::structure_bays::RIG_SLOTS.contains(&i.flag_id)
+                && i.owner_id == s.owner_corp
+                && i.singleton
+        })
+        .collect();
+    out.sort_by_key(|i| (i.flag_id, i.item_id));
+    out
+}
+
+/// Whether `type_id` is a structure rig: a structure module with the rig-slot
+/// effect.
+fn is_rig_type(reg: &Registry, category_id: i64, type_id: i64) -> bool {
+    category_id == CATEGORY_STRUCTURE_MODULE
+        && crate::typedata::installed_in(reg.content())
+            .table()
+            .get(type_id)
+            .is_some_and(|t| t.has_effect(crate::rigs::EFFECT_RIG_SLOT))
+}
+
+/// Whether `item_id` is a structure rig.
+pub fn is_structure_rig(reg: &Registry, item_id: i64) -> bool {
+    reg.item(item_id)
+        .is_some_and(|i| is_rig_type(reg, i.category_id, i.type_id))
 }
 
 /// One module fitted to a structure.
@@ -590,27 +631,30 @@ fn place(
     s: &Structure,
     module: &Item,
     flag: i64,
-) -> Result<i64, crate::fitting::Refusal> {
+) -> Result<i64, crate::rigs::RigRefusal> {
     use crate::fitting::Refusal;
     let wrong = Refusal::WrongKind {
         type_id: module.type_id,
         ship_type_id: s.type_id,
     };
     let content = reg.content();
+    if is_rig_type(reg, module.category_id, module.type_id) {
+        return place_rig(reg, s, module, flag);
+    }
     let service_module = module.category_id == CATEGORY_STRUCTURE_MODULE
         && crate::typedata::installed_in(content)
             .table()
             .get(module.type_id)
             .is_some_and(|t| t.has_effect(EFFECT_SERVICE_SLOT));
     if !service_module {
-        return Err(wrong);
+        return Err(wrong.into());
     }
     if !crate::fitting::hull_allows(
         |a| crate::typedata::own_attribute_in(content, module.type_id, a),
         hull_group(reg, s.type_id),
         s.type_id,
     ) {
-        return Err(wrong);
+        return Err(wrong.into());
     }
     let slots = crate::typedata::own_attribute_in(content, s.type_id, ATTR_SERVICE_SLOTS)
         .map_or(0, |v| v as i64);
@@ -625,11 +669,11 @@ fn place(
             .find(|f| free(*f))
             .ok_or(Refusal::NoSlot)?
     } else if !is_slot(flag) {
-        return Err(wrong);
+        return Err(wrong.into());
     } else if flag - FIRST_SLOT >= slots {
-        return Err(Refusal::NoSlot);
+        return Err(Refusal::NoSlot.into());
     } else if !free(flag) {
-        return Err(Refusal::Occupied);
+        return Err(Refusal::Occupied.into());
     } else {
         flag
     };
@@ -637,6 +681,74 @@ fn place(
         crate::typedata::attribute_in(content, module.type_id, a)
     })?;
     Ok(flag)
+}
+
+/// [`place`] for a rig: the hull's `canFitShipGroup`/`Type`, the rig size,
+/// the caps, the calibration and the slot, in the ship rig's order.
+fn place_rig(
+    reg: &Registry,
+    s: &Structure,
+    module: &Item,
+    flag: i64,
+) -> Result<i64, crate::rigs::RigRefusal> {
+    use crate::fitting::Refusal;
+    use crate::rigs::{ATTR_CALIBRATION, ATTR_RIG_SIZE, ATTR_UPGRADE_COST, RigRefusal};
+    let content = reg.content();
+    let wrong = Refusal::WrongKind {
+        type_id: module.type_id,
+        ship_type_id: s.type_id,
+    };
+    let own = |t: i64, a: i64| crate::typedata::own_attribute_in(content, t, a);
+    if !crate::fitting::hull_allows(
+        |a| own(module.type_id, a),
+        hull_group(reg, s.type_id),
+        s.type_id,
+    ) {
+        return Err(wrong.into());
+    }
+    let hull = |a: i64| own(s.type_id, a).unwrap_or(0.0);
+    let slots = hull(crate::typedata::attr::RIG_SLOTS) as i64;
+    if slots <= 0 {
+        return Err(Refusal::NoSlot.into());
+    }
+    let rig_size = own(module.type_id, ATTR_RIG_SIZE).unwrap_or(0.0).round() as i64;
+    let ship_rig_size = hull(ATTR_RIG_SIZE).round() as i64;
+    if rig_size != ship_rig_size {
+        return Err(RigRefusal::WrongSize {
+            type_id: module.type_id,
+            rig_size,
+            ship_rig_size,
+        });
+    }
+    let others: Vec<&Item> = reg
+        .store()
+        .contents_of(s.id)
+        .filter(|i| {
+            crate::structure_bays::RIG_SLOTS.contains(&i.flag_id) && i.item_id != module.item_id
+        })
+        .collect();
+    crate::fitting::check_caps(module, s.type_id, &others, |a| own(module.type_id, a))?;
+    let cost = |t: i64| own(t, ATTR_UPGRADE_COST).unwrap_or(0.0);
+    let used: f64 = others.iter().map(|i| cost(i.type_id)).sum();
+    if used + cost(module.type_id) > hull(ATTR_CALIBRATION) {
+        return Err(RigRefusal::Calibration {
+            type_id: module.type_id,
+        });
+    }
+    let first = *crate::structure_bays::RIG_SLOTS.start();
+    let last = (first + slots - 1).min(*crate::structure_bays::RIG_SLOTS.end());
+    let free = |f: i64| !others.iter().any(|i| i.flag_id == f);
+    if flag == crate::fitting::FLAG_AUTOFIT {
+        Ok((first..=last).find(|f| free(*f)).ok_or(Refusal::NoSlot)?)
+    } else if !crate::structure_bays::RIG_SLOTS.contains(&flag) {
+        Err(wrong.into())
+    } else if flag > last {
+        Err(Refusal::NoSlot.into())
+    } else if !free(flag) {
+        Err(Refusal::Occupied.into())
+    } else {
+        Ok(flag)
+    }
 }
 
 /// Fit item `item_id` into slot `flag` of structure `sid` (0 for the first
@@ -935,6 +1047,24 @@ pub fn unfit(
     Ok(())
 }
 
+/// Remove the rig `rig_id` from `sid`, which destroys it: the controls, the
+/// role, fitted here.
+pub fn remove_rig(
+    reg: &mut Registry,
+    actor: i64,
+    sid: i64,
+    rig_id: i64,
+) -> Result<(), ServiceError> {
+    let s = authorise(reg, actor, sid)?;
+    if !rigs(reg, &s).iter().any(|i| i.item_id == rig_id) {
+        return Err(notify("That rig is not fitted to this structure."));
+    }
+    reg.apply_items(&[Edit::Destroy { item_id: rig_id }])
+        .map_err(|e| notify(&format!("The rig could not be removed ({e:?}).")))?;
+    on_services_changed(reg, sid);
+    Ok(())
+}
+
 /// A service of the structure changed (a module fitted, onlined, offlined,
 /// unfitted, or a `/world` switch flipped): `OnStructureServiceChanged(structureID)`
 /// to the pilots docked in it **[V]** (`structureServices.pyc:43`, one
@@ -1002,6 +1132,10 @@ fn module_row(reg: &Registry, s: &Structure, f: &Fitted, pilot: i64) -> Option<P
         .iter()
         .map(|(id, v)| (PyValue::Real(*v), PyValue::Int(*id)))
         .collect();
+    // A rig has no online state.
+    if !is_slot(f.flag_id) {
+        return Some(info_row(reg, item, attributes, Vec::new()));
+    }
     attributes.push((
         PyValue::Real(if f.online { 1.0 } else { 0.0 }),
         PyValue::Int(crate::modules::ATTR_IS_ONLINE),
@@ -1024,14 +1158,35 @@ fn module_row(reg: &Registry, s: &Structure, f: &Fitted, pilot: i64) -> Option<P
             PyValue::Int(crate::modules::EFFECT_ONLINE),
         ));
     }
-    Some(crate::pyutil::keyval(vec![
-        ("itemID", PyValue::Int(f.item_id)),
+    Some(info_row(reg, item, attributes, active))
+}
+
+fn info_row(
+    reg: &Registry,
+    item: &Item,
+    attributes: Vec<(PyValue, PyValue)>,
+    active: Vec<(PyValue, PyValue)>,
+) -> PyValue {
+    crate::pyutil::keyval(vec![
+        ("itemID", PyValue::Int(item.item_id)),
         ("invItem", reg.item_row_value(item)),
         ("attributes", PyValue::Dict(attributes)),
         ("activeEffects", PyValue::Dict(active)),
         ("time", PyValue::None),
         ("wallclockTime", PyValue::None),
-    ]))
+    ])
+}
+
+/// The fitted modules and rigs of `s`.
+fn modules_and_rigs(reg: &Registry, s: &Structure) -> Vec<Fitted> {
+    let mut out = fitted(reg, s);
+    out.extend(rigs(reg, s).iter().map(|i| Fitted {
+        item_id: i.item_id,
+        type_id: i.type_id,
+        flag_id: i.flag_id,
+        online: false,
+    }));
+    out
 }
 
 /// The fitted modules of `sid` as `shipInfo` entries `(row, key)` for the
@@ -1041,7 +1196,7 @@ pub fn info_entries(reg: &Registry, sid: i64) -> Vec<(PyValue, PyValue)> {
         return Vec::new();
     };
     let pilot = crate::structure_dock::control::pilot_of(reg, sid).unwrap_or(0);
-    fitted(reg, &s)
+    modules_and_rigs(reg, &s)
         .iter()
         .filter_map(|f| module_row(reg, &s, f, pilot).map(|row| (row, PyValue::Int(f.item_id))))
         .collect()
@@ -1052,7 +1207,9 @@ pub fn info_entries(reg: &Registry, sid: i64) -> Vec<(PyValue, PyValue)> {
 pub fn item_info(reg: &Registry, actor: i64, item_id: i64) -> Option<PyValue> {
     let sid = crate::structure_dock::control::controlling(reg, actor)?;
     let s = structure::get(reg.deltas(), sid)?;
-    let f = fitted(reg, &s).into_iter().find(|f| f.item_id == item_id)?;
+    let f = modules_and_rigs(reg, &s)
+        .into_iter()
+        .find(|f| f.item_id == item_id)?;
     module_row(reg, &s, &f, actor)
 }
 
@@ -1136,6 +1293,9 @@ pub fn gm_fit_with(
         return "nothing was created".to_owned();
     };
     on_services_changed(reg, sid);
+    if !is_slot(flag) {
+        return format!("fitted rig {id} in slot {flag}");
+    }
     match change_online(table, reg, &s, id, true, now) {
         Ok(_) => format!("fitted {id} in slot {flag}, online"),
         Err(e) => format!(

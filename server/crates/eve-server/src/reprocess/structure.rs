@@ -118,14 +118,8 @@ pub fn facility(reg: &Registry, actor: i64) -> Result<Facility, StructureRefusal
             .ok_or(GONE)
     };
 
-    let rigs: Vec<&TypeRow> = reg
-        .store()
-        .contents_of(sid)
-        .filter(|i| {
-            crate::structure_bays::RIG_SLOTS.contains(&i.flag_id)
-                && i.owner_id == s.owner_corp
-                && i.singleton
-        })
+    let rigs: Vec<&TypeRow> = crate::structure_services::rigs(reg, &s)
+        .into_iter()
         .filter_map(|i| types.get(i.type_id))
         .collect();
     let security = security_attribute(reg, &s);

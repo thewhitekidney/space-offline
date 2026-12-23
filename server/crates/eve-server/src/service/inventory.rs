@@ -350,7 +350,9 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
             "Add" => crate::fitstate::around(reg, req.actor, |reg| add(reg, req)),
             // X-RIG: the fitting window's confirmed rig unfit (`RigUnFittingInfo`).
             "DestroyFitting" => crate::fitstate::around(reg, req.actor, |reg| {
-                crate::rigs::destroy_fitting(reg, req.actor, Args::new(req).int(0))
+                let item = Args::new(req).int(0);
+                structure_rig_removal(reg, req.actor, item)
+                    .unwrap_or_else(|| crate::rigs::destroy_fitting(reg, req.actor, item))
             }),
             // "Fit to Active Ship" over a selection: `MultiAdd([ids], src,
             // flag=0)` (`fittingUtil.py:171`) [V].
@@ -2649,8 +2651,10 @@ fn structure_module_call(
     let now = crate::pyutil::filetime_now();
     let fits = |reg: &Registry, id: i64| {
         crate::structure_services::is_slot(flag)
+            || crate::structure_bays::RIG_SLOTS.contains(&flag)
             || (flag == crate::fitting::FLAG_AUTOFIT
-                && crate::structure_services::is_service_module(reg, id))
+                && (crate::structure_services::is_service_module(reg, id)
+                    || crate::structure_services::is_structure_rig(reg, id)))
     };
     let unfits = |reg: &Registry, id: i64| {
         flag == crate::model::FLAG_HANGAR
@@ -2684,6 +2688,21 @@ fn structure_module_call(
         Some(e) if done == 0 || fits(reg, first_id) => Err(e),
         _ => Ok(PyValue::None),
     })
+}
+
+/// `DestroyFitting` from the pilot at a structure's controls, naming an item
+/// in that structure's rig slots. `None` for every other call.
+fn structure_rig_removal(
+    reg: &mut Registry,
+    actor: Option<i64>,
+    item: Option<i64>,
+) -> Option<Result<PyValue, ServiceError>> {
+    let (actor, item) = (actor?, item?);
+    let sid = crate::structure_dock::control::controlling(reg, actor)?;
+    reg.item(item).filter(|i| {
+        i.location_id == sid && crate::structure_bays::RIG_SLOTS.contains(&i.flag_id)
+    })?;
+    Some(crate::structure_services::remove_rig(reg, actor, sid, item).map(|()| PyValue::None))
 }
 
 mod board_eject;

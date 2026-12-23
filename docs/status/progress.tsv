@@ -160,6 +160,7 @@ Industry and mining	Ancient salvage	client-proved	fci_t3_salvage W10
 Industry and mining	Motherlode announced to the pilot	client-proved	fci_motherlode W10			
 Industry and mining	Installing an industry job	client-proved	fci_industry_job W10			Red in wave 8
 Industry and mining	Structure hull industry bonuses	built-unproved	industry/modifier-sources.tsv and industry/target-filters.tsv are two optional bundle files (content_econ.py; absent from a bundle until the coordinator regenerates it, and the server loads without them): the hull's time, material and cost multipliers are read from the type's attributes and sent as HULL 5-tuples; structure_industry::hull_terms; no rig modifiers yet (#59)	#57	3.4	
+Industry and mining	Structure rig fitting	built-unproved	at the controls of a structure a rig is fitted to a rig slot under the right a service module needs, held to the hull's rig size, rig slots and calibration; DestroyFitting destroys it, and it never returns to a hangar; structure_services/tests/rigs.rs; no client scenario yet	#59	3.4	
 Industry and mining	A planetary colony	client-proved	fci_pi_colony W10			
 Industry and mining	Invention	client-proved	fci_invention 2026-11-04 (40 checks, 8 runs at 60x: the job carries the requested runs, T2 copies with the quoted ME, TE and runs, the source copy used up, a second CompleteJob refused); unit tests	#25		
 Industry and mining	Reactions	client-proved	fci_reactions 11-03			

@@ -210,7 +210,9 @@ pub fn bay_rows(
 ) -> Option<Vec<PyValue>> {
     let actor = actor?;
     let id = resolve_container(reg, actor, container?);
-    if flag.is_some_and(|f| !is_bay_flag(f)) || controlling(reg, actor) != Some(id) {
+    if flag.is_some_and(|f| !is_bay_flag(f) && !crate::structure_bays::RIG_SLOTS.contains(&f))
+        || controlling(reg, actor) != Some(id)
+    {
         return None;
     }
     // The setting is rechecked: a profile may have changed since he sat down.
@@ -227,7 +229,12 @@ pub fn bay_rows(
     rows.extend(
         reg.store()
             .contents_of(id)
-            .filter(|i| i.owner_id == s.owner_corp && is_bay_flag(i.flag_id))
+            // The rig slots too: the client loads them at a fitting flag.
+            .filter(|i| {
+                i.owner_id == s.owner_corp
+                    && (is_bay_flag(i.flag_id)
+                        || crate::structure_bays::RIG_SLOTS.contains(&i.flag_id))
+            })
             .filter(|i| flag.is_none_or(|f| f == i.flag_id))
             .map(|i| reg.item_row_value(i)),
     );

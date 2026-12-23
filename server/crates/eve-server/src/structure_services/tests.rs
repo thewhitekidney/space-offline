@@ -1171,3 +1171,5 @@ fn an_unanchor_or_destroy_delivers_a_fitted_module_at_the_hangar_flag() {
     assert_eq!(i.flag_id, crate::model::FLAG_HANGAR);
     assert!(reg.deltas().of(KIND).is_empty(), "and its row went");
 }
+
+mod rigs;
