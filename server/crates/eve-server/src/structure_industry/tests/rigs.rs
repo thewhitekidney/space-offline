@@ -7,6 +7,10 @@ use crate::reprocess::structure_attrs as at;
 const RIG: i64 = 9_506_001;
 /// A rig whose filter names a group the fixture's product is not in.
 const RIG_ELSEWHERE: i64 = 9_506_002;
+/// A rig that names the attribute the hull has its own material bonus in.
+const RIG_ON_HULL: i64 = 9_506_003;
+const EFFECT_ON_HULL: i64 = 9_507_004;
+const RIG_SIZE: f64 = 2.0;
 const EFFECT_MATERIAL: i64 = 9_507_001;
 const EFFECT_SECURITY: i64 = 9_507_002;
 const EFFECT_ELSEWHERE: i64 = 9_507_003;
@@ -35,6 +39,7 @@ pub(super) fn rows() -> String {
             &[ATTR_STR_MATERIAL, ATTR_STR_TIME, ATTR_STR_COST][..],
         ),
         (EFFECT_ELSEWHERE, &[ATTR_STR_ELSEWHERE][..]),
+        (EFFECT_ON_HULL, &[ATTR_MATERIAL][..]),
     ] {
         out.push_str(&format!(
             "effect\t{effect}\t0\t0\t0\t0\t0\t0\t0\tinvented{effect}\t\n"
@@ -57,14 +62,19 @@ pub(super) fn rows() -> String {
     ] {
         out.push_str(&format!("attribute\t{attr}\t1.0\tinvented{attr}\n"));
     }
-    for (rig, effect) in [(RIG, EFFECT_MATERIAL), (RIG_ELSEWHERE, EFFECT_ELSEWHERE)] {
+    for (rig, effect) in [
+        (RIG, EFFECT_MATERIAL),
+        (RIG_ELSEWHERE, EFFECT_ELSEWHERE),
+        (RIG_ON_HULL, EFFECT_ON_HULL),
+    ] {
         out.push_str(&format!(
-            "type\t{rig}\t{GROUP_MODULE}\t{}\t1\t1\t5.0\t0.0\t0.0\t1.0\t0\t{},{effect},{EFFECT_SECURITY}\t{ATTR_BONUS}={PERCENT:.1};{}={HIGH:.1};{}={NULL:.1};{}={NULL:.1};{ATTR_SECURITY_MODIFIER}=1.0\tInvented Rig {rig}\n",
+            "type\t{rig}\t{GROUP_MODULE}\t{}\t1\t1\t5.0\t0.0\t0.0\t1.0\t0\t{},{effect},{EFFECT_SECURITY}\t{ATTR_BONUS}={PERCENT:.1};{}={HIGH:.1};{}={NULL:.1};{}={NULL:.1};{ATTR_SECURITY_MODIFIER}=1.0;{}={RIG_SIZE:.1}\tInvented Rig {rig}\n",
             ss::CATEGORY_STRUCTURE_MODULE,
             crate::rigs::EFFECT_RIG_SLOT,
             at::HI_SEC_MODIFIER,
             at::LOW_SEC_MODIFIER,
             at::NULL_SEC_MODIFIER,
+            crate::rigs::ATTR_RIG_SIZE,
         ));
     }
     out
@@ -90,6 +100,15 @@ pub(super) fn sources(table: &mut industry::Table) {
             industry::ModKind::Material,
             ATTR_STR_ELSEWHERE,
             FILTER_OTHER,
+        )],
+    );
+    table.modifier_sources.insert(
+        RIG_ON_HULL,
+        vec![source(
+            MANUFACTURING,
+            industry::ModKind::Material,
+            ATTR_MATERIAL,
+            FILTER_PRODUCT,
         )],
     );
     table
@@ -226,4 +245,73 @@ fn the_row_carries_the_rigs_tuples_and_a_removed_rig_leaves_jobs_alone() {
         .find(|j| j.job_id == id)
         .expect("job");
     assert_eq!(kept, job);
+}
+
+#[test]
+fn a_rig_on_the_hulls_own_attribute_does_not_count_the_hull_twice() {
+    let mut reg = world();
+    fit_the_plant(&mut reg);
+    let product = Some((PRODUCT_CATEGORY, 1));
+    let hull = multipliers(&reg, product);
+    put_rig(&mut reg, RIG_ON_HULL, 92);
+    let with = multipliers(&reg, product);
+    assert!(
+        close(with.1, hull.1 * (1.0 + PERCENT * HIGH / 100.0)),
+        "{with:?}"
+    );
+    assert_eq!((with.0, with.2), (hull.0, hull.2));
+}
+
+/// One `invbroker` call of BOSS's on the structure's inventory.
+fn inventory(reg: &mut Registry, method: &str, args: &[PyValue], flag: Option<i64>) {
+    let bound = PyValue::Tuple(vec![PyValue::Int(SID), PyValue::None]);
+    let kwargs = flag.map_or_else(Vec::new, |f| {
+        crate::pyutil::pypairs(vec![("flag", PyValue::Int(f))])
+    });
+    reg.dispatch(&Request {
+        service: "invbroker::inventory",
+        method,
+        args,
+        kwargs: &kwargs,
+        bind_params: Some(&bound),
+        actor: Some(BOSS),
+    })
+    .expect("answered");
+}
+
+#[test]
+fn a_rig_fitted_by_the_client_changes_new_jobs_until_it_is_destroyed() {
+    let mut reg = world();
+    fit_the_plant(&mut reg);
+    at_the_controls(&mut reg);
+    let product = Some((PRODUCT_CATEGORY, 1));
+    let hull = multipliers(&reg, product);
+    let before = plan_for(&mut reg, BOSS, 1, MANUFACTURING).expect("installs");
+    let item = reg
+        .apply_items(&[Edit::Create {
+            type_id: RIG,
+            quantity: 1,
+            to: Slot::new(BOSS, SID, crate::model::FLAG_HANGAR),
+        }])
+        .expect("a rig")
+        .iter()
+        .find_map(|c| match c {
+            crate::item::Change::Created { item_id, .. } => Some(*item_id),
+            _ => None,
+        })
+        .expect("its id");
+    let args = [PyValue::Int(item), PyValue::Int(SID)];
+    inventory(&mut reg, "Add", &args, Some(92));
+    assert_eq!(reg.item(item).expect("fitted").flag_id, 92);
+    let with = plan_for(&mut reg, BOSS, 1, MANUFACTURING).expect("installs");
+    assert!(with.job.time_in_seconds < before.job.time_in_seconds);
+    assert!(material(&with) < material(&before));
+    assert!(with.cost.cost < before.cost.cost);
+    inventory(&mut reg, "DestroyFitting", &args[..1], None);
+    assert!(reg.item(item).is_none());
+    assert_eq!(multipliers(&reg, product), hull);
+    let after = plan_for(&mut reg, BOSS, 1, MANUFACTURING).expect("installs");
+    assert_eq!(after.job.time_in_seconds, before.job.time_in_seconds);
+    assert_eq!(material(&after), material(&before));
+    assert_eq!(after.cost.cost, before.cost.cost);
 }

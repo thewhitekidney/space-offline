@@ -50,10 +50,13 @@ fn content() -> crate::content::Content {
     let mut c = crate::content::Content::fixture();
     let mut rows = crate::typedata::FIXTURE.to_owned();
     rows.push_str(&format!(
-        "type\t{HULL}\t{HULL_GROUP}\t65\t1\t1\t10.0\t0.0\t1000.0\t20000.0\t0\t\t{}=100.0;{}=100.0;{}=2.0;{ATTR_TIME}=0.85;{ATTR_MATERIAL}=0.9;{ATTR_COST}=0.97;{ATTR_RIG_TIME}=0.5\tInvented Hull\n",
+        "type\t{HULL}\t{HULL_GROUP}\t65\t1\t1\t10.0\t0.0\t1000.0\t20000.0\t0\t\t{}=100.0;{}=100.0;{}=2.0;{}=3.0;{}=100.0;{}=2.0;{ATTR_TIME}=0.85;{ATTR_MATERIAL}=0.9;{ATTR_COST}=0.97;{ATTR_RIG_TIME}=0.5\tInvented Hull\n",
         ss::ATTR_CPU_OUTPUT,
         ss::ATTR_POWER_OUTPUT,
         ss::ATTR_SERVICE_SLOTS,
+        crate::typedata::attr::RIG_SLOTS,
+        crate::rigs::ATTR_CALIBRATION,
+        crate::rigs::ATTR_RIG_SIZE,
     ));
     rows.push_str(&format!(
         "type\t{BARE_HULL}\t{HULL_GROUP}\t65\t1\t1\t10.0\t0.0\t1000.0\t20000.0\t0\t\t\tInvented Bare Hull\n"

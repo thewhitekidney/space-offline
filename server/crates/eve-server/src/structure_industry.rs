@@ -283,9 +283,15 @@ pub fn rig_terms(reg: &Registry, s: &Structure) -> Vec<RigTerm> {
     };
     let mut out = Vec::new();
     for (activity_id, kind, attribute, filter_id) in sources {
+        // The sheet's value includes the hull's own, which [`hull_terms`]
+        // already counts; the rigs' share is what is left.
+        let base = crate::typedata::own_attribute_in(content, s.type_id, attribute)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
         let Some(amount) = sheet
             .ship_opt(attribute)
-            .filter(|v| v.is_finite() && *v > 0.0 && *v != 1.0)
+            .map(|v| v / base)
+            .filter(|v| v.is_finite() && *v > 0.0 && (*v - 1.0).abs() > 1e-12)
         else {
             continue;
         };
