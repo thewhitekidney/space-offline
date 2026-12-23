@@ -1444,8 +1444,9 @@ def eoci_main(EOCI_NAME):
     def server_position(char_id):
         """The server's own position of a pilot's ship in metres, or None (`/where`)."""
         import re
-        ok, reply = gm('/where %s' % text(char_id))
-        found = re.search(r'position (-?\d+) (-?\d+) (-?\d+) m', reply) if ok else None
+        # The answer comes as a raised CustomInfo (an info box), so `ok` is False.
+        _ok, reply = gm('/where %s' % text(char_id))
+        found = re.search(r'position (-?\d+) (-?\d+) (-?\d+) m', reply)
         if found is None:
             return None
         return tuple([float(g) for g in found.groups()])
