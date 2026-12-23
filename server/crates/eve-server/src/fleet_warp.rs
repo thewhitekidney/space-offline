@@ -172,7 +172,11 @@ pub fn follow_if(
 }
 
 /// **`CmdFleetRegroup()`**: every member the caller's seat leads, who accepts
-/// regroups and is in space in his system, warps to him; he stays. `warp` is
+/// regroups and is in space in his system, warps to him; he stays. Only a
+/// fleet, wing or squad commander may call it: the client offers it to those
+/// roles alone (`fleetwindow`, `eveCommands.CmdFleetGroup`) [V]. A member
+/// already in warp is left to finish it, so a repeated call moves nobody
+/// twice. `warp` is
 /// `service::space::warp` to a character, for one pilot's request. Returns
 /// how many were sent.
 pub fn regroup(
@@ -193,11 +197,20 @@ pub fn regroup(
     let Some(fleet) = reg.fleets().fleet_of(commander) else {
         return 0;
     };
+    let commands = fleet
+        .members
+        .get(&commander)
+        .is_some_and(|me| consts::CMDR_ROLES.contains(&me.role));
+    if !commands {
+        return 0;
+    }
     let mut who = led(fleet, commander, |m| m.opt_outs.accepts_fleet_regroups);
     who.retain(|&c| {
+        // A warp that has ended is settled before it is asked about.
+        reg.advance_character(c);
         reg.roster()
             .get(c)
-            .is_some_and(|p| p.solar_system_id == system)
+            .is_some_and(|p| p.solar_system_id == system && !p.motion.warp_active())
     });
     let to = PyValue::Int(commander);
     who.into_iter()
@@ -311,6 +324,64 @@ mod tests {
         assert_eq!(run(BOSS), vec![(Some(ANN), PyValue::Int(BOSS))]);
         assert!(run(ANN).is_empty(), "a plain member calls nobody");
         assert!(run(9).is_empty(), "nor does a stranger");
+
+        let ann = reg.roster_mut().get_mut(ANN).expect("in space");
+        ann.motion.mode = crate::destiny::Mode::Warp {
+            goto: [1.0e9, 0.0, 0.0],
+            effect_stamp: crate::destiny::tick() as i32,
+            total_distance: 1.0e9,
+            stop_distance: 0.0,
+            warp_factor: 4_000,
+        };
+        let r = Request {
+            service: "beyonce",
+            method: "CmdFleetRegroup",
+            args: &[],
+            kwargs: &[],
+            bind_params: None,
+            actor: Some(BOSS),
+        };
+        let sent = regroup(&mut reg, &r, |_, _, _| None);
+        assert_eq!(sent, 0, "a member in warp is left alone");
+    }
+
+    /// The boss who holds no command seat is not offered the button.
+    #[test]
+    fn a_boss_without_a_command_seat_regroups_nobody() {
+        use crate::model::SandboxConfig;
+        use crate::space_state::{Motion, Presence};
+        let mut reg = Registry::new(SandboxConfig::default());
+        for id in [BOSS, ANN] {
+            reg.roster_mut().arrive(Presence::arriving(
+                id,
+                id + 1_000,
+                1,
+                Motion::arrived([0.0; 3], [0.0; 3]),
+            ));
+        }
+        let (mut fleets, id) = fleet();
+        let squad = fleets.fleet(id).expect("a fleet").members[&ANN].squad_id;
+        let wing = fleets.fleet(id).expect("a fleet").members[&ANN].wing_id;
+        fleets
+            .move_member(
+                BOSS,
+                id,
+                BOSS,
+                Some(wing),
+                Some(squad),
+                Some(consts::ROLE_MEMBER),
+            )
+            .expect("stepped down");
+        *reg.fleets_mut() = fleets;
+        let r = Request {
+            service: "beyonce",
+            method: "CmdFleetRegroup",
+            args: &[],
+            kwargs: &[],
+            bind_params: None,
+            actor: Some(BOSS),
+        };
+        assert_eq!(regroup(&mut reg, &r, |_, _, _| None), 0);
     }
 
     #[test]
