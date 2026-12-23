@@ -33,8 +33,10 @@
 //!    - another system: fly to the agent's station, undock;
 //!    - off the pocket's grid: `WarpToLocation('dungeon', ...)` on the
 //!      agent, the journal bookmark's "warp to";
-//!    - on the grid, quiet, not cleared: a refusal, which sends the bot
-//!      home ([`Homing::Recovery`]).
+//!    - in a room of the pocket, quiet, not cleared, a gate on the grid:
+//!      through it ([`site_runner::through`]) to the next room;
+//!    - the same with no gate that takes the ship: a refusal, which sends
+//!      the bot home ([`Homing::Recovery`]).
 //!
 //! **Kill or courier** (the `[A]` rule, [`ship_level`] and [`choose`]): a
 //! bot whose ship has guns and a hull in [`HULL_LEVELS`] runs **kill
@@ -53,10 +55,12 @@ use crate::clock;
 use crate::courier::{self, Delivery};
 use crate::escort;
 use crate::roles::{Lacks, RoleSpec, Summary};
+use crate::site_runner;
 use crate::travel::{self, Map, Trips};
 use crate::verbs::{AgentTurn, BUTTON_ACCEPT, BUTTON_COMPLETE, BUTTON_DECLINE, BUTTON_QUIT};
 use crate::{Conn, Error, Result};
 use eve_marshal::PyValue;
+use eve_server::combat_site::{ROOM_SPACING, room_anchor};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -659,6 +663,10 @@ pub enum Step {
     Warped {
         agent: i64,
     },
+    /// Through an acceleration gate to the pocket's next room.
+    Gated {
+        agent: i64,
+    },
     /// The LP spend after a turn-in ([`crate::lp_spend`]), as a note.
     LpSpent {
         note: String,
@@ -726,6 +734,7 @@ impl Report {
                 }
                 Step::Undocked => "undocked".to_owned(),
                 Step::Warped { agent } => format!("warped to agent {agent}'s pocket"),
+                Step::Gated { agent } => format!("took a gate in agent {agent}'s pocket"),
                 Step::LpSpent { note } => format!("LP: {note}"),
             })
             .collect();
@@ -1026,13 +1035,20 @@ pub fn field(c: &mut Conn, e: &Errand<'_>) -> Result<Report> {
         }
         return Ok(r);
     }
-    let gap = {
+    let in_room = {
         let world = c.world_now();
         world
             .ego_ball()
-            .map(|b| eve_server::space_state::distance(b.motion.position, pocket.position))
+            .is_some_and(|b| in_a_room(b.motion.position, pocket.position))
     };
-    if gap.is_some_and(|g| g <= POCKET_GRID) {
+    if in_room {
+        // Quiet and not cleared: the fight is behind the next gate.
+        if let Some(gate) = site_runner::gate_on_grid(c)
+            && site_runner::through(c, gate)?
+        {
+            r.steps.push(Step::Gated { agent: job.agent });
+            return Ok(r);
+        }
         return Err(Error::Refused(format!(
             "missions: on agent {}'s pocket, quiet, and it is not cleared",
             job.agent
@@ -1041,6 +1057,15 @@ pub fn field(c: &mut Conn, e: &Errand<'_>) -> Result<Report> {
     warp_to_pocket(c, job.agent)?;
     r.steps.push(Step::Warped { agent: job.agent });
     Ok(r)
+}
+
+/// Whether `at` is on the grid of one of the rooms of the pocket at
+/// `pocket`: the entry room there, the rooms behind gates a
+/// [`ROOM_SPACING`] further along +y each (`combat_site::room_anchor`).
+pub fn in_a_room(at: [f64; 3], pocket: [f64; 3]) -> bool {
+    let k = ((at[1] - pocket[1]) / ROOM_SPACING).round();
+    k >= 0.0
+        && eve_server::space_state::distance(at, room_anchor(pocket, k as usize)) <= POCKET_GRID
 }
 
 // ---------------------------------------------------------------------------
@@ -1717,6 +1742,7 @@ mod tests {
 mod harness {
     use super::*;
     use crate::driver::{self, BotConfig, DEV_TOKEN, Pace, Verdict};
+    use eve_server::dungeon_data;
     use eve_server::mission_pool::{self as pool, Agent, Mission, Table};
     use eve_server::model::Character;
     use eve_server::npc_data::{self, Needs, NpcTypeRow, Tier};
@@ -1801,6 +1827,52 @@ mod harness {
     }
 
     fn start() -> SocketAddr {
+        start_with(None)
+    }
+
+    /// The kill missions' dungeon with nobody in its entry room: a gate
+    /// there, and one spawn in the room behind it.
+    fn gated() -> dungeon_data::Table {
+        let object = |room, id, x| dungeon_data::Object {
+            room,
+            id,
+            type_id: 990_450,
+            pos: [x, 0.0, 0.0],
+            radius: Some(500.0),
+            ..dungeon_data::Object::default()
+        };
+        let room = |id| dungeon_data::Room {
+            id,
+            ..dungeon_data::Room::default()
+        };
+        let mut t = dungeon_data::Table::fixture();
+        t.dungeons.insert(
+            DUNGEON,
+            dungeon_data::Dungeon {
+                id: DUNGEON,
+                archetype: 20,
+                faction: Some(PIRATE),
+                difficulty: Some(1),
+                entry_object: Some(1),
+                rooms: vec![room(9), room(1)],
+                objects: vec![object(9, 1, 0.0), object(9, 3, 5_000.0), object(1, 4, 0.0)],
+                gates: vec![dungeon_data::Gate {
+                    from_object: 3,
+                    ..dungeon_data::Gate::default()
+                }],
+                spawns: vec![dungeon_data::Spawn {
+                    room: 1,
+                    object: 4,
+                    entity: 71,
+                    ..dungeon_data::Spawn::default()
+                }],
+                ..dungeon_data::Dungeon::default()
+            },
+        );
+        t
+    }
+
+    fn start_with(dungeons: Option<dungeon_data::Table>) -> SocketAddr {
         let mut config = Config::new("127.0.0.1:0".parse().expect("literal"));
         config.sandbox.characters = vec![Character {
             character_id: PILOT,
@@ -1810,7 +1882,17 @@ mod harness {
         }];
         let mut content = eve_server::content::Content::fixture();
         content.insert("mission_pool", table());
-        content.insert("npc_data", npcs());
+        let mut npcs = npcs();
+        if let Some(d) = dungeons {
+            content.insert("dungeon_data", d);
+            let bounty = npc_data::Bounty {
+                bounty: 20_000.0,
+                ..npc_data::Bounty::default()
+            };
+            npcs.bounty
+                .insert(eve_server::npc::FIXTURE_RAT.type_id, bounty);
+        }
+        content.insert("npc_data", npcs);
         config.content = Some(Arc::new(content));
         let server = Server::bind(config).expect("bind");
         let addr = server.local_addr().expect("addr");
@@ -1959,5 +2041,54 @@ mod harness {
         );
         let isk = log[completed.expect("checked")].what.clone();
         assert!(!isk.contains("+0.00 ISK"), "the mission paid: {isk}");
+    }
+
+    #[test]
+    fn a_pocket_room_is_the_anchor_or_behind_it() {
+        let pocket = [1.0e9, 0.0, 2.0e9];
+        assert!(in_a_room(pocket, pocket));
+        assert!(in_a_room(room_anchor(pocket, 2), pocket));
+        let between = [pocket[0], pocket[1] + ROOM_SPACING / 2.0, pocket[2]];
+        assert!(!in_a_room(between, pocket));
+        assert!(!in_a_room(
+            [pocket[0], pocket[1] - ROOM_SPACING, pocket[2]],
+            pocket
+        ));
+    }
+
+    /// An empty entry room: the bot warps to it, takes its gate, fights in
+    /// the room behind and is paid.
+    #[test]
+    fn a_missioner_takes_the_gate_to_the_fight_and_is_paid() {
+        let addr = start_with(Some(gated()));
+        let config = BotConfig::new(NAME, addr, Pace::Fast)
+            .with_token(DEV_TOKEN)
+            .with_role(&ROLE);
+        let (h, t) = driver::spawn(config);
+        let said = |e: &driver::Entry, what: &str| {
+            e.kind == ActKind::Mission && e.verdict == Verdict::Ok && e.what.contains(what)
+        };
+        let done = format!("completed mission {KILL}");
+        let deadline = clock::instant() + Duration::from_secs(240);
+        while clock::instant() < deadline && !h.log().iter().any(|e| said(e, &done)) {
+            clock::sleep(Duration::from_millis(200));
+        }
+        let log = h.log();
+        h.stop();
+        let _ = t.join();
+        let dump = || {
+            log.iter()
+                .map(|e| format!("  {:?} {} {:?}", e.kind, e.what, e.verdict))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let at = |want: &str| log.iter().position(|e| said(e, want));
+        let gate = at("took a gate");
+        let completed = at(&done);
+        assert!(
+            gate.is_some() && completed > gate,
+            "the gate, then complete:\n{}",
+            dump()
+        );
     }
 }
