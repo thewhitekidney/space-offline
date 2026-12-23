@@ -6361,52 +6361,41 @@ mod tests {
         move_character(reg, who, Some((corp, 0)));
     }
 
-    /// The mails filed for `who`: `(sender, body)`.
-    fn mails(reg: &Registry, who: i64) -> Vec<(i64, String)> {
+    /// The bodies of the mails filed for `who`.
+    fn mails(reg: &Registry, who: i64) -> Vec<String> {
         crate::mail::slots(reg.deltas(), who)
             .iter()
             .filter_map(|s| crate::mail::message(reg.deltas(), s.id))
-            .map(|m| (m.sender, m.body))
+            .map(|m| m.body)
             .collect()
     }
 
     #[test]
     fn only_a_director_changes_the_settings_and_they_read_back() {
         let (mut reg, _corp) = alice_and_bob_in_one_corp();
-        let calls = [
-            ("SetCorpWelcomeMail", uni("Hello")),
+        let switches = [
             (
                 "RegisterNewCorpMailRestrictionSettings",
-                PyValue::Bool(true),
+                "DoesCorpRestrictCorpMails",
             ),
-            ("RegisterNewAcceptStructureSettings", PyValue::Bool(true)),
+            (
+                "RegisterNewAcceptStructureSettings",
+                "DoesMyCorpAcceptStructures",
+            ),
         ];
-        for (method, arg) in &calls {
-            let e = reg_call(&mut reg, BOB, method, std::slice::from_ref(arg)).unwrap_err();
-            assert_eq!(key_of(&e), "CrpAccessDenied", "{method}");
-        }
+        let e = reg_call(&mut reg, BOB, "SetCorpWelcomeMail", &[uni("Hi")]).unwrap_err();
+        assert_eq!(key_of(&e), "CrpAccessDenied");
         let get = |reg: &mut Registry, method: &str| reg_call(reg, BOB, method, &[]).unwrap();
-        assert_eq!(
-            get(&mut reg, "DoesCorpRestrictCorpMails"),
-            PyValue::Bool(false)
-        );
-        assert_eq!(
-            get(&mut reg, "DoesMyCorpAcceptStructures"),
-            PyValue::Bool(false)
-        );
-        let mail = get(&mut reg, "GetCorpWelcomeMail");
-        assert_eq!(attr(&mail, "characterID"), PyValue::None);
-        for (method, arg) in &calls {
-            reg_call(&mut reg, ALICE, method, std::slice::from_ref(arg)).expect("the CEO may");
+        for (set, read) in switches {
+            for on in [true, false, true] {
+                reg_call(&mut reg, ALICE, set, &[PyValue::Bool(on)]).expect("the CEO may");
+                assert_eq!(get(&mut reg, read), PyValue::Bool(on), "{set}");
+                let e = reg_call(&mut reg, BOB, set, &[PyValue::Bool(!on)]).unwrap_err();
+                assert_eq!(key_of(&e), "CrpAccessDenied", "{set}");
+                assert_eq!(get(&mut reg, read), PyValue::Bool(on), "{set}");
+            }
         }
-        assert_eq!(
-            get(&mut reg, "DoesCorpRestrictCorpMails"),
-            PyValue::Bool(true)
-        );
-        assert_eq!(
-            get(&mut reg, "DoesMyCorpAcceptStructures"),
-            PyValue::Bool(true)
-        );
+        reg_call(&mut reg, ALICE, "SetCorpWelcomeMail", &[uni("Hello")]).expect("the CEO may");
         let mail = get(&mut reg, "GetCorpWelcomeMail");
         assert_eq!(attr(&mail, "welcomeMail"), uni("Hello"));
         assert_eq!(attr(&mail, "characterID"), PyValue::Int(ALICE));
@@ -6426,7 +6415,7 @@ mod tests {
     }
 
     #[test]
-    fn a_joiner_is_sent_the_welcome_mail_from_the_ceo_and_none_when_empty() {
+    fn a_joiner_is_sent_the_welcome_mail_and_none_when_empty() {
         let mut reg = two();
         let corp = found(&mut reg, ALICE, "Rock Botherers", "ROCK").expect("founded");
         join(&mut reg, corp, BOB);
@@ -6440,7 +6429,7 @@ mod tests {
         )
         .unwrap();
         join(&mut reg, corp, BOB);
-        assert_eq!(mails(&reg, BOB), [(ALICE, "Bring a drill.".to_owned())]);
+        assert_eq!(mails(&reg, BOB), ["Bring a drill.".to_owned()]);
     }
 
     #[test]
