@@ -377,8 +377,8 @@ pub enum Homing {
     /// The bot's session is over (SOC-A2, `driver::Timetable`): it docks,
     /// then logs off.
     LogOff,
-    /// Wanted elsewhere, and in a place no gate leads out of: it takes the
-    /// way out first.
+    /// Paused by a GM, or wanted elsewhere while in a place no gate leads out
+    /// of: it docks, or takes the way out, first.
     Called,
 }
 

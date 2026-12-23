@@ -31,6 +31,7 @@ use crate::react;
 use crate::session::SessionView;
 use crate::threat::{self, Cause, Foe, Judge};
 use eve_marshal::PyValue;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,11 @@ pub enum Interrupt {
     SessionEnd,
     /// The bubble released the bot.
     Released,
+    /// A GM paused it.
+    Paused,
+    /// More bots are online than the budget allows, and it is this one's turn
+    /// to log off.
+    Budget,
     /// An order to follow at once: the fleet boss's, or a GM's.
     Order(&'static str),
 }
@@ -65,6 +71,8 @@ impl std::fmt::Display for Interrupt {
             Interrupt::Stop => write!(f, "told to stop"),
             Interrupt::SessionEnd => write!(f, "the session is over"),
             Interrupt::Released => write!(f, "released by the bubble"),
+            Interrupt::Paused => write!(f, "paused by a GM"),
+            Interrupt::Budget => write!(f, "over the online budget"),
             Interrupt::Order(what) => write!(f, "{what}"),
         }
     }
@@ -174,6 +182,19 @@ impl Guard {
     }
 }
 
+/// `up`, asked at most once `every`; "no" in between, and at the first ask.
+pub fn paced(every: Duration, up: impl Fn() -> bool) -> impl Fn() -> bool {
+    let next = Cell::new(crate::clock::instant() + every);
+    move || {
+        let now = crate::clock::instant();
+        if now < next.get() {
+            return false;
+        }
+        next.set(now + every);
+        up()
+    }
+}
+
 type Flag = (Interrupt, Box<dyn Fn() -> bool>);
 
 /// The watch over one script (module header).
@@ -264,7 +285,6 @@ impl Watch {
 mod tests {
     use super::*;
     use crate::threat::tests::{ME, STARTER, grid, judge};
-    use std::cell::Cell;
     use std::rc::Rc;
 
     const SHIP: i64 = 100_000_101;
@@ -299,6 +319,22 @@ mod tests {
         assert_eq!(w.check(&world, &s, now), Some(Interrupt::Stop));
         up.set(false);
         assert_eq!(w.check(&world, &s, now), Some(Interrupt::Stop), "sticky");
+    }
+
+    #[test]
+    fn a_paced_question_is_not_asked_before_its_time() {
+        let asked = Cell::new(0);
+        let up = paced(Duration::from_secs(3_600), || {
+            asked.set(asked.get() + 1);
+            true
+        });
+        assert!(!up() && !up());
+        let now = paced(Duration::ZERO, || {
+            asked.set(asked.get() + 1);
+            true
+        });
+        assert!(now());
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]

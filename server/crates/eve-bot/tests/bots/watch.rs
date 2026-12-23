@@ -316,6 +316,59 @@ fn a_stop_word_ends_a_script_at_its_next_wait() {
     );
 }
 
+/// Paused in the middle of its harvest, the bot breaks off, docks and parks;
+/// resumed, it goes to work again.
+#[test]
+fn a_pause_ends_a_script_and_the_bot_docks_and_parks() {
+    let addr = ice_server();
+    let bot = bot(addr, &ice::ROLE);
+    let _alice = alice_beside(addr, &bot, ice::is_ice, 9_000.0, "effects.Laser");
+    assert_eq!(verdict(&bot, ActKind::Ice), None, "mid-script");
+    bot.pause();
+    assert!(
+        until(Duration::from_secs(90), || bot.is_parked()),
+        "it parks:\n{}",
+        dump(&bot)
+    );
+    assert_eq!(
+        verdict(&bot, ActKind::Ice),
+        Some(Verdict::Interrupted(Interrupt::Paused.to_string())),
+        "{}",
+        dump(&bot)
+    );
+    bot.resume();
+    assert!(
+        until(Duration::from_secs(30), || !bot.is_parked()),
+        "{}",
+        dump(&bot)
+    );
+    bot.stop();
+}
+
+/// Lent to another station in the middle of its harvest, the bot breaks off
+/// and takes the loan.
+#[test]
+fn a_lend_ends_a_script_and_is_taken_at_once() {
+    const ELSEWHERE: i64 = 60_900_901;
+    let addr = ice_server();
+    let bot = bot(addr, &ice::ROLE);
+    let _alice = alice_beside(addr, &bot, ice::is_ice, 9_000.0, "effects.Laser");
+    assert_eq!(verdict(&bot, ActKind::Ice), None, "mid-script");
+    bot.lend(ELSEWHERE);
+    assert!(
+        until(Duration::from_secs(30), || bot.leased_to()
+            == Some(ELSEWHERE)),
+        "the loan is taken:\n{}",
+        dump(&bot)
+    );
+    assert!(
+        matches!(verdict(&bot, ActKind::Ice), Some(Verdict::Interrupted(_))),
+        "{}",
+        dump(&bot)
+    );
+    bot.stop();
+}
+
 /// A call gets its answer whatever the watch says; the wait after it does
 /// not, and neither does the next one. Taken off, the connection is as it was.
 #[test]

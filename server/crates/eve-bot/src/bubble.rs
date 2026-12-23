@@ -665,19 +665,22 @@ pub fn is_busy(obs: Option<&crate::brain::Observation>, live: bool, last: Option
         matches!(o.place, Place::InSpace { .. })
             && (!o.locked.is_empty() || !o.pending.is_empty() || o.health.is_some())
     });
-    let moving = last.is_some_and(|k| {
-        matches!(
-            k,
-            ActKind::WarpToItem
-                | ActKind::WarpToMember
-                | ActKind::Fire
-                | ActKind::Hunt
-                | ActKind::Gang
-                | ActKind::Raid
-                | ActKind::Dive
-        )
-    });
+    let moving = last.is_some_and(busy_kind);
     obs.is_some_and(|o| o.place == Place::Transit) || (live && (fighting || moving))
+}
+
+/// The kinds of act that make a bot busy.
+pub(crate) fn busy_kind(kind: ActKind) -> bool {
+    matches!(
+        kind,
+        ActKind::WarpToItem
+            | ActKind::WarpToMember
+            | ActKind::Fire
+            | ActKind::Hunt
+            | ActKind::Gang
+            | ActKind::Raid
+            | ActKind::Dive
+    )
 }
 
 impl Runner {

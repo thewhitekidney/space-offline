@@ -1070,7 +1070,8 @@ impl Handle {
     }
 
     /// BOT-ADMIN (`/bots pause`): park at the next docked turn. A bot in
-    /// space or in warp carries on until it docks, never stops mid-warp.
+    /// space breaks its trip off and docks for it, but never stops mid-warp
+    /// or leaves a fight.
     pub fn pause(&self) {
         self.paused.store(true, Ordering::SeqCst);
     }
@@ -1291,8 +1292,14 @@ impl Handle {
     }
 
     /// **The words that end a script of `class`** ([`Watched`]); `over` says
-    /// that the run's time is up.
-    fn words(&self, class: Watched, over: impl Fn() -> bool + 'static) -> crate::watch::Watch {
+    /// that the run's time is up, `shed` that the online budget wants the bot
+    /// offline.
+    fn words(
+        &self,
+        class: Watched,
+        over: impl Fn() -> bool + 'static,
+        shed: impl Fn() -> bool + 'static,
+    ) -> crate::watch::Watch {
         use crate::watch::{Interrupt, Watch};
         let h = self.clone();
         let mut watch = Watch::default().flag(Interrupt::Stop, move || h.stopped() || over());
@@ -1306,6 +1313,14 @@ impl Handle {
                 !table.online(clock::unix_secs())
             });
         }
+        let h = self.clone();
+        watch = watch.flag(Interrupt::Paused, move || h.is_paused());
+        watch = watch.flag(Interrupt::Budget, shed);
+        // PULL-LEASE: a lend or a recall.
+        let h = self.clone();
+        watch = watch.flag(Interrupt::Order("called to another station"), move || {
+            h.lend_cmd.lock().is_ok_and(|c| c.is_some())
+        });
         let h = self.clone();
         let fights = class == Watched::Flight;
         watch.flag(Interrupt::Order("a GM's order"), move || h.called(fights))
@@ -2107,10 +2122,15 @@ impl Bot {
             for cmd in self.handle.take_orders() {
                 crate::wing::queue(&mut self.memory, cmd);
             }
-            // Out of wormhole space: the way on is over the gates again.
-            if self.memory.homing == Some(Homing::Called) && !self.obs.j_space {
+            // The pause is over, or the bot is out of wormhole space: the way
+            // on is over the gates again.
+            if self.memory.homing == Some(Homing::Called)
+                && !self.obs.j_space
+                && !self.handle.is_paused()
+            {
                 self.memory.homing = None;
             }
+            self.heed_pause();
             // PULL-LEASE: the bubble lent this bot out, or called it back.
             if let Some(cmd) = self.handle.take_lend() {
                 self.take_lend(cmd);
@@ -4331,13 +4351,19 @@ impl Bot {
     /// bot's turn while the script holds it. A reason that stands already is
     /// left out, so the bot is not stopped on its way home for the very thing
     /// that sent it.
-    fn set_watch(&mut self, conn: &mut Conn, class: Watched) {
+    fn set_watch(&mut self, conn: &mut Conn, class: Watched, kind: ActKind) {
         use crate::watch::Guard;
         self.handle.watched.store(true, Ordering::SeqCst);
         let (started, run_for) = (self.started, self.config.run_for);
-        let mut watch = self.handle.words(class, move || {
-            run_for.is_some_and(|d| clock::wall_since(started) >= d)
-        });
+        // The budget spares a busy bot, as it does outside a script.
+        let (name, busy) = (self.config.name.clone(), crate::bubble::busy_kind(kind));
+        let mut watch = self.handle.words(
+            class,
+            move || run_for.is_some_and(|d| clock::wall_since(started) >= d),
+            crate::watch::paced(Duration::from_secs(crate::budget::POLL_S), move || {
+                crate::budget::over(&name, busy)
+            }),
+        );
         let policy = &self.memory.policy;
         if matches!(class, Watched::Trip | Watched::Flight) {
             watch = watch.fleet(self.obs.fleet, policy.role);
@@ -4383,6 +4409,8 @@ impl Bot {
             Some(Interrupt::Attacked(_)) => return why,
             Some(Interrupt::Order(_)) if class == Watched::Flight => return why,
             Some(Interrupt::SessionEnd | Interrupt::Released) => {}
+            Some(Interrupt::Budget) => self.memory.homing = Some(Homing::LogOff),
+            Some(Interrupt::Paused) => self.head_in(),
             Some(Interrupt::Stop | Interrupt::Order(_)) | None => return why,
         }
         // Wherever the script had got to, home is where the bot works: once
@@ -4399,7 +4427,8 @@ impl Bot {
     /// **Does the way home wait?** Not while something else comes first: a
     /// bot that was attacked docks where it can and lies low; one whose
     /// session is over docks where it can and logs off; an order in force is
-    /// carried out. With no station in the system the way home is the way out.
+    /// carried out; a paused one docks where it can and parks. With no
+    /// station in the system the way home is the way out.
     fn way_home_waits(&self) -> bool {
         let docked = matches!(self.obs.place, Place::Docked { .. });
         let shelter = docked
@@ -4407,6 +4436,8 @@ impl Bot {
             || self.obs.j_space
             || self.obs.park.as_ref().is_some_and(|p| p.station.is_some());
         let over = self.handle.released()
+            || self.handle.is_paused()
+            || self.memory.homing == Some(Homing::LogOff)
             || self
                 .config
                 .society
@@ -4416,6 +4447,33 @@ impl Bot {
             return shelter;
         }
         self.obs.fleet.is_some() && self.memory.order.is_some() && self.memory.homing.is_none()
+    }
+
+    /// **To a dock, for a pause.**
+    fn head_in(&mut self) {
+        self.memory.homing = Some(Homing::Called);
+        self.memory.home_why = Some((Homing::Called, "paused by a GM".to_owned()));
+    }
+
+    /// **A paused bot in space docks**, unless it is on its way already, in a
+    /// fight, in an Abyss pocket, or in a wing, whose commander has it.
+    fn heed_pause(&mut self) {
+        let fights = self.memory.hunt.prey.is_some()
+            || self.obs.guns.iter().any(|g| g.active)
+            || self
+                .obs
+                .park
+                .as_ref()
+                .is_some_and(|p| p.hostiles.iter().any(|h| h.shooting == Some(p.ego.id)));
+        if self.handle.is_paused()
+            && matches!(self.obs.place, Place::InSpace { bound: true, .. })
+            && self.memory.homing.is_none()
+            && self.memory.policy.wing.is_none()
+            && !crate::abyss_run::in_pocket(&self.obs)
+            && !fights
+        {
+            self.head_in();
+        }
     }
 
     /// **No gates lead away from here**: not from an Abyss pocket, which has
@@ -5174,7 +5232,7 @@ impl Bot {
         let armed = self.arm_farewell(conn, &act);
         let class = watched(&act);
         if let Some(class) = class {
-            self.set_watch(conn, class);
+            self.set_watch(conn, class, kind);
         }
         let mut done = self.execute(conn, &act);
         if let Some(class) = class
@@ -7486,8 +7544,12 @@ impl Bot {
             );
             return Ok(false);
         }
-        // Attacked on the way to him: safety first, the call waits.
-        if self.obs.place == Place::Transit || self.memory.threat.alert.is_some() {
+        // Attacked on the way to him: safety first, the call waits. So it
+        // does for a pause.
+        if self.obs.place == Place::Transit
+            || self.memory.threat.alert.is_some()
+            || self.handle.is_paused()
+        {
             return Ok(false);
         }
         if conn.session().station_id().is_some() {
@@ -7641,7 +7703,7 @@ impl Bot {
             map: &map,
             floor: self.memory.policy.security_floor,
         };
-        self.set_watch(conn, Watched::Trip);
+        self.set_watch(conn, Watched::Trip, ActKind::Travel);
         let went = crate::travel::go(conn, trips, home);
         if self.end_watch(conn, Watched::Trip).is_some() {
             // Cut short, not a try that failed.
@@ -8579,9 +8641,11 @@ mod tests {
         ] {
             assert_eq!(watched(&act), want, "{act:?}");
         }
+        const TRIPS: &[Watched] = &[Watched::Trip, Watched::Flight];
         type Word = (&'static str, fn(&Handle), Interrupt, &'static [Watched]);
+        let elsewhere = Interrupt::Order("called to another station");
         let order = Interrupt::Order("a GM's order");
-        let words: [Word; 4] = [
+        let words: [Word; 7] = [
             (
                 "stop",
                 Handle::stop,
@@ -8593,18 +8657,11 @@ mod tests {
                     Watched::Committed,
                 ],
             ),
-            (
-                "release",
-                Handle::release,
-                Interrupt::Released,
-                &[Watched::Trip, Watched::Flight],
-            ),
-            (
-                "bring",
-                |h| h.bring(1),
-                order.clone(),
-                &[Watched::Trip, Watched::Flight],
-            ),
+            ("release", Handle::release, Interrupt::Released, TRIPS),
+            ("pause", Handle::pause, Interrupt::Paused, TRIPS),
+            ("lend", |h| h.lend(1), elsewhere.clone(), TRIPS),
+            ("recall", Handle::recall, elsewhere, TRIPS),
+            ("bring", |h| h.bring(1), order.clone(), TRIPS),
             ("camp", |h| h.camp(1), order, &[Watched::Flight]),
         ];
         let session = crate::session::SessionView::default();
@@ -8617,7 +8674,7 @@ mod tests {
                 Watched::Committed,
             ] {
                 let h = queued_bot(false).handle;
-                let mut w = h.words(class, || false);
+                let mut w = h.words(class, || false, || false);
                 let now = clock::instant();
                 assert_eq!(w.check(&world, &session, now), None);
                 say(&h);
@@ -8625,6 +8682,73 @@ mod tests {
                 assert_eq!(w.check(&world, &session, now), want, "{name}, {class:?}");
             }
         }
+        // The online budget, which speaks up while the script runs.
+        for (class, want) in [
+            (Watched::Trip, Some(Interrupt::Budget)),
+            (Watched::WayOut, None),
+        ] {
+            let h = queued_bot(false).handle;
+            let full = std::rc::Rc::new(std::cell::Cell::new(false));
+            let shed = full.clone();
+            let mut w = h.words(class, || false, move || shed.get());
+            full.set(true);
+            assert_eq!(w.check(&world, &session, clock::instant()), want);
+        }
+    }
+
+    /// Broken off for a pause or the budget, a bot far from home docks where
+    /// it can and does not fly home first; resumed, it does.
+    #[test]
+    fn a_pause_and_the_budget_come_before_the_way_home() {
+        let mut bot = queued_bot(false);
+        assert!(!waits_in_space(&mut bot));
+        bot.handle.pause();
+        assert!(waits_in_space(&mut bot));
+        bot.heed_pause();
+        assert_eq!(bot.memory.homing, Some(Homing::Called), "it docks for it");
+        bot.handle.resume();
+        assert!(!waits_in_space(&mut bot));
+        bot.memory.homing = Some(Homing::LogOff);
+        assert!(waits_in_space(&mut bot));
+        // A bot in a fight is not called off it.
+        bot.memory.homing = None;
+        bot.handle.pause();
+        if let Some(p) = &mut bot.obs.park {
+            p.hostiles.push(brain::Hostile {
+                ball: p.ego,
+                type_id: 1,
+                name: "Invented Rat".to_owned(),
+                shooting: Some(p.ego.id),
+            });
+        }
+        bot.heed_pause();
+        assert_eq!(bot.memory.homing, None);
+    }
+
+    /// Whether the way home waits for `bot`, in space near some station.
+    fn waits_in_space(bot: &mut Bot) -> bool {
+        let ball = |id| brain::Ball {
+            id,
+            position: [0.0; 3],
+            radius: 1.0,
+        };
+        bot.obs.place = Place::InSpace {
+            system: 30_990_001,
+            bound: true,
+        };
+        bot.obs.park = Some(brain::ParkView {
+            ego: ball(1),
+            ego_warping: false,
+            rocks: vec![],
+            belts: vec![],
+            station: Some(ball(2)),
+            boss: None,
+            taken: BTreeMap::new(),
+            hostiles: vec![],
+            wrecks: vec![],
+            ego_tether: None,
+        });
+        bot.way_home_waits()
     }
 
     #[test]
