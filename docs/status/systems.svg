@@ -363,14 +363,15 @@ text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}
 <rect x="198.8" y="221.5" width="3" height="3" class="proved"/>
 <rect x="202.8" y="221.5" width="3" height="3" class="proved"/>
 <rect x="206.8" y="221.5" width="3" height="3" class="proved"/>
-<rect x="210.8" y="221.5" width="3" height="3" class="built"/>
+<rect x="210.8" y="221.5" width="3" height="3" class="proved"/>
 <rect x="214.8" y="221.5" width="3" height="3" class="built"/>
 <rect x="218.8" y="221.5" width="3" height="3" class="built"/>
 <rect x="222.8" y="221.5" width="3" height="3" class="built"/>
 <rect x="226.8" y="221.5" width="3" height="3" class="built"/>
 <rect x="230.8" y="221.5" width="3" height="3" class="built"/>
-<rect x="235.3" y="222.0" width="2" height="2" fill="none" class="part-o"/><rect x="234.8" y="223.0" width="3" height="1.5" class="part-f"/>
-<text x="242.8" y="226.0" class="s xs">3/10</text>
+<rect x="234.8" y="221.5" width="3" height="3" class="built"/>
+<rect x="239.3" y="222.0" width="2" height="2" fill="none" class="part-o"/><rect x="238.8" y="223.0" width="3" height="1.5" class="part-f"/>
+<text x="246.8" y="226.0" class="s xs">4/11</text>
 <text x="16.0" y="242.0" class="t">Missions and exploration</text>
 <rect x="198.8" y="237.5" width="3" height="3" class="proved"/>
 <rect x="202.8" y="237.5" width="3" height="3" class="proved"/>
