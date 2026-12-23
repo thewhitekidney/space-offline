@@ -835,6 +835,37 @@ pub(crate) fn output_division(
         .ok_or_else(|| access_denied("You cannot put the output there."))
 }
 
+/// Point a finished job's product at where it may go **now**: its facility's
+/// hangar, or the office division the job names while the installer may still
+/// put things there ([`output_division`]), else the owner's hangar at the
+/// facility. Answers the division, for [`invalidate_readers`].
+pub(crate) fn place_job_output(
+    reg: &Registry,
+    job: &crate::industry::Job,
+    delivery: &mut crate::industry::Delivery,
+) -> Option<Slot> {
+    let division = (job.output_location_id != job.facility_id)
+        .then(|| {
+            output_division(
+                reg,
+                job.installer_id,
+                job.facility_id,
+                job.output_location_id,
+                job.output_flag_id,
+            )
+            .ok()
+        })
+        .flatten();
+    let slot = division
+        .unwrap_or_else(|| Slot::new(job.owner_id, job.facility_id, crate::model::FLAG_HANGAR));
+    for edit in &mut delivery.edits {
+        if let Edit::Create { to, .. } = edit {
+            *to = slot;
+        }
+    }
+    division.filter(|_| !delivery.edits.is_empty())
+}
+
 /// Put an item into division `flag` of `office`: the drag onto a division
 /// (`Add(itemID, sourceID, qty=, flag=)` on the office's inventory). The take
 /// bit of the division is the gate, as the client's window is view-only

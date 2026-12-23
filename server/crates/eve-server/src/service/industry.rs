@@ -844,15 +844,25 @@ fn deliver_one(reg: &mut Registry, actor: i64, job_id: i64, now: i64) -> Result<
     if !job.ready_at(now) {
         return Err(industry_user_error("IndustryJobNotReady"));
     }
-    let (delivery, done) = reg
+    let (mut delivery, done) = reg
         .jobs()
         .plan_delivery(reg.content().get(), reg.content(), job_id, now)
         .map_err(|refusal| validation_error(&[refusal]))?;
+    let division = crate::service::corp_office::place_job_output(reg, &job, &mut delivery);
     // `IndustryJobNoProduct` (4630) is the client's own id for a delivery
     // that yields nothing, and an `EditError` here means exactly that: the
     // output type is one `item::Edit::Create` refuses.
     reg.deliver_job(delivery, done)
         .map_err(|_| industry_user_error("IndustryJobNoProduct"))?;
+    if let Some(to) = division {
+        crate::service::corp_office::invalidate_readers(
+            reg,
+            to.owner_id,
+            Some(to.flag_id),
+            actor,
+            vec![to.location_id],
+        );
+    }
     // Every activity but manufacturing changes a blueprint row: research
     // the original's ME or TE, copying and invention by minting copies. A
     // reaction (MN-A) delivers an item stack and leaves its formula alone.
@@ -1373,6 +1383,20 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                     return Err(industry_user_error("IndustryFacilityNotFound"));
                 };
                 let mut r = install_request(Args::new(req).get(0))?;
+                // The output goes to the facility's hangar or to a division
+                // of the pilot's corporation's office there; delivery checks
+                // again. 0 is left for the model's own refusal.
+                if r.output_location_id == facility.facility_id {
+                    r.output_flag_id = crate::model::FLAG_HANGAR;
+                } else if r.output_location_id != 0 {
+                    crate::service::corp_office::output_division(
+                        reg,
+                        actor,
+                        facility.facility_id,
+                        r.output_location_id,
+                        r.output_flag_id,
+                    )?;
+                }
                 // T3-C: the generic decryptor among the request's materials.
                 r.decryptor = Args::new(req).get(0).and_then(|a| {
                     crate::industry::relic::decryptor_among(reg.content(), &material_types(a))
@@ -2393,6 +2417,188 @@ mod tests {
                 actor: Some(ACTOR),
             },
         )
+    }
+
+    // -- where a job's output may go -----------------------------------------
+
+    /// An invented office item id, and another corporation's.
+    const OFFICE: i64 = 70_000_001;
+    const OTHER_CORP: i64 = 98_100_001;
+
+    fn put_office(reg: &mut Registry, office_id: i64, corp: i64, station: i64, impounded_at: i64) {
+        crate::corp_office::put(
+            reg.deltas_mut(),
+            &crate::corp_office::Office {
+                office_id,
+                corp,
+                station,
+                system: 1,
+                paid_until: i64::MAX,
+                impounded_at,
+                rented_at: 1,
+            },
+        );
+    }
+
+    /// [`ACTOR`] founds a corporation, which makes them its CEO, and it holds
+    /// an office at `station`.
+    fn with_an_office(reg: &mut Registry, station: i64) -> i64 {
+        let u = |s: &str| PyValue::Unicode(s.to_owned());
+        let mut args = vec![
+            u("Output Test"),
+            u("OUTT"),
+            u("We build."),
+            u("http://"),
+            PyValue::Real(0.0),
+            PyValue::Int(419),
+        ];
+        args.extend(std::iter::repeat_n(PyValue::None, 6));
+        args.extend([
+            PyValue::Bool(true),
+            PyValue::Bool(false),
+            PyValue::Real(0.0),
+        ]);
+        reg.dispatch(&Request {
+            service: "corpRegistry",
+            method: "AddCorporation",
+            args: &args,
+            kwargs: &[],
+            bind_params: None,
+            actor: Some(ACTOR),
+        })
+        .expect("founded");
+        let corp = reg.character(ACTOR).expect("a pilot").corporation_id;
+        put_office(reg, OFFICE, corp, station, 0);
+        corp
+    }
+
+    fn install_to(
+        reg: &mut Registry,
+        blueprint_id: i64,
+        station: i64,
+        output: (i64, i64),
+    ) -> Result<PyValue, ServiceError> {
+        let PyValue::Dict(mut entries) = install_dump(blueprint_id, station, 1) else {
+            panic!("a dict");
+        };
+        entries.retain(|(_, k)| crate::pyutil::as_bytes(k) != Some(b"outputLocation".as_slice()));
+        entries.push((
+            location(output.0, output.1),
+            crate::pyutil::bstr("outputLocation"),
+        ));
+        call_in(
+            reg,
+            "industryManager",
+            "InstallJob",
+            &[PyValue::Dict(entries)],
+        )
+    }
+
+    /// Deliver the job once it is due, and answer where its product is.
+    fn deliver(reg: &mut Registry, job_id: i64) -> Vec<(i64, i64, i64)> {
+        let job = *reg.jobs().get(job_id).expect("the job");
+        deliver_one(reg, ACTOR, job_id, job.end_date + 1).expect("delivers");
+        reg.store()
+            .items()
+            .iter()
+            .filter(|i| i.type_id == job.product_type_id)
+            .map(|i| (i.owner_id, i.location_id, i.flag_id))
+            .collect()
+    }
+
+    const DIVISION: i64 = crate::corp_office::FLAG_SAG[1];
+
+    #[test]
+    fn an_install_naming_another_place_is_refused_and_takes_nothing() {
+        let (mut reg, station, blueprint_id) = with_a_blueprint(1);
+        with_an_office(&mut reg, station);
+        put_office(&mut reg, OFFICE + 1, OTHER_CORP, station, 0);
+        let ship = reg.character(ACTOR).expect("a pilot").ship_id;
+        let hangar = crate::industry::FLAG_HANGAR;
+        let before = (
+            held(&reg, TRITANIUM),
+            reg.character(ACTOR).expect("a pilot").balance,
+            reg.journal().entries().len(),
+        );
+        for output in [
+            (station + 1, hangar),
+            (ship, 5),
+            (123_456_789, hangar),
+            (OFFICE + 1, DIVISION),
+            (OFFICE, 99),
+        ] {
+            let e = install_to(&mut reg, blueprint_id, station, output).expect_err("refused");
+            assert_eq!(
+                crate::structure_services::error_key(&e),
+                "CrpAccessDenied",
+                "{output:?}"
+            );
+        }
+        let after = (
+            held(&reg, TRITANIUM),
+            reg.character(ACTOR).expect("a pilot").balance,
+            reg.journal().entries().len(),
+        );
+        assert_eq!(after, before);
+        assert!(reg.jobs().for_owner(ACTOR, true).is_empty());
+    }
+
+    #[test]
+    fn a_job_for_the_corporations_division_delivers_there_as_its_property() {
+        let (mut reg, station, blueprint_id) = with_a_blueprint(1);
+        let corp = with_an_office(&mut reg, station);
+        let PyValue::Int(job_id) =
+            install_to(&mut reg, blueprint_id, station, (OFFICE, DIVISION)).expect("installs")
+        else {
+            panic!("a job id");
+        };
+        assert_eq!(deliver(&mut reg, job_id), vec![(corp, OFFICE, DIVISION)]);
+    }
+
+    #[test]
+    fn a_division_lost_before_delivery_leaves_the_product_in_the_owners_hangar() {
+        let (mut reg, station, blueprint_id) = with_a_blueprint(1);
+        let corp = with_an_office(&mut reg, station);
+        let PyValue::Int(job_id) =
+            install_to(&mut reg, blueprint_id, station, (OFFICE, DIVISION)).expect("installs")
+        else {
+            panic!("a job id");
+        };
+        put_office(&mut reg, OFFICE, corp, station, 1);
+        assert_eq!(
+            deliver(&mut reg, job_id),
+            vec![(ACTOR, station, crate::industry::FLAG_HANGAR)]
+        );
+    }
+
+    /// A job a world file holds with a place that is not allowed still
+    /// delivers.
+    #[test]
+    fn a_stored_job_naming_another_place_delivers_to_the_owners_hangar() {
+        let (mut reg, station, blueprint_id) = with_a_blueprint(1);
+        let PyValue::Int(job_id) = call_in(
+            &mut reg,
+            "industryManager",
+            "InstallJob",
+            &[install_dump(blueprint_id, station, 1)],
+        )
+        .expect("installs") else {
+            panic!("a job id");
+        };
+        let mut snap = reg.to_snapshot();
+        for job in &mut snap.jobs {
+            job.output_location_id = station + 1;
+            job.output_flag_id = 92;
+        }
+        reg.apply_snapshot(snap);
+        assert_eq!(
+            reg.jobs().get(job_id).expect("kept").output_location_id,
+            station + 1
+        );
+        assert_eq!(
+            deliver(&mut reg, job_id),
+            vec![(ACTOR, station, crate::industry::FLAG_HANGAR)]
+        );
     }
 
     /// How much of a type [`ACTOR`] holds.

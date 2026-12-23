@@ -65,10 +65,13 @@ fn deliver(reg: &mut Registry, character: i64, now: i64, notes: &mut Vec<String>
             .jobs()
             .plan_delivery(reg.content().get(), reg.content(), id, now);
         match planned {
-            Ok((delivery, job)) => match reg.deliver_job(delivery, job) {
-                Ok(()) => done += 1,
-                Err(e) => notes.push(format!("job {id} not delivered: {e}")),
-            },
+            Ok((mut delivery, job)) => {
+                crate::service::corp_office::place_job_output(reg, &job, &mut delivery);
+                match reg.deliver_job(delivery, job) {
+                    Ok(()) => done += 1,
+                    Err(e) => notes.push(format!("job {id} not delivered: {e}")),
+                }
+            }
             Err(r) => notes.push(format!("job {id} not delivered: {r:?}")),
         }
     }
