@@ -707,6 +707,17 @@ pub struct Corporation {
     /// `deleted` in the corporation row and the public info **[V]** (the
     /// info window reads it). **[A]** that its name and ticker stay taken.
     pub deleted: bool,
+    /// The mail a new member gets, empty for none; who last changed it and
+    /// when (blue FILETIME).
+    pub welcome_mail: String,
+    pub welcome_by: Option<i64>,
+    pub welcome_at: Option<i64>,
+    /// Only the CEO, directors and communications officers may mail the
+    /// whole corporation.
+    pub restrict_mail: bool,
+    /// The Home tab's "accept structures" switch. Stored and served only:
+    /// nothing here transfers a structure.
+    pub accept_structures: bool,
 }
 
 /// One character's membership of a player corporation. A character with no
@@ -1001,7 +1012,7 @@ impl Corporations {
         for c in self.corps.values() {
             let _ = writeln!(
                 out,
-                "corp\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "corp\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 c.corporation_id,
                 c.ceo_id,
                 c.creator_id,
@@ -1023,6 +1034,11 @@ impl Corporations {
                 u8::from(c.deleted),
                 o(c.aggression.enable_after),
                 o(c.aggression.disable_after),
+                esc(&c.welcome_mail),
+                o(c.welcome_by),
+                o(c.welcome_at),
+                u8::from(c.restrict_mail),
+                u8::from(c.accept_structures),
             );
         }
         self.title_book.render(out);
@@ -1116,6 +1132,16 @@ impl Corporations {
                     description: text(17)?,
                     url: text(18)?,
                     deleted: f.len() > 19 && num(19)? != 0,
+                    // Columns 22-26 came with the Home tab's settings.
+                    welcome_mail: if f.len() > 22 {
+                        text(22)?
+                    } else {
+                        String::new()
+                    },
+                    welcome_by: if f.len() > 23 { opt(23)? } else { None },
+                    welcome_at: if f.len() > 24 { opt(24)? } else { None },
+                    restrict_mail: f.len() > 25 && num(25)? != 0,
+                    accept_structures: f.len() > 26 && num(26)? != 0,
                 };
                 if !(MIN_PLAYER_CORPORATION_ID..=MAX_PLAYER_CORPORATION_ID)
                     .contains(&c.corporation_id)
@@ -1468,6 +1494,9 @@ fn move_character_to(
             });
         }
     }
+    if old != new && to.is_some() {
+        greet(reg, new, character_id);
+    }
 }
 
 /// `corpRegistry.AddCorporation(corporationName, tickerName, description,
@@ -1585,6 +1614,11 @@ fn add_corporation(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, Ser
         creator_id: actor,
         create_date: now,
         deleted: false,
+        welcome_mail: String::new(),
+        welcome_by: None,
+        welcome_at: None,
+        restrict_mail: false,
+        accept_structures: false,
     };
     reg.corporations.corps.insert(corporation_id, corp);
     // The fee goes to the station's owner, the counterparty a docked
@@ -2686,11 +2720,8 @@ fn corp_registry(reg: &mut Registry, req: &Request<'_>) -> Option<Result<PyValue
         // `welcomeMailWindow` reads `.welcomeMail`, `.characterID` and
         // `.changeDate` off it **[V]** -- `docs/lanes/world-corp.md` listed
         // the unserved arm as a live lock waiting for its window.
-        "GetCorpWelcomeMail" => Ok(keyval(vec![
-            ("welcomeMail", PyValue::Unicode(String::new())),
-            ("characterID", PyValue::None),
-            ("changeDate", PyValue::None),
-        ])),
+        "GetCorpWelcomeMail" => Ok(welcome_mail(reg, actor)),
+        "SetCorpWelcomeMail" => set_welcome_mail(reg, req),
         // The notice board: `GetBulletins` (iterated, each row wrapped in a
         // `KeyVal`), `AddBulletin` (also the edit, by keyword),
         // `DeleteBulletin`, `UpdateBulletinOrder` **[V]**, in
@@ -2704,8 +2735,24 @@ fn corp_registry(reg: &mut Registry, req: &Request<'_>) -> Option<Result<PyValue
                 .unwrap_or_else(|| Err(reg.no_method(req)))
         }
         // Truthiness tests on the corp Home tab for a player corp **[V]**
-        // (`corp_ui_home`). `[A]` on the defaults: Tranquility's.
-        "DoesMyCorpAcceptStructures" | "DoesCorpRestrictCorpMails" => Ok(PyValue::Bool(false)),
+        // (`corp_ui_home`). `[A]` on the defaults, both off: falsified by a
+        // newly founded corporation showing either switched on.
+        "DoesMyCorpAcceptStructures" => Ok(PyValue::Bool(
+            my_settings(reg, actor).is_some_and(|c| c.accept_structures),
+        )),
+        "DoesCorpRestrictCorpMails" => Ok(PyValue::Bool(
+            my_settings(reg, actor).is_some_and(|c| c.restrict_mail),
+        )),
+        "RegisterNewAcceptStructureSettings" => {
+            register_switch(reg, req, "change the structure setting", |c| {
+                &mut c.accept_structures
+            })
+        }
+        "RegisterNewCorpMailRestrictionSettings" => {
+            register_switch(reg, req, "restrict corporation mail", |c| {
+                &mut c.restrict_mail
+            })
+        }
         // CEO succession and closing a corp (SOC-C3): [`resign_from_ceo`].
         "ResignFromCEO" => resign_from_ceo(reg, req),
         // `len(...)` of it, for the `AskResignAsCEO` prompt's
@@ -3759,6 +3806,120 @@ fn member_ids_by_query(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
     Ok(PyValue::List(out))
 }
 
+/// The actor's player corporation.
+fn my_settings(reg: &Registry, actor: Option<i64>) -> Option<&Corporation> {
+    let m = reg.corporations.membership(actor?)?;
+    reg.corporations.get(m.corporation_id)
+}
+
+/// `GetCorpWelcomeMail()`: the three fields the welcome mail window reads
+/// **[V]**. `characterID` is `None` until a director has saved one.
+fn welcome_mail(reg: &Registry, actor: Option<i64>) -> PyValue {
+    let c = my_settings(reg, actor);
+    keyval(vec![
+        (
+            "welcomeMail",
+            PyValue::Unicode(c.map_or_else(String::new, |c| c.welcome_mail.clone())),
+        ),
+        ("characterID", opt_int(c.and_then(|c| c.welcome_by))),
+        ("changeDate", opt_int(c.and_then(|c| c.welcome_at))),
+    ])
+}
+
+/// `SetCorpWelcomeMail(text)`: a director writes it, cut at the mail body's
+/// limit, which is the edit box's own **[V]** (`welcomeMailWindow`). The
+/// client drops the answer and clears its cached copy on
+/// `OnCorporationWelcomeMailChanged` **[V]**.
+fn set_welcome_mail(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceError> {
+    let corp = director_corp(reg, req.actor, "change the welcome mail")?;
+    let text = capped(
+        Args::new(req).text(0).unwrap_or_default(),
+        crate::mail::MAX_BODY,
+    );
+    let now = crate::pyutil::filetime_now();
+    let Some(c) = reg.corporations.get_mut(corp) else {
+        return Err(denied("You are not in a player corporation."));
+    };
+    c.welcome_mail = text;
+    c.welcome_by = req.actor;
+    c.welcome_at = Some(now);
+    reg.dirty = true;
+    let to = reg.corporations.members_of(corp);
+    reg.push(WelcomeMailChanged {
+        to,
+        character_id: req.actor.unwrap_or_default(),
+        date: now,
+    });
+    Ok(PyValue::None)
+}
+
+/// `OnCorporationWelcomeMailChanged(characterID, changeDate)` to the members:
+/// the handlers of `base_corporation` and `welcomeMailWindow` **[V]**.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WelcomeMailChanged {
+    pub to: Vec<i64>,
+    pub character_id: i64,
+    pub date: i64,
+}
+
+impl crate::notify::Push for WelcomeMailChanged {
+    fn to_push(&self) -> (&'static str, Vec<PyValue>) {
+        (
+            "OnCorporationWelcomeMailChanged",
+            vec![PyValue::Int(self.character_id), PyValue::Int(self.date)],
+        )
+    }
+
+    fn audience(&self) -> Option<Vec<i64>> {
+        Some(self.to.clone())
+    }
+}
+
+/// Send the welcome mail to a pilot who just joined `corp`, from its CEO
+/// **[A]**, falsified by a live welcome mail with another sender. The subject
+/// is ours **[A]**: the client's window edits only the text.
+fn greet(reg: &mut Registry, corp: i64, member: i64) {
+    let Some(c) = reg
+        .corporations
+        .get(corp)
+        .filter(|c| !c.welcome_mail.is_empty() && c.ceo_id != member)
+    else {
+        return;
+    };
+    let draft = crate::mail::Draft {
+        sender: c.ceo_id,
+        to_chars: vec![member],
+        to_list: None,
+        to_corp: None,
+        title: capped(format!("Welcome to {}", c.name), crate::mail::MAX_SUBJECT),
+        body: c.welcome_mail.clone(),
+        reply_to: 0,
+        forwarded_from: 0,
+    };
+    if let Err(e) = crate::mail::send(reg, draft) {
+        crate::outln!("[corp] welcome mail not sent: {e:?}");
+    }
+}
+
+/// `RegisterNewAcceptStructureSettings(bool)` and
+/// `RegisterNewCorpMailRestrictionSettings(bool)`: a director's switches on
+/// the Home tab, which shows the new state when the call succeeds **[V]**.
+fn register_switch(
+    reg: &mut Registry,
+    req: &Request<'_>,
+    what: &str,
+    field: impl Fn(&mut Corporation) -> &mut bool,
+) -> Result<PyValue, ServiceError> {
+    let corp = director_corp(reg, req.actor, what)?;
+    let on = args::as_flag_lax(Args::new(req).get(0));
+    let Some(c) = reg.corporations.get_mut(corp) else {
+        return Err(denied("You are not in a player corporation."));
+    };
+    *field(c) = on;
+    reg.dirty = true;
+    Ok(PyValue::None)
+}
+
 /// `UpdateLogo(shape1, shape2, shape3, color1, color2, color3, typeface)`
 /// from the corp-details form **[V]** (`CorpDetails.Submit`). A director
 /// edits it. The form asks the pilot to accept `corpLogoChangeCost` first;
@@ -4027,6 +4188,11 @@ pub(crate) fn dev_join(reg: &mut Registry, actor: i64, ticker: &str) -> String {
         creator_id: actor,
         create_date: crate::pyutil::filetime_now(),
         deleted: false,
+        welcome_mail: String::new(),
+        welcome_by: None,
+        welcome_at: None,
+        restrict_mail: false,
+        accept_structures: false,
     };
     reg.corporations.corps.insert(corporation_id, corp);
     move_character(reg, actor, Some((corporation_id, CEO_ROLES)));
@@ -6048,6 +6214,169 @@ mod tests {
             .expect("an older member line");
         let m = old.membership(90_000_003).expect("read");
         assert_eq!((m.roles, m.grantable_roles, m.block_roles), (1, 0, false));
+    }
+
+    // -----------------------------------------------------------------------
+    // The Home tab's settings and the welcome mail
+
+    fn reg_call(
+        reg: &mut Registry,
+        actor: i64,
+        method: &str,
+        args: &[PyValue],
+    ) -> Result<PyValue, ServiceError> {
+        on(reg, actor, "corpRegistry", method, args)
+    }
+
+    fn join(reg: &mut Registry, corp: i64, who: i64) {
+        move_character(reg, who, Some((corp, 0)));
+    }
+
+    /// The mails filed for `who`: `(sender, body)`.
+    fn mails(reg: &Registry, who: i64) -> Vec<(i64, String)> {
+        crate::mail::slots(reg.deltas(), who)
+            .iter()
+            .filter_map(|s| crate::mail::message(reg.deltas(), s.id))
+            .map(|m| (m.sender, m.body))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_director_changes_the_settings_and_they_read_back() {
+        let (mut reg, _corp) = alice_and_bob_in_one_corp();
+        let calls = [
+            ("SetCorpWelcomeMail", uni("Hello")),
+            (
+                "RegisterNewCorpMailRestrictionSettings",
+                PyValue::Bool(true),
+            ),
+            ("RegisterNewAcceptStructureSettings", PyValue::Bool(true)),
+        ];
+        for (method, arg) in &calls {
+            let e = reg_call(&mut reg, BOB, method, std::slice::from_ref(arg)).unwrap_err();
+            assert_eq!(key_of(&e), "CrpAccessDenied", "{method}");
+        }
+        let get = |reg: &mut Registry, method: &str| reg_call(reg, BOB, method, &[]).unwrap();
+        assert_eq!(
+            get(&mut reg, "DoesCorpRestrictCorpMails"),
+            PyValue::Bool(false)
+        );
+        assert_eq!(
+            get(&mut reg, "DoesMyCorpAcceptStructures"),
+            PyValue::Bool(false)
+        );
+        let mail = get(&mut reg, "GetCorpWelcomeMail");
+        assert_eq!(attr(&mail, "characterID"), PyValue::None);
+        for (method, arg) in &calls {
+            reg_call(&mut reg, ALICE, method, std::slice::from_ref(arg)).expect("the CEO may");
+        }
+        assert_eq!(
+            get(&mut reg, "DoesCorpRestrictCorpMails"),
+            PyValue::Bool(true)
+        );
+        assert_eq!(
+            get(&mut reg, "DoesMyCorpAcceptStructures"),
+            PyValue::Bool(true)
+        );
+        let mail = get(&mut reg, "GetCorpWelcomeMail");
+        assert_eq!(attr(&mail, "welcomeMail"), uni("Hello"));
+        assert_eq!(attr(&mail, "characterID"), PyValue::Int(ALICE));
+    }
+
+    #[test]
+    fn an_npc_corporation_member_has_no_settings() {
+        let mut reg = two();
+        for method in [
+            "SetCorpWelcomeMail",
+            "RegisterNewCorpMailRestrictionSettings",
+            "RegisterNewAcceptStructureSettings",
+        ] {
+            let e = reg_call(&mut reg, BOB, method, &[PyValue::Bool(true)]).unwrap_err();
+            assert_eq!(key_of(&e), "CrpAccessDenied", "{method}");
+        }
+    }
+
+    #[test]
+    fn a_joiner_is_sent_the_welcome_mail_from_the_ceo_and_none_when_empty() {
+        let mut reg = two();
+        let corp = found(&mut reg, ALICE, "Rock Botherers", "ROCK").expect("founded");
+        join(&mut reg, corp, BOB);
+        assert!(mails(&reg, BOB).is_empty());
+        move_character(&mut reg, BOB, None);
+        reg_call(
+            &mut reg,
+            ALICE,
+            "SetCorpWelcomeMail",
+            &[uni("Bring a drill.")],
+        )
+        .unwrap();
+        join(&mut reg, corp, BOB);
+        assert_eq!(mails(&reg, BOB), [(ALICE, "Bring a drill.".to_owned())]);
+    }
+
+    #[test]
+    fn a_restricted_corporation_takes_corp_mail_from_officers_only() {
+        let (mut reg, corp) = alice_and_bob_in_one_corp();
+        let send = |reg: &mut Registry, who: i64| {
+            crate::mail::send(
+                reg,
+                crate::mail::Draft {
+                    sender: who,
+                    to_corp: Some(corp),
+                    title: "Op".to_owned(),
+                    ..Default::default()
+                },
+            )
+        };
+        send(&mut reg, BOB).expect("anyone may");
+        reg_call(
+            &mut reg,
+            ALICE,
+            "RegisterNewCorpMailRestrictionSettings",
+            &[PyValue::Bool(true)],
+        )
+        .unwrap();
+        assert_eq!(
+            send(&mut reg, BOB),
+            Err(crate::mail::Refusal::CorpMailRestricted)
+        );
+        send(&mut reg, ALICE).expect("the CEO");
+        reg.corporations.member_mut(BOB).expect("Bob").roles = crate::bulletins::ROLE_CHAT_MANAGER;
+        send(&mut reg, BOB).expect("a communications officer");
+    }
+
+    #[test]
+    fn the_settings_survive_the_records_and_an_older_row_still_reads() {
+        let (mut reg, corp) = alice_and_bob_in_one_corp();
+        reg_call(&mut reg, ALICE, "SetCorpWelcomeMail", &[uni("a\tb\nc")]).unwrap();
+        for method in [
+            "RegisterNewCorpMailRestrictionSettings",
+            "RegisterNewAcceptStructureSettings",
+        ] {
+            reg_call(&mut reg, ALICE, method, &[PyValue::Bool(true)]).unwrap();
+        }
+        let mut text = String::new();
+        reg.corporations.render(&mut text);
+        let mut back = Corporations::default();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            back.parse_record(&f).expect("a record we wrote");
+        }
+        assert_eq!(back, reg.corporations);
+
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("corp\t"))
+            .expect("the corp row");
+        let older: Vec<&str> = row.split('\t').take(22).collect();
+        let mut old = Corporations::default();
+        old.parse_record(&older).expect("an older corp row");
+        let c = old.get(corp).expect("read");
+        assert_eq!(
+            (c.welcome_mail.as_str(), c.welcome_by, c.restrict_mail),
+            ("", None, false)
+        );
+        assert!(!c.accept_structures);
     }
 
     // -----------------------------------------------------------------------

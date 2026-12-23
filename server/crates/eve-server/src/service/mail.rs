@@ -71,6 +71,9 @@ fn refusal(r: &Refusal) -> ServiceError {
         Refusal::UnknownRecipient(c) => info(&format!("There is no character {c} to mail.")),
         Refusal::Muted => info("You are muted on that mailing list."),
         Refusal::NotYourCorp => info("You can only mail your own corporation."),
+        Refusal::CorpMailRestricted => {
+            info("Only communications officers can mail the whole corporation.")
+        }
         Refusal::NotYourAlliance => {
             info("Only the CEO or a director of a corporation in the alliance can mail it.")
         }

@@ -864,15 +864,19 @@ pub enum Refusal {
     Muted,
     /// A corp the sender is not in.
     NotYourCorp,
+    /// The sender's corp keeps corp-wide mail to its officers.
+    CorpMailRestricted,
     /// An alliance the sender may not mail.
     NotYourAlliance,
 }
 
 /// Who a mail to `id` reaches, and whether `id` is a corporation. An
 /// alliance's mail needs the sender to be the CEO or a director of a member
-/// corporation **[A]**; a corporation's, only to be a member
-/// (`corpRegistry.DoesCorpRestrictCorpMails` answers `False` here, the
-/// client's "anyone may" default).
+/// corporation **[A]**; a corporation's, only to be a member, unless it
+/// restricts corp mail: then the CEO, a director or a communications officer
+/// (`corpRoleChatManager`). The client says "communications officers" only
+/// **[V]** (`corp_ui_home`); that directors count is **[A]**, falsified by a
+/// live restricted corporation refusing a director who has no other role.
 fn corp_audience(reg: &Registry, sender: i64, id: i64) -> Result<(Vec<i64>, bool), Refusal> {
     if reg.corporations().get(id).is_some() {
         let mine = reg
@@ -881,6 +885,14 @@ fn corp_audience(reg: &Registry, sender: i64, id: i64) -> Result<(Vec<i64>, bool
             .map(|m| m.corporation_id);
         if mine != Some(id) {
             return Err(Refusal::NotYourCorp);
+        }
+        let corp = reg.corporations().get(id);
+        let officer = reg.corporations().membership(sender).is_some_and(|m| {
+            m.roles & (crate::corp_roles::CORP_ROLE_DIRECTOR | crate::bulletins::ROLE_CHAT_MANAGER)
+                != 0
+        });
+        if corp.is_some_and(|c| c.restrict_mail && c.ceo_id != sender) && !officer {
+            return Err(Refusal::CorpMailRestricted);
         }
         return Ok((reg.corporations().members_of(id), true));
     }

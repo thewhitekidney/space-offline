@@ -178,6 +178,7 @@ Corp and social	An audit-log container keeps the settings its owner picks	built-
 Corp and social	Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members	built-unproved	mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters (a limit of ids per call [A], one row per character); unit tests; no client run yet	#296	3.9	
 Corp and social	Corp tools: asset search	built-unproved	service/corp_office.rs search_assets; tests a_search_*		3.9	No client run yet
 Corp and social	Corp tools: deliver to corp member	built-unproved	service/corp_office.rs deliver_to_corp_member; tests a_delivery_*, a_corporation_item_is_delivered_only_under_the_take_role		3.9	No client run yet
+Corp and social	Corp tools: welcome mail and Home tab switches	built-unproved	service/corp.rs set_welcome_mail, greet, register_switch; mail.rs corp_audience; tests a_joiner_is_sent_the_welcome_mail_*, a_restricted_corporation_*		3.9	Accepting structures is stored only; no client run yet
 Corp and social	Contacts and standings shown	client-proved	fci_r_rel_3 W10, fci_rel_fix W10			
 Corp and social	Mail from bots parsed and shown	client-proved	fci_doc_6 W10, fci_r_rel_4 W10			
 Corp and social	Coalitions and wars set by bot alliances	client-proved	fci_r_rel_5 W10			
