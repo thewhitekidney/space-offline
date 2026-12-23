@@ -145,6 +145,9 @@ pub struct Pocket {
     /// The anchors of the rooms placed so far, the entry room's first
     /// (Y-COMBAT, `combat_site`).
     pub anchors: Vec<[f64; 3]>,
+    /// A mission site's rooms that hold a squad, entry or not: the ones its
+    /// completion waits for. Empty for any other site.
+    pub rooms: std::collections::BTreeSet<i64>,
     pub groups: Vec<Group>,
     /// Kills of this pocket's NPCs ([`npc_killed`]).
     pub kills: u32,
@@ -469,29 +472,9 @@ fn squads_of(
     })
 }
 
-/// The rooms of `site_id`'s dungeon that hold a ship.
-fn squad_rooms(w: &Registry, site_id: i64) -> std::collections::BTreeSet<i64> {
-    (|| {
-        let inst = w.ext::<Sites>().get(site_id)?;
-        let d = w
-            .content()
-            .try_get::<dungeon_data::Table>()?
-            .dungeons
-            .get(&inst.dungeon_id)?;
-        let data = w.content().try_get::<crate::npc_data::Table>()?;
-        Some(
-            squads_of(w, d, data, site_id)
-                .iter()
-                .filter(|s| !s.squad.members.is_empty())
-                .map(|s| s.room)
-                .collect(),
-        )
-    })()
-    .unwrap_or_default()
-}
-
 /// A new instance's pocket: its room's R5 squads, none spawned yet.
 pub fn open(w: &Registry, inst: &Instance) -> Pocket {
+    let mut rooms = std::collections::BTreeSet::new();
     let groups = (|| {
         let room = inst.room_id?;
         let d = w
@@ -501,6 +484,10 @@ pub fn open(w: &Registry, inst: &Instance) -> Pocket {
             .get(&inst.dungeon_id)?;
         let data = w.content().try_get::<crate::npc_data::Table>()?;
         let squads = squads_of(w, d, data, inst.site_id);
+        if crate::mission::is_mission_site(inst.site_id) {
+            let held = squads.iter().filter(|s| !s.squad.members.is_empty());
+            rooms.extend(held.map(|s| s.room));
+        }
         let placed = |object: i64| {
             inst.objects
                 .iter()
@@ -516,6 +503,7 @@ pub fn open(w: &Registry, inst: &Instance) -> Pocket {
         seq: inst.seq,
         anchor: inst.anchor,
         anchors: vec![inst.anchor],
+        rooms,
         groups,
         kills: 0,
         rocks: inst
@@ -594,8 +582,10 @@ fn step(w: &mut Registry, site_id: i64, ft: BlueTime) {
             .iter()
             .filter(|id| w.rocks().get(**id).is_some())
             .count();
-        // **A mission is a kill mission**: its rocks and cans are scenery, so
-        // that a pilot with guns alone can finish it.
+        // **A mission is a kill mission**. `[A]` Its rocks and cans are
+        // scenery, so that a pilot with guns alone can finish it; falsified by
+        // a Tranquility mission that stays open until a rock is mined or a can
+        // is hacked.
         let mission = crate::mission::is_mission_site(site_id);
         let rocks = if mission { 0 } else { p.rocks.len() };
         // HK2: a data or relic site completes when its cans are hacked or
@@ -612,8 +602,7 @@ fn step(w: &mut Registry, site_id: i64, ft: BlueTime) {
         let base = (is_complete(&p.groups, p.kills, rocks, left) || harvested_out(w, &p, left))
             && {
                 if mission {
-                    let rooms = squad_rooms(w, site_id);
-                    crate::combat_site::rooms_unopened_among(w, site_id, &rooms) == 0
+                    crate::combat_site::rooms_unopened_among(w, site_id, &p.rooms) == 0
                 } else {
                     crate::combat_site::rooms_unopened(w, site_id) == 0
                 }
