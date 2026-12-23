@@ -273,7 +273,7 @@ pub fn charge_at(
 ///
 /// Stores what both gauge families are computed from and nothing they could
 /// compute themselves. See the module documentation for why this is the set.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct ShipDamage {
     profile: Profile,
     /// Attribute 264 as it was at `shield_stamp`.
@@ -283,6 +283,20 @@ pub struct ShipDamage {
     armor_damage: f64,
     /// Attribute 3.
     hull_damage: f64,
+    /// The typed damage the shield and the armour took since last read
+    /// ([`Self::take_felt`]).
+    felt: [Damage; 2],
+}
+
+/// The same health: what the layers have lately felt is not part of it.
+impl PartialEq for ShipDamage {
+    fn eq(&self, other: &Self) -> bool {
+        self.profile == other.profile
+            && self.shield_charge == other.shield_charge
+            && self.shield_stamp == other.shield_stamp
+            && self.armor_damage == other.armor_damage
+            && self.hull_damage == other.hull_damage
+    }
 }
 
 /// The layers, in the order damage reaches them.
@@ -426,7 +440,20 @@ impl ShipDamage {
             shield_stamp: now,
             armor_damage: 0.0,
             hull_damage: 0.0,
+            felt: [Damage::ZERO; 2],
         }
+    }
+
+    /// What `layer` took of each damage type, after its resonances and no more
+    /// than it had, since the last call; the count starts again from zero. The
+    /// hull keeps no count.
+    pub fn take_felt(&mut self, layer: Layer) -> Damage {
+        let i = match layer {
+            Layer::Shield => 0,
+            Layer::Armour => 1,
+            Layer::Hull => return Damage::ZERO,
+        };
+        std::mem::replace(&mut self.felt[i], Damage::ZERO)
     }
 
     /// A ship with its shield full and the given armour and structure damage
@@ -610,6 +637,14 @@ impl ShipDamage {
                 break;
             }
             let taken = effective.min(left);
+            if layer != Layer::Hull && taken > 0.0 {
+                let felt = &mut self.felt[usize::from(layer == Layer::Armour)];
+                let part = raw.through(res).scaled(taken / effective);
+                felt.em += part.em;
+                felt.explosive += part.explosive;
+                felt.kinetic += part.kinetic;
+                felt.thermal += part.thermal;
+            }
             match layer {
                 Layer::Shield => {
                     self.shield_charge -= taken;

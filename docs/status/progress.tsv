@@ -95,6 +95,7 @@ Modules	Webs, scramblers and points	client-proved	fci_tackle 2026-11-03 (regress
 Modules	ECM, sensor dampeners and target painters	client-proved	fci_ewar 2026-11-03 (regress-w21a); ewar.rs			
 Modules	Energy neutralizers and nosferatus	client-proved	fci_neut 11-03 (regress-w21b); ewar.rs tests			
 Modules	Tracking and guidance disruptors, remote sensor boost, remote tracking, ship and cargo scanners	client-proved	fci_ewar_2 W10			
+Modules	Reactive Armor and Shield Hardeners adapt to the damage taken; the Capital Emergency Hull Energizer hardens the hull and burns out	built-unproved	modules/adaptive.rs; modules/adaptive_tests.rs		3.3	The shift rule is assumed
 Modules	Micro Jump Drive	client-proved	fci_mjd W10			
 Modules	Warp disrupt probes and bubbles	client-proved	fci_bubble W10			Bubble rules are still assumptions
 Modules	Mobile Warp Disruptor: launch, anchor, lift, scoop	client-proved	fci_anchor_small 11-03			Needs the typedata section regenerated into a new bundle

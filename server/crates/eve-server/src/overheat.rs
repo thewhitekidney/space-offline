@@ -1123,6 +1123,44 @@ fn burn_out(w: &mut Registry, pilot: i64, ship: i64, module: i64, now: i64, via:
     }
 }
 
+/// A module that wears out by being used (the Emergency Hull Energizer): its
+/// damage becomes its hit points and its pilot is told. It runs on to the end
+/// of its cycle; [`burn_out_used`] takes it offline then.
+pub(crate) fn wear_out(w: &mut Registry, module: i64, now: i64) {
+    let Some(hp) = w.item(module).map(|i| module_hp_of(w, i)) else {
+        return;
+    };
+    let before = module_damage(w, module);
+    w.ext_mut::<Heat>().repairs.remove(&module);
+    w.ext_mut::<Heat>().put_damage(module, hp);
+    tell_damage(w, module, hp, before, now, Via::Answer);
+}
+
+/// The end of [`wear_out`]'s cycle: a module still burnt out goes offline.
+/// `told` is whether its pilot still flies the ship it is fitted to, in space.
+pub(crate) fn burn_out_used(
+    w: &mut Registry,
+    pilot: i64,
+    ship: i64,
+    module: i64,
+    told: bool,
+    now: i64,
+    via: crate::modules::Via,
+) {
+    let via = match via {
+        crate::modules::Via::Answer => Via::Answer,
+        crate::modules::Via::Clock => Via::Clock,
+    };
+    if !burnt_out(w, module) {
+        return;
+    }
+    if told {
+        burn_out(w, pilot, ship, module, now, via);
+    } else {
+        crate::modules::set_online_kept(w, module, false);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Repair
 // ---------------------------------------------------------------------------

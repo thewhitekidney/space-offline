@@ -61,6 +61,8 @@ use eve_marshal::PyValue;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+pub(crate) mod adaptive;
+
 /// `const.effectOnline` `[V]` (`dogmaeffects[16]`). The one effect every
 /// module has, and the one `ModuleButton.Update` turns into
 /// `ShowOnline`/`ShowOffline` (`smb:1505`).
@@ -817,6 +819,9 @@ pub struct Modules {
     /// kept beside the first so that it costs the shared `Registry` no field
     /// of its own.
     drones: crate::drones::Drones,
+    /// What the running Reactive hardeners and energizers carry
+    /// ([`adaptive`]).
+    adaptive: adaptive::Tracked,
 }
 
 impl Modules {
@@ -919,6 +924,7 @@ impl Modules {
         self.fired.remove(&module_id);
         self.reloading.remove(&module_id);
         self.winding_down.remove(&module_id);
+        self.adaptive.forget(module_id);
     }
 
     /// When this module's reload ends, if it is reloading at `now`.
@@ -2288,6 +2294,8 @@ pub(crate) fn spend_npc_capacitor(
 fn advance(w: &mut Registry, now: i64, via: Via) -> usize {
     let mut out: Vec<ModulePush> = Vec::new();
     let mut steps = 0;
+    // A Reactive hardener or an energizer that stopped outside this function.
+    adaptive::sweep(w, now, via);
     // A disintegrator that stopped, however it did, loses its ramp. The sweep
     // runs first: the tick that stopped it has since handed its last volleys to
     // `combat::tick`, which reads the ramp by cycle index.
@@ -2544,6 +2552,7 @@ fn advance(w: &mut Registry, now: i64, via: Via) -> usize {
                     charge_type_id,
                 });
                 out.extend(spool_step(w, &r, r.cycles, at));
+                adaptive::cycle(w, &r, at, &mut defended, &mut out);
             }
         }
     }
@@ -2564,6 +2573,8 @@ fn advance(w: &mut Registry, now: i64, via: Via) -> usize {
     for ((character_id, ship_id), before) in defended {
         defense_changed(w, via, character_id, ship_id, &before, now);
     }
+    // And one that stopped at a boundary above.
+    adaptive::sweep(w, now, via);
     crate::drones::restat_many(w, &nav_ships);
     for (character_id, ship_id) in slowed.keys().copied().collect::<Vec<_>>() {
         // Told only when the flight numbers moved: a siege ending under a
@@ -2756,6 +2767,8 @@ pub fn activate(
             vec![("modulename", type_arg(f.type_id))],
         ));
     }
+    // A burnt-out module does not run until it is repaired.
+    crate::overheat::refuse_online(w, module_id)?;
     check_reactivation(w, f.ship_id, module_id, f.type_id, now)?;
     check_group_active(w, f.ship_id, module_id, f.type_id)?;
     // CLOAK-1: nothing but a probe launcher runs while cloaked; the cloak
@@ -3022,6 +3035,7 @@ pub fn activate(
         motion_changed(w, Via::Answer, f.character_id, f.ship_id, flew);
     }
     crate::drones::restat(w, f.ship_id);
+    adaptive::start(w, &running, now);
     defense_changed(w, Via::Answer, f.character_id, f.ship_id, &defended, now);
     if crate::cyno::is_cyno(effect.effect_id) {
         // The first cycle's ozone, the field's ball and the fleet's beacon.
@@ -6806,6 +6820,8 @@ mod tests {
 
 #[cfg(test)]
 mod aberrant_tests;
+#[cfg(test)]
+mod adaptive_tests;
 #[cfg(test)]
 mod defense_tests;
 #[cfg(test)]

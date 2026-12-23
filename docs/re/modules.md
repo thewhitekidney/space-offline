@@ -935,6 +935,27 @@ the module locked in `invCache` with no timeout and no message. Every
   `NEUT` joined `npc_gen::SUPPORTED`. 6882 (NPC nosferatu) is not done: its
   types fly as rats without it [A].
 
+### 7.9 Reactive hardeners and the Emergency Hull Energizer (`modules/adaptive.rs`)
+
+`adaptiveArmorHardener` (4928), `adaptiveShieldHardener` (13096) and
+`emergencyHullEnergizer` (6484) are Python effects with no `modifierInfo`
+`[V]` (`adaptiveHardener.py`, `emergencyHullEnergizer.py`). The hardeners
+multiply the ship's four resonances of one layer by the module's own
+(`dgmAssPreMul`, stacking penalised). The client's `_SetDamageStats` is empty,
+so the server adapts them: at each cycle boundary the module's four resonances
+move by `resistanceShiftAmount` (1849) points toward the damage its layer took
+in that cycle, the sum of the four unchanged, and both the module's and the
+ship's values are pushed. A stop returns the module to its own values.
+`[A]` the rule itself (`modules::adaptive::shift`): falsified by a recorded
+cycle-by-cycle resonance of a live hardener that differs. `[A]` a new
+activation starts even: falsified by a hardener that keeps its spread.
+
+The energizer multiplies the hull's resonances (`dgmAssPostMul`) by the
+module's 974..977 for one cycle, and sets the module's damage to its hit
+points at activation `[V]`. `[A]` it goes offline when that cycle ends, not at
+once: falsified by a live energizer that stops the moment it starts. A
+burnt-out module is refused activation until repaired.
+
 ## 8. Falsifiable tests
 
 Properties, not our implementation. Each one can be written against a

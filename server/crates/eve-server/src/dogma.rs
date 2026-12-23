@@ -167,6 +167,12 @@ pub mod effect {
     pub const SLOT_MODIFIER: i64 = 3774;
     /// `warpDisruptSphere` (BUBBLES-SB): a Heavy Interdictor's field.
     pub const WARP_DISRUPT_SPHERE: i64 = 3380;
+    /// `adaptiveArmorHardener` and `adaptiveShieldHardener`: the Reactive
+    /// hardeners (`crate::modules::adaptive`).
+    pub const ADAPTIVE_ARMOR_HARDENER: i64 = 4928;
+    pub const ADAPTIVE_SHIELD_HARDENER: i64 = 13096;
+    /// `emergencyHullEnergizer`.
+    pub const EMERGENCY_HULL_ENERGIZER: i64 = 6484;
     /// `hardPointModifierEffect` (T3-D): `turretHardPointModifier` and
     /// `launcherHardPointModifier` onto the hull's hardpoints; also Python.
     pub const HARDPOINT_MODIFIER: i64 = 3773;
@@ -1031,6 +1037,20 @@ impl<'t> Eval<'t> {
                     self.warp_disrupt_sphere(i);
                     continue;
                 }
+                // The Reactive hardeners and the Emergency Hull Energizer are
+                // Python effects too.
+                if let Some(changes) = crate::modules::adaptive::modifiers(effect_id) {
+                    for &(op, attr, source) in changes {
+                        self.mods.push(Mod {
+                            op,
+                            attr,
+                            aim: Aim::Item(SHIP),
+                            source: Source::Attr(i, source),
+                            source_category: Some(self.nodes[i].category),
+                        });
+                    }
+                    continue;
+                }
                 // The client's `migratedeffects` Python effects: a skill's
                 // damage and rate-of-fire bonuses, which carry no
                 // `modifierInfo` (K-MSKILL).
@@ -1892,7 +1912,9 @@ pub fn sheet(w: &Registry, ship_id: i64) -> Option<Arc<Sheet>> {
     );
     // Mutated modules' rolls (#71): one set lookup per fitted module, so a
     // ship with none builds an empty `Vec` and pays nothing more.
-    let dynamic = crate::dynamic_item::dynamic_of(w, &modules);
+    let mut dynamic = crate::dynamic_item::dynamic_of(w, &modules);
+    // What a running Reactive hardener has shifted its resonances to.
+    crate::modules::adaptive::merge(w, &modules, &mut dynamic);
     if let Some(ship_type) = ship_type
         && let Ok(c) = cache.lock()
         && let Some((key, held, held_dyn, s)) = c.get(&ship_id)
