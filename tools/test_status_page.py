@@ -95,6 +95,12 @@ class TestProofs(unittest.TestCase):
         self.assertIn("**1 of 3** client-proved features have passed on client build 1000002", sp.proofs_line(rows, proofs))
         self.assertEqual(sp.proofs_line(rows, {}), "")
 
+    def test_a_scenario_without_a_record_is_named_and_not_counted(self):
+        proofs = {"fci_alpha": ("1000002", "2000-02-01")}
+        half = row(evidence="fci_alpha W2, fci_delta W2")
+        self.assertIn("(build 1000002, 2000-02-01; 1 scenario(s) without a recorded pass)", sp.row_line(half, proofs))
+        self.assertIn("**0 of 1**", sp.proofs_line([half], proofs))
+
     def test_a_malformed_build_is_refused(self):
         run = self.run_of("a", ("fci_alpha", 0))
         with self.assertRaises(sp.Bad):

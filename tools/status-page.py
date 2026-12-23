@@ -480,6 +480,11 @@ def read_proofs(root: str) -> dict[str, tuple[str, str]]:
     return out
 
 
+def unrecorded(r: dict, proofs: dict[str, tuple[str, str]], known: set[str]) -> int:
+    """How many scenarios the row cites have no recorded pass."""
+    return sum(c not in proofs for c in scenarios_in(r["evidence"], known))
+
+
 def proof_of(r: dict, proofs: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
     """What a client-proved row rests on: the oldest (build, date) among its scenarios' newest
     recorded passes, so one fresh scenario cannot hide a stale one."""
@@ -515,7 +520,8 @@ def proofs_line(rows: list[dict], proofs: dict[str, tuple[str, str]]) -> str:
         return ""
     newest = max((b for b, _ in proofs.values()), key=int)
     proved = [r for r in rows if r["state"] == "client-proved"]
-    on = sum((proof_of(r, proofs) or ("",))[0] == newest for r in proved)
+    known = {n.split("@")[0] for n in proofs}
+    on = sum((proof_of(r, proofs) or ("",))[0] == newest and not unrecorded(r, proofs, known) for r in proved)
     return (f"**{on} of {len(proved)}** client-proved features have passed on client build {newest}; "
             "the others on an older one, or before builds were recorded (each line below says which).")
 
@@ -523,7 +529,9 @@ def proofs_line(rows: list[dict], proofs: dict[str, tuple[str, str]]) -> str:
 def row_line(r: dict, proofs: dict[str, tuple[str, str]] | None = None) -> str:
     mark = "x" if r["state"] in FINISHED else " "
     proof = proof_of(r, proofs or {})
-    on = f" (build {proof[0]}, {proof[1]})" if proof else ""
+    gap = unrecorded(r, proofs or {}, {n.split("@")[0] for n in proofs or {}}) if proof else 0
+    more = f"; {gap} scenario(s) without a recorded pass" if gap else ""
+    on = f" (build {proof[0]}, {proof[1]}{more})" if proof else ""
     bits = [f"- [{mark}] {r['feature']}: *{r['state']}*{on}, {r['evidence']}"]
     if issue_text(r["issue"]):
         bits.append(f" ({issue_text(r['issue'])})")
