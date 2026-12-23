@@ -363,6 +363,17 @@ fn immobile(w: &Registry, ship_id: i64, type_id: i64) -> bool {
         .is_some_and(|h| h.max_velocity <= 0.0)
 }
 
+/// `entityOverviewShipGroupID`: the ship class an NPC type stands for.
+const ATTR_ENTITY_SHIP_GROUP: i64 = 1766;
+
+/// Whether a ship type is a capital: a ship by its group, an NPC (an entity
+/// type, whose group is its faction's) by the ship class it names.
+fn is_capital(w: &Registry, type_id: i64) -> bool {
+    crate::typedata::is_capital_hull_in(w.content(), type_id)
+        || crate::typedata::attribute_in(w.content(), type_id, ATTR_ENTITY_SHIP_GROUP)
+            .is_some_and(|g| crate::typedata::is_capital_group(g as i64))
+}
+
 /// **The ships a field takes with it**, nearest first, chosen before anything
 /// moves. The module header has the rules.
 fn neighbours(w: &Registry, r: &Running, generator: &Presence, at: i64) -> Vec<Mover> {
@@ -396,7 +407,7 @@ fn neighbours(w: &Registry, r: &Running, generator: &Presence, at: i64) -> Vec<M
                 ship: p.ship_id,
                 from: p.motion.position,
             };
-            let capital = crate::typedata::is_capital_hull_in(w.content(), type_id);
+            let capital = is_capital(w, type_id);
             Some((gap, mover, capital))
         })
         .collect();
@@ -413,6 +424,40 @@ fn neighbours(w: &Registry, r: &Running, generator: &Presence, at: i64) -> Vec<M
         .map(|(_, m, _)| m)
         .take(cap)
         .collect()
+}
+
+/// **A landed ship's late arrival batch is off** once it is moved: the
+/// observers' `SetBallPosition` + `SetBallVelocity 0` + `Stop` is booked to
+/// run late on purpose, and would put the ship back where it landed. A ship
+/// that has a warp ordered keeps its own.
+fn drop_warp_settles(w: &mut Registry, ships: &[Mover]) {
+    let landed: Vec<i64> = ships
+        .iter()
+        .filter(|m| {
+            w.roster()
+                .get(m.key)
+                .is_some_and(|p| !p.motion.warp_commanded())
+        })
+        .map(|m| m.ship)
+        .collect();
+    w.cancel_scheduled(|p| {
+        landed
+            .iter()
+            .any(|&ship| crate::service::space::is_warp_settle(p, ship))
+    });
+}
+
+/// Whether `viewer`, whose ship is at `ego`, is shown the flash of `m`'s
+/// jump: the client holds the ball, or the arrival is on its grid. A client
+/// whose park is not modelled is judged by distance alone.
+fn sees_jump(w: &Registry, viewer: i64, ego: [f64; 3], m: &Mover, to: [f64; 3]) -> bool {
+    if m.key == viewer || crate::grid::on_grid(ego, to, false) {
+        return true;
+    }
+    match w.ext::<crate::grid::Parks>().of(viewer) {
+        Some(park) => park.contains(&m.ship),
+        None => crate::grid::on_grid(ego, m.from, false),
+    }
 }
 
 /// Put every ship of `ships` `offset` from where it is: one `SetBallPosition`
@@ -432,9 +477,19 @@ fn relocate(
             point: add(m.from, offset),
         })
         .collect();
+    drop_warp_settles(w, ships);
     for (m, action) in ships.iter().zip(&actions) {
         if let Some(pr) = w.roster_mut().get_mut(m.key) {
             pr.motion.after(*action);
+            // A ship still aligning warps from where it now is.
+            if let crate::destiny::Mode::Warp {
+                goto,
+                total_distance,
+                ..
+            } = &mut pr.motion.mode
+            {
+                *total_distance = crate::space_state::distance(pr.motion.position, *goto);
+            }
         }
         // An NPC's leash is measured from its home: it goes along, or the
         // rat would turn back at once. One already flying home keeps the
@@ -462,6 +517,9 @@ fn relocate(
             }
         };
         for m in ships {
+            if !sees_jump(w, viewer, ego, m, add(m.from, offset)) {
+                continue;
+            }
             emit(
                 w,
                 clock,

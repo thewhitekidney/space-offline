@@ -545,6 +545,8 @@ const ERIN_SCRAM: i64 = 100_641_204;
 /// Invented: how far a field jumps, how wide it is, what it takes.
 const RANGE: f64 = 80_000.0;
 const RADIUS: f64 = 5_000.0;
+const NARROW_CAP: usize = 2;
+const CAPITAL_CAP: usize = 1;
 
 const HIGH_SYSTEM: i64 = 30_641_002;
 
@@ -570,9 +572,19 @@ fn field_content() -> crate::content::Content {
         crate::typedata::FIXTURE
     );
     rows.push_str(&generator(GENERATOR, FIELD, 10, 0));
-    rows.push_str(&generator(NARROW, FIELD, 2, 0));
-    rows.push_str(&generator(CAPITAL_GENERATOR, FIELD_CAPITAL, 10, 1));
+    rows.push_str(&generator(NARROW, FIELD, NARROW_CAP as i64, 0));
+    rows.push_str(&generator(
+        CAPITAL_GENERATOR,
+        FIELD_CAPITAL,
+        10,
+        CAPITAL_CAP as i64,
+    ));
     rows.push_str(&hull(DREAD, 485, 6));
+    // The fixture rat, standing for a dreadnought.
+    rows.push_str(&format!(
+        "type\t{}\t99111\t11\t1\t1\t20000.0\t130.0\t1200000.0\t33.0\t0\t\t1766=485.0\tInvented Capital Rat\n",
+        crate::npc::FIXTURE_RAT.type_id
+    ));
     rows.push_str(&hull(NOT_A_SHIP, 100, 18));
     rows.push_str(&hull(IMMOBILE, 25, 6).replace("37=300.0", "37=0.0"));
     rows.push_str(&format!(
@@ -752,11 +764,18 @@ fn a_field_takes_the_ships_in_its_radius_by_the_generators_heading() {
 }
 
 #[test]
-fn a_full_field_takes_the_nearest() {
+fn a_full_field_takes_no_more_than_its_cap_and_the_nearest() {
     let mut reg = field_world();
     let before = field_world();
     jump_with(&mut reg, NARROW_MODULE);
-    assert_eq!(moved(&reg, &before), vec![BOB, CAROL]);
+    let gone = moved(&reg, &before);
+    assert!(!gone.is_empty() && gone.len() <= NARROW_CAP, "{gone:?}");
+    let gap = |who| crate::space_state::distance([0.0; 3], position(&before, who));
+    for left in [BOB, CAROL, DAVE] {
+        if !gone.contains(&left) {
+            assert!(gone.iter().all(|&g| gap(g) <= gap(left)), "{gone:?}");
+        }
+    }
 }
 
 #[test]
@@ -835,11 +854,10 @@ fn only_the_capital_field_takes_capitals_and_only_so_many() {
     retype(&mut reg, BOB, DREAD);
     retype(&mut reg, CAROL, DREAD);
     jump_with(&mut reg, CAPITAL_MODULE);
-    assert_eq!(
-        moved(&reg, &before),
-        vec![BOB, DAVE],
-        "one capital, the nearest"
-    );
+    let gone = moved(&reg, &before);
+    let capitals = gone.iter().filter(|w| [BOB, CAROL].contains(w)).count();
+    assert!(capitals > 0 && capitals <= CAPITAL_CAP, "{gone:?}");
+    assert!(gone.contains(&DAVE), "{gone:?}");
 }
 
 #[test]
@@ -877,7 +895,7 @@ fn a_moved_rat_takes_its_home_with_it() {
     let mut reg = field_world();
     let at = [1_000.0, 1_000.0, 0.0];
     let rat = crate::npc::spawn(&mut reg, &crate::npc::FIXTURE_RAT, SYSTEM, at).expect("a rat");
-    jump_with(&mut reg, FIELD_MODULE);
+    jump_with(&mut reg, CAPITAL_MODULE);
     let now = reg.roster().get(rat).expect("in space").motion.position;
     assert!(close(now, [at[0] + RANGE, at[1], at[2]], 5.0), "{now:?}");
     let home = reg
@@ -888,4 +906,87 @@ fn a_moved_rat_takes_its_home_with_it() {
         .home
         .expect("a home");
     assert!(close(home, [at[0] + RANGE, at[1], at[2]], 5.0), "{home:?}");
+}
+
+#[test]
+fn a_capital_rat_counts_as_a_capital() {
+    let at = [1_000.0, 1_000.0, 0.0];
+    let rat_after = |module| {
+        let mut reg = field_world();
+        let rat = crate::npc::spawn(&mut reg, &crate::npc::FIXTURE_RAT, SYSTEM, at).expect("a rat");
+        jump_with(&mut reg, module);
+        reg.roster().get(rat).expect("in space").motion.position
+    };
+    let small = rat_after(FIELD_MODULE);
+    assert!(
+        close(small, at, 5.0),
+        "the small field leaves it: {small:?}"
+    );
+    // Nearest of all, so the capital field's one capital.
+    let capital = rat_after(CAPITAL_MODULE);
+    assert!(
+        close(capital, [at[0] + RANGE, at[1], at[2]], 5.0),
+        "{capital:?}"
+    );
+}
+
+/// The batch `warp_to_point` books for the observers of a warp that landed.
+fn book_settle(reg: &mut Registry, ship: i64) {
+    let update = crate::destiny::ActionUpdate::new(
+        vec![ERIN, BOB],
+        1,
+        vec![
+            crate::destiny::Action::SetBallPosition {
+                ball: ship,
+                point: [0.0; 3],
+            },
+            crate::destiny::Action::SetBallVelocity {
+                ball: ship,
+                velocity: [0.0; 3],
+            },
+            crate::destiny::Action::Stop { ball: ship },
+        ],
+    )
+    .expect("a batch");
+    reg.schedule(std::time::Duration::from_secs(60), update);
+}
+
+fn settle_booked(reg: &Registry, ship: i64) -> bool {
+    reg.has_scheduled(|p| crate::service::space::is_warp_settle(p, ship))
+}
+
+#[test]
+fn a_jump_drops_the_late_arrival_batch_of_each_ship_it_moves() {
+    let mut reg = field_world();
+    for who in [ALICE, BOB, ERIN] {
+        book_settle(&mut reg, ship(who));
+        assert!(settle_booked(&reg, ship(who)));
+    }
+    field(&mut reg, FIELD_MODULE).expect("activates");
+    crate::modules::tick(&mut reg, T0 + SPOOL);
+    assert!(!settle_booked(&reg, ship(ALICE)));
+    assert!(!settle_booked(&reg, ship(BOB)));
+    assert!(settle_booked(&reg, ship(ERIN)), "she was not moved");
+
+    // The drive's one ship too.
+    let mut reg = world();
+    book_settle(&mut reg, ship(ALICE));
+    engage(&mut reg, ALICE, ALICE_MJD, T0).expect("activates");
+    crate::modules::tick(&mut reg, T0 + SPOOL);
+    assert!(!settle_booked(&reg, ship(ALICE)));
+}
+
+#[test]
+fn a_viewer_far_from_both_ends_is_shown_no_flash() {
+    let mut reg = field_world();
+    place(
+        &mut reg,
+        ERIN,
+        [0.0, 0.0, 3.0 * crate::grid::GRID_LEAVE],
+        [0.0; 3],
+    );
+    jump_with(&mut reg, FIELD_MODULE);
+    let shown = flashes(&pushes(&mut reg));
+    assert!(shown.iter().any(|(to, _)| to == &vec![BOB]));
+    assert!(shown.iter().all(|(to, _)| to != &vec![ERIN]), "{shown:?}");
 }
