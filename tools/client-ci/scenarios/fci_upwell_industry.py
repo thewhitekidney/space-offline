@@ -1488,7 +1488,7 @@ def eoci_main(EOCI_NAME):
         tid = tids[0]
         name = 'Fci Keep ' + uniq(4)
         gm_check('/upwell spawn puts an online structure beside the ship',
-                 '/upwell spawn astrahus ' + name, expect=['online'])
+                 '/upwell spawn %s %s' % (TYPE_NAME.lower(), name), expect=['online'])
         got, _w = wait_for(lambda: slims_where(park, lambda s: s.typeID == tid), timeout_ms=30000)
         precondition('the structure is a slim in the park', bool(got))
         if not got:
