@@ -459,7 +459,21 @@ fn grant(
             if factor != 1.0 && isk <= 0.0 {
                 continue;
             }
-            crate::service::corp_wallet::credit_taxed(w, ch, isk, ref_id, agent.id, mission);
+            // A safe-sec agent's ISK is taxed, a career agent's is not. The
+            // reward the agency and the dialogue show stays gross: the
+            // client's banner says it is reduced **[V]**.
+            let tax = agent
+                .system
+                .filter(|_| agent.agent_type != crate::storyline::TYPE_CAREER)
+                .map_or(0.0, |system| {
+                    crate::market_fees::security_tax(
+                        w,
+                        system,
+                        crate::market_fees::AGENT_MISSION_SECURITY_TAX,
+                        isk,
+                    )
+                });
+            crate::service::corp_wallet::credit_taxed(w, ch, isk, tax, ref_id, agent.id, mission);
             continue;
         }
         let Some(station) = agent
@@ -760,6 +774,110 @@ mod tests {
         let row = row(Scale::Security, 1);
         assert_eq!(w.npc_standing(ME, AGENT), row.agent_gain);
         assert_eq!(w.npc_standing(ME, CORP), row.corp_gain);
+    }
+
+    /// A taxed player corporation with [`ME`] as its founder.
+    fn in_a_taxing_corp(w: &mut Registry, rate: f64) -> i64 {
+        w.character_mut(ME).unwrap().balance = 100_000_000.0;
+        let u = |s: &str| PyValue::Unicode(s.to_owned());
+        let mut args = vec![
+            u("Reward Test"),
+            u("REWT"),
+            u("We fly."),
+            u("http://"),
+            PyValue::Real(rate),
+            PyValue::Int(419),
+        ];
+        args.extend(std::iter::repeat_n(PyValue::None, 6));
+        args.extend([
+            PyValue::Bool(true),
+            PyValue::Bool(false),
+            PyValue::Real(0.0),
+        ]);
+        w.dispatch(&crate::service::Request {
+            service: "corpRegistry",
+            method: "AddCorporation",
+            args: &args,
+            kwargs: &[],
+            bind_params: None,
+            actor: Some(ME),
+        })
+        .expect("founded");
+        w.character(ME).expect("a pilot").corporation_id
+    }
+
+    #[test]
+    fn a_safe_sec_agents_isk_is_taxed_and_a_career_agents_is_not() {
+        use crate::market_fees::{AGENT_MISSION_SECURITY_TAX, cents, with_security};
+        let career = crate::storyline::TYPE_CAREER;
+        for (sec, agent_type, taxed) in [
+            (0.96, pool::TYPE_BASIC, true),
+            (0.94, pool::TYPE_BASIC, false),
+            (0.96, career, false),
+        ] {
+            let mut w = with_security(world(), &[(39_000_001, sec)]);
+            let m = missions()[0].clone();
+            let gross = 100_000.0;
+            let who = Agent {
+                agent_type,
+                ..agent(1)
+            };
+            let before = balance(&w);
+            let n = w.journal().entries().len();
+            grant(
+                &mut w,
+                ME,
+                &who,
+                m.id,
+                &[(TYPE_CREDITS, gross as i64)],
+                REF_AGENT_MISSION_REWARD,
+            );
+            let tax = if taxed {
+                cents(gross * AGENT_MISSION_SECURITY_TAX)
+            } else {
+                0.0
+            };
+            assert_eq!(balance(&w) - before, gross - tax, "{sec} {agent_type}");
+            let row = &w.journal().entries()[n];
+            assert_eq!(row.amount, gross - tax);
+            let want = if taxed {
+                format!("{{securityTaxAmount: {tax:.2}, grossRewardAmount: {gross:.2}}}")
+            } else {
+                String::new()
+            };
+            assert_eq!(row.description, want);
+        }
+    }
+
+    #[test]
+    fn the_corporation_takes_its_cut_of_what_the_security_tax_leaves() {
+        use crate::market_fees::{AGENT_MISSION_SECURITY_TAX, cents, with_security};
+        let mut w = with_security(world(), &[(39_000_001, 0.96)]);
+        let corp = in_a_taxing_corp(&mut w, 0.1);
+        let gross = 1_000_000.0;
+        let before = balance(&w);
+        let n = w.journal().entries().len();
+        grant(
+            &mut w,
+            ME,
+            &agent(1),
+            1,
+            &[(TYPE_CREDITS, 1_000_000)],
+            REF_AGENT_MISSION_REWARD,
+        );
+        let tax = cents(gross * AGENT_MISSION_SECURITY_TAX);
+        let cut = cents((gross - tax) * 0.1);
+        assert_eq!(balance(&w) - before, gross - tax - cut);
+        let row = w.journal().entries()[n..]
+            .iter()
+            .find(|e| e.wallet() == ME)
+            .expect("the reward row");
+        assert_eq!(
+            row.description,
+            format!(
+                "{{93: [{corp}, {cut:.2}], securityTaxAmount: {tax:.2}, grossRewardAmount: {gross:.2}}}"
+            )
+        );
     }
 
     #[test]

@@ -455,20 +455,27 @@ pub(crate) fn stamped(base: &str, ref_type: i64, skim: Option<Skim>) -> String {
 }
 
 /// Pay `character` an amount of ISK the corporation taxes (an agent's
-/// reward): skim, credit the net, journal it stamped. The payer is
-/// `counterparty` (the agent). Answers the new balance.
+/// reward): take off `security_tax` (the safe-sec tax, 0 for none; it leaves
+/// the economy), skim the corporation's cut from the remainder **[A]**
+/// (falsified by a live row with both), credit the net, journal it stamped.
+/// The payer is `counterparty` (the agent). Answers the new balance.
 pub(crate) fn credit_taxed(
     reg: &mut Registry,
     character: i64,
     gross: f64,
+    security_tax: f64,
     ref_type: i64,
     counterparty: i64,
     reference: i64,
 ) -> Option<f64> {
     reg.character(character)?;
-    let skim = skim(reg, Via::Call, character, gross, ref_type, reference);
-    let net = gross - skim.map_or(0.0, |s| s.tax);
-    let description = stamped("", ref_type, skim);
+    let taxable = gross - security_tax;
+    let skim = skim(reg, Via::Call, character, taxable, ref_type, reference);
+    let net = taxable - skim.map_or(0.0, |s| s.tax);
+    let mut description = stamped("", ref_type, skim);
+    if security_tax > 0.0 {
+        description = cw::stamp_security(&description, security_tax, "grossRewardAmount", gross);
+    }
     char_post(
         reg,
         Via::Call,
@@ -1499,7 +1506,7 @@ mod tests {
         let (mut reg, corp) = world();
         reg.corporations.get_mut(corp).unwrap().tax_rate = 0.10;
         let before = wallet_of(&reg, BOB);
-        let paid = credit_taxed(&mut reg, BOB, 1_000_000.0, 33, 3_999_201, 77).unwrap();
+        let paid = credit_taxed(&mut reg, BOB, 1_000_000.0, 0.0, 33, 3_999_201, 77).unwrap();
         assert_eq!(paid, before + 900_000.0);
         assert_eq!(corp_isk(&reg, corp, 1000), 100_000.0);
         let row = reg

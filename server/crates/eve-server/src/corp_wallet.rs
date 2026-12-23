@@ -587,6 +587,20 @@ pub fn stamp(base: &str, tax_ref: i64, corp: i64, tax: f64) -> String {
     }
 }
 
+/// A payout row's description with a safe-sec tax stamped in:
+/// `{<the rest>, securityTaxAmount: T, <gross_key>: G}`, the two keys the
+/// client needs to derive the tax's own line
+/// (`transactionsUtil._GetDerivedSecurityTaxTransaction`; `gross_key` is
+/// `grossRewardAmount` or `grossBountyAmount`) **[V]**.
+pub fn stamp_security(base: &str, tax: f64, gross_key: &str, gross: f64) -> String {
+    let entry = format!("securityTaxAmount: {tax:.2}, {gross_key}: {gross:.2}");
+    let base = base.trim();
+    match base.strip_prefix('{').and_then(|b| b.strip_suffix('}')) {
+        Some(rest) if !rest.trim().is_empty() => format!("{{{}, {entry}}}", rest.trim()),
+        _ => format!("{{{entry}}}"),
+    }
+}
+
 /// A YAML double-quoted scalar for `text`, safe in a flow mapping.
 pub fn yaml_quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);

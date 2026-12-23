@@ -312,18 +312,37 @@ fn pay_one(
     w.character(character)?;
     // CORP-W: the corporation's cut goes to its Master Wallet; the row is the
     // net, with the tax stamped in for the client's derived tax line.
+    // The safe-sec tax leaves the economy first; the corporation's cut is of
+    // the remainder **[A]** (falsified by a live row with both). The kill
+    // pushes stayed gross **[A]** (falsified by a live push showing net).
+    let security_tax = crate::market_fees::security_tax(
+        w,
+        system,
+        crate::market_fees::NPC_BOUNTY_SECURITY_TAX,
+        p.amount,
+    );
+    let taxable = p.amount - security_tax;
     let skim = crate::service::corp_wallet::skim(
         w,
         crate::service::corp_wallet::Via::Clock,
         character,
-        p.amount,
+        taxable,
         REF_BOUNTY_PRIZES,
         system,
     );
-    let description =
+    let mut description =
         crate::service::corp_wallet::stamped(&p.description(), REF_BOUNTY_PRIZES, skim);
+    if security_tax > 0.0 {
+        description = crate::corp_wallet::stamp_security(
+            &description,
+            security_tax,
+            "grossBountyAmount",
+            p.amount,
+        );
+    }
+    let net = taxable - skim.map_or(0.0, |s| s.tax);
     let c = w.character_mut(character)?;
-    c.balance += p.amount - skim.map_or(0.0, |s| s.tax);
+    c.balance += net;
     let balance = c.balance;
     w.journal_mut().record(
         now,
@@ -331,7 +350,7 @@ fn pay_one(
         BOUNTY_PAYER,
         character,
         system,
-        p.amount - skim.map_or(0.0, |s| s.tax),
+        net,
         balance,
         &description,
     );
@@ -698,6 +717,44 @@ mod tests {
         assert_eq!(change.0, vec![ALICE]);
         assert_eq!(change.2[2], PyValue::Real(after));
         assert_eq!(flush(&mut reg, p.due_at), 0, "paid once");
+    }
+
+    /// A safe-sec bounty payout is paid net, and its row carries what the
+    /// client derives the tax line from; the kill's own push stays gross.
+    #[test]
+    fn a_safe_sec_bounty_is_taxed_at_payout() {
+        use crate::market_fees::{NPC_BOUNTY_SECURITY_TAX, cents, with_security};
+        const SYSTEM: i64 = 30_990_142;
+        for (sec, taxed) in [(0.96, true), (0.94, false)] {
+            let mut reg = with_security(world(&[]), &[(SYSTEM, sec)]);
+            let before = reg.character(ALICE).expect("Alice").balance;
+            let booked = book_kill(&mut reg, ALICE, SYSTEM, 1, 10_000.0, Duration::ZERO);
+            let p = pending(&reg, ALICE, SYSTEM).expect("pending");
+            assert_eq!(booked, p.amount);
+            assert_eq!(flush(&mut reg, p.due_at), 1);
+            let tax = if taxed {
+                cents(p.amount * NPC_BOUNTY_SECURITY_TAX)
+            } else {
+                0.0
+            };
+            let row = bounty_rows(&reg).pop().expect("the row");
+            assert_eq!(row.amount, p.amount - tax);
+            assert_eq!(
+                reg.character(ALICE).expect("Alice").balance,
+                before + p.amount - tax
+            );
+            let keys = format!(
+                ", securityTaxAmount: {tax:.2}, grossBountyAmount: {:.2}}}",
+                p.amount
+            );
+            assert_eq!(
+                row.description.ends_with(&keys),
+                taxed,
+                "{}",
+                row.description
+            );
+            assert_eq!(row.description.contains("securityTax"), taxed);
+        }
     }
 
     /// A kill after a payout starts the next one, due a whole

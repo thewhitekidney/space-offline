@@ -56,7 +56,6 @@ pub const STORYLINE_EVERY: u32 = 16;
 /// storyline agent types, and the career agents.
 pub const TYPE_GENERIC_STORYLINE: i64 = 6;
 pub const TYPE_STORYLINE: i64 = 7;
-#[cfg(test)]
 pub const TYPE_CAREER: i64 = 12;
 
 /// The pool rows the trigger draws from (C4 §2.2, source 4).
