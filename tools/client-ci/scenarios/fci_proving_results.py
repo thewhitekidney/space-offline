@@ -2076,6 +2076,11 @@ def eoci_main(EOCI_NAME):
               'in %s after %s ms' % (text(my_system()), text(waited)))
         if not landed:
             return
+        # The session names the arena before the old system's park is gone.
+        def arena_park():
+            p = get_michelle().GetBallpark()
+            return p is not None and getattr_safe(p, 'solarsystemID') == my_system()
+        wait_for(arena_park, timeout_ms=60000, step_ms=250)
         park, ball = get_ego_ball()
         check('the ego ball is in the arena park', park is not None and ball is not None, 'no park/ball')
         if park is None or ball is None:

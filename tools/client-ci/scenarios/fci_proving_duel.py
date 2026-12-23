@@ -1875,6 +1875,13 @@ def eoci_main(EOCI_NAME):
         check('OnMatchFound reached this client', seen['OnMatchFound'] > 0, text(seen))
         check('OnProvingGroundsMatchFound reached this client',
               seen['OnProvingGroundsMatchFound'] > 0, text(seen))
+        landed_at = now_ms()
+
+        # The session names the arena before the old system's park is gone.
+        def arena_park():
+            p = get_michelle().GetBallpark()
+            return p is not None and getattr_safe(p, 'solarsystemID') == my_system()
+        wait_for(arena_park, timeout_ms=60000, step_ms=250)
         park, ball = get_ego_ball()
         check('the ego ball is in the arena park', park is not None and ball is not None, 'no park/ball')
         if park is None or ball is None:
@@ -1887,8 +1894,10 @@ def eoci_main(EOCI_NAME):
         check('the pilots are at least 20 km apart', apart is not None and apart >= MIN_APART_M,
               '%s m' % fmt(apart, 0))
         left, how = seconds_left()
+        # What the scenario has spent in the arena is off the clock.
+        spent = (now_ms() - landed_at) / 1000.0
         check('the PvP timer 14 has about 15 minutes left (14:30 to 15:30)',
-              left is not None and DURATION_S - 30 <= left <= DURATION_S + 30,
+              left is not None and DURATION_S - 30 <= left + spent <= DURATION_S + 30,
               '%s s left; value %s' % (text(left), how))
         after = units_in(ship_items()[1] if ship_items()[0] else [], fil)
         check('the filament stack is one smaller (spent at the match)', after == before - 1,
