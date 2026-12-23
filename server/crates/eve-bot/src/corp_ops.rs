@@ -91,6 +91,19 @@ pub struct OpsState {
     /// The Master Wallet after the last payout (or the first reading).
     pub mark: Option<f64>,
     pub paid_at: Option<u64>,
+    /// When the CEO last found the alliance fee short. The corporation pays
+    /// its members nothing meanwhile ([`Self::saving`]).
+    pub short_at: Option<u64>,
+}
+
+impl OpsState {
+    /// Is the corporation still saving for an alliance: the fee was short
+    /// within the last [`PAY_EVERY_DAYS`]` * 2` game-days of `day` seconds
+    /// (a plan that is dropped stops the saving by itself).
+    pub fn saving(&self, now: u64, day: u64) -> bool {
+        self.short_at
+            .is_some_and(|t| now.saturating_sub(t) < (2.0 * PAY_EVERY_DAYS * day as f64) as u64)
+    }
 }
 
 // ---- the rules (pure) ----------------------------------------------------------------------------
@@ -468,7 +481,8 @@ pub fn run_ceo(conn: &mut Conn, hall: &Hall, me: i64, corp: i64, now: u64) -> Re
     };
     let due = ops
         .paid_at
-        .is_none_or(|t| now.saturating_sub(t) >= (PAY_EVERY_DAYS * day as f64) as u64);
+        .is_none_or(|t| now.saturating_sub(t) >= (PAY_EVERY_DAYS * day as f64) as u64)
+        && !ops.saving(now, day);
     match ops.mark {
         None => ops.mark = Some(balance),
         Some(mark) if due => {
@@ -735,6 +749,18 @@ mod tests {
         assert_eq!(pay_pool(1_000_000.0, 300_000.0, 200_000.0), 100_000.0);
         assert_eq!(pay_pool(1_000_000.0, 100_000.0, 200_000.0), 0.0);
         assert_eq!(pay_pool(-5.0, 9e9, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_corp_saves_while_the_alliance_fee_was_short_lately() {
+        let day = 1_000;
+        let mut ops = OpsState::default();
+        assert!(!ops.saving(5_000, day));
+        ops.short_at = Some(5_000);
+        assert!(ops.saving(5_000, day));
+        assert!(ops.saving(5_000 + (PAY_EVERY_DAYS * day as f64) as u64, day));
+        // The plan was dropped: nobody asks again, and pay resumes.
+        assert!(!ops.saving(5_000 + (3.0 * PAY_EVERY_DAYS * day as f64) as u64, day));
     }
 
     #[test]

@@ -3518,9 +3518,25 @@ fn execute(
         }
         Plan::FoundAlliance => {
             let wallet = soft(conn.cash_balance())?.unwrap_or(0.0);
-            if wallet < ALLIANCE_FEE {
+            let held = conn
+                .call_kw(
+                    "account",
+                    "GetCashBalance",
+                    vec![PyValue::Int(1)],
+                    vec![(PyValue::Int(1000), PyValue::Bytes(b"accountKey".to_vec()))],
+                )
+                .ok()
+                .and_then(|o| match o.value() {
+                    Some(PyValue::Real(r)) => Some(r),
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            // The two wallets together: what the corporation holds counts.
+            let has = wallet + held;
+            if has < ALLIANCE_FEE {
+                hall.lock().ops.entry(corp).or_default().short_at = Some(now);
                 out.push(format!(
-                    "found an alliance: saving, {wallet:.0} of {ALLIANCE_FEE:.0} ISK"
+                    "found an alliance: saving, {has:.0} of {ALLIANCE_FEE:.0} ISK"
                 ));
                 return Ok(out);
             }
@@ -3551,19 +3567,6 @@ fn execute(
             // CORP-W: the fee is the corporation's to pay. Top the Master
             // Wallet up to it from the CEO's own, as the Wallet window's
             // Deposit ISK does.
-            let held = conn
-                .call_kw(
-                    "account",
-                    "GetCashBalance",
-                    vec![PyValue::Int(1)],
-                    vec![(PyValue::Int(1000), PyValue::Bytes(b"accountKey".to_vec()))],
-                )
-                .ok()
-                .and_then(|o| match o.value() {
-                    Some(PyValue::Real(r)) => Some(r),
-                    _ => None,
-                })
-                .unwrap_or(0.0);
             if held < ALLIANCE_FEE {
                 let gift = conn.call_kw(
                     "account",
