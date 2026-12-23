@@ -88,6 +88,8 @@ fn int_keyed_dict(pairs: Vec<(i64, PyValue)>) -> PyValue {
 
 /// `industry.Reference.HULL` **[V]** (`C:industry/const.py:122-135`).
 const REFERENCE_HULL: i64 = 12;
+/// `industry.Reference.RIG` **[V]** (`industry/const.pyc`).
+const REFERENCE_RIG: i64 = 11;
 
 /// The authored system cost index (`industry::CostIndex`).
 fn cost_index(reg: &Registry) -> &crate::industry::CostIndex {
@@ -131,6 +133,7 @@ fn cost_index(reg: &Registry) -> &crate::industry::CostIndex {
 /// empty, which makes the `FACILITY_TYPE` check falsy -- "accepts any
 /// blueprint", which is what an NPC station does.
 fn facility_row(f: &crate::industry::Facility, cost_index: &crate::industry::CostIndex) -> PyValue {
+    use crate::industry::ModKind;
     // #157: `globalModifiers['system'][activity]` is the SYSTEM CostModifier's
     // amount, the system cost index (`industryCommon.py:385-386`).
     let per_activity = || {
@@ -165,16 +168,40 @@ fn facility_row(f: &crate::industry::Facility, cost_index: &crate::industry::Cos
     let activities = listed
         .iter()
         .map(|&a| {
-            let (time, material, cost) = f.structure.map_or((1.0, 1.0, 1.0), |t| t.hull_for(a));
+            let (time, material, cost) = f
+                .structure
+                .as_ref()
+                .map_or((1.0, 1.0, 1.0), |t| t.hull_for(a));
+            // The hull's tuple, then the rigs' own.
+            let modifiers = |kind: ModKind, hull: f64| {
+                let mut out = hull_modifier(hull);
+                let opt = |v: Option<i64>| v.map_or(PyValue::None, PyValue::Int);
+                out.extend(
+                    f.structure
+                        .iter()
+                        .flat_map(|t| &t.rigs)
+                        .filter(|r| r.activity_id == a && r.kind == kind)
+                        .map(|r| {
+                            PyValue::Tuple(vec![
+                                PyValue::Real(r.amount),
+                                opt(r.category),
+                                opt(r.group),
+                                PyValue::None,
+                                PyValue::Int(REFERENCE_RIG),
+                            ])
+                        }),
+                );
+                PyValue::List(out)
+            };
             (
                 a,
                 PyValue::Tuple(vec![
-                    PyValue::List(hull_modifier(time)), // timeModifiers,     5-tuples
-                    PyValue::List(hull_modifier(material)), // materialModifiers, 5-tuples
-                    PyValue::List(hull_modifier(cost)), // costModifiers,     5-tuples
-                    PyValue::List(vec![]),              // categories
-                    PyValue::List(vec![]),              // groups
-                    PyValue::List(vec![]),              // invTypes
+                    modifiers(ModKind::Time, time),         // timeModifiers,     5-tuples
+                    modifiers(ModKind::Material, material), // materialModifiers, 5-tuples
+                    modifiers(ModKind::Cost, cost),         // costModifiers,     5-tuples
+                    PyValue::List(vec![]),                  // categories
+                    PyValue::List(vec![]),                  // groups
+                    PyValue::List(vec![]),                  // invTypes
                 ]),
             )
         })
@@ -203,7 +230,10 @@ fn facility_row(f: &crate::industry::Facility, cost_index: &crate::industry::Cos
         ("online", PyValue::Bool(f.online)),
         ("serviceAccess", service_access),
         ("sccTaxModifier", PyValue::Real(f.scc_tax_modifier)),
-        // Trap 3.
+        // Trap 3. Empty with rigs too: the client finds a rig's effect from
+        // the RIG reference of the modifiers themselves [V]
+        // (`industry/mixins.pyc`), and a truthy value would only make it
+        // refetch the facility on every open.
         ("rigModifiers", PyValue::List(vec![])),
         // Trap 2.
         (

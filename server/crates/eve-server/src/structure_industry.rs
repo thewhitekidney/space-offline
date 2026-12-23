@@ -26,6 +26,13 @@
 //!   (Raitaru: 2600 = 0.99 material, 2601 = 0.97 cost, 2602 = 0.85 time)
 //!   **[V-data]**: [`hull_terms`], from the optional bundle files.
 //!
+//! # Rigs
+//!
+//! A fitted engineering or reaction rig adds the client's `(amount, category,
+//! group, type, RIG)` tuples to the row ([`rig_terms`]) **[V]**, and a job
+//! priced here takes the ones whose filter holds its product, so the quote
+//! and the install agree. A job already installed keeps its figures.
+//!
 //! # What changes against before
 //!
 //! A structure without an online industry module: nothing (no facility). A
@@ -51,7 +58,7 @@
 //! - **Not covered**: a hull going offline or being destroyed does not
 //!   pause or cancel its jobs (only a module change does).
 
-use crate::industry::{self, Facility, Job, Status, StructureTerms};
+use crate::industry::{self, Facility, Job, RigTerm, Status, StructureTerms};
 use crate::notify::Push;
 use crate::owner_groups as og;
 use crate::service::Registry;
@@ -211,6 +218,94 @@ pub fn hull_terms(content: &crate::content::Content, type_id: i64) -> [(f64, f64
     out
 }
 
+/// `securityModifier`, which the engineering rigs' effect multiplies their
+/// bonuses by **[V]** (effect 6842).
+pub const ATTR_SECURITY_MODIFIER: i64 = 2358;
+
+/// What the fitted rigs of `s` give, as the client's facility tuples: the
+/// structure is evaluated by the dogma engine with its rigs, each rig's 2358
+/// set to its attribute for the system's security band, and the structure
+/// attributes `industry/modifier-sources.tsv` names for the rig types are
+/// read off the result. Nothing while the structure is not online **[A]**
+/// (falsifier: the facility tooltip of a structure out of service that still
+/// shows rig bonuses).
+pub fn rig_terms(reg: &Registry, s: &Structure) -> Vec<RigTerm> {
+    if !s.is_online() {
+        return Vec::new();
+    }
+    let content = reg.content();
+    let table: &industry::Table = content.get();
+    let types = crate::typedata::installed_in(content).table();
+    let rigs = crate::structure_services::rigs(reg, s);
+    let mut sources: Vec<(i64, industry::ModKind, i64, i64)> = Vec::new();
+    for src in rigs
+        .iter()
+        .filter_map(|r| table.modifier_sources.get(&r.type_id))
+        .flatten()
+    {
+        let key = (src.activity_id, src.kind, src.attribute_id, src.filter_id);
+        if !sources.contains(&key) {
+            sources.push(key);
+        }
+    }
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let band = crate::reprocess::structure::security_attribute(reg, s);
+    let mut inputs = crate::dogma::Inputs {
+        ship_type: s.type_id,
+        ..crate::dogma::Inputs::default()
+    };
+    let mut dynamic = crate::dogma::Dynamic::new();
+    for r in &rigs {
+        inputs.modules.push(crate::dogma::ModuleInput {
+            item_id: r.item_id,
+            type_id: r.type_id,
+            state: crate::dogma::State::Online,
+            charge_type: None,
+        });
+        let factor = types
+            .get(r.type_id)
+            .and_then(|t| t.attribute(band))
+            .unwrap_or(1.0);
+        dynamic.push((
+            r.item_id,
+            std::sync::Arc::new(crate::dogma::Overrides::new(vec![(
+                ATTR_SECURITY_MODIFIER,
+                factor,
+            )])),
+        ));
+    }
+    inputs.modules.sort_by_key(|m| m.item_id);
+    dynamic.sort_by_key(|d| d.0);
+    let Some(sheet) = crate::dogma::evaluate_dynamic(types, &inputs, &[], &dynamic) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (activity_id, kind, attribute, filter_id) in sources {
+        let Some(amount) = sheet
+            .ship_opt(attribute)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v != 1.0)
+        else {
+            continue;
+        };
+        let term = |category, group| RigTerm {
+            activity_id,
+            kind,
+            amount,
+            category,
+            group,
+        };
+        if filter_id == 0 {
+            out.push(term(None, None));
+        } else if let Some((categories, groups)) = table.target_filters.get(&filter_id) {
+            out.extend(categories.iter().map(|c| term(Some(*c), None)));
+            out.extend(groups.iter().map(|g| term(None, Some(*g))));
+        }
+    }
+    out
+}
+
 /// The activities the structure's own ONLINE services run, in
 /// [`industry::ACTIVITIES`] order, whoever asks.
 pub fn online_activities(reg: &Registry, s: &Structure) -> Vec<i64> {
@@ -251,6 +346,7 @@ pub fn facility(reg: &Registry, c: &crate::model::Character) -> Option<Facility>
         terms.activities_len += 1;
     }
     terms.hull = hull_terms(reg.content(), s.type_id);
+    terms.rigs = rig_terms(reg, &s);
     Some(Facility {
         facility_id: sid,
         type_id: s.type_id,

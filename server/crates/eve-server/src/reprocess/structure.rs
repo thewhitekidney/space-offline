@@ -164,7 +164,7 @@ pub fn facility(reg: &Registry, actor: i64) -> Result<Facility, StructureRefusal
 }
 
 /// The rig attribute that scales it where `s` is.
-fn security_attribute(reg: &Registry, s: &Structure) -> i64 {
+pub(crate) fn security_attribute(reg: &Registry, s: &Structure) -> i64 {
     let Some(u) = reg.content().try_get::<crate::celestial::Universe>() else {
         return at::HI_SEC_MODIFIER;
     };

@@ -63,6 +63,7 @@ fn content() -> crate::content::Content {
         ss::TYPE_STANDUP_MANUFACTURING_PLANT,
         &format!("{}=10.0;{}=10.0", ss::ATTR_CPU, ss::ATTR_POWER),
     ));
+    rows.push_str(&rigs::rows());
     let table = crate::typedata::Table::parse(&rows).expect("rows parse");
     c.insert("typedata", crate::typedata::Installed::build(table));
     let mut industry = crate::industry::Table::fixture();
@@ -86,6 +87,7 @@ fn content() -> crate::content::Content {
         BARE_HULL,
         vec![source(MANUFACTURING, industry::ModKind::Time, ATTR_TIME, 0)],
     );
+    rigs::sources(&mut industry);
     c.insert("industry", industry);
     c
 }
@@ -282,7 +284,7 @@ fn an_online_plant_gives_manufacturing_only() {
     let mut reg = world();
     fit_the_plant(&mut reg);
     let f = facility_of(&reg, BOSS).expect("the plant is a facility");
-    let t = f.structure.expect("a structure's terms");
+    let t = f.structure.as_ref().expect("a structure's terms");
     assert_eq!(t.activities(), &[MANUFACTURING]);
     assert_eq!(
         f.type_id, HULL,
@@ -988,7 +990,9 @@ fn a_structure_without_the_bundle_files_has_no_hull_terms_in_its_row() {
     assert_eq!(
         facility_of(&reg, BOSS)
             .expect("facility")
-            .multipliers(MANUFACTURING),
+            .multipliers(MANUFACTURING, None),
         (1.0, 1.0, 1.0)
     );
 }
+
+mod rigs;

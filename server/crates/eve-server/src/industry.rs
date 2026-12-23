@@ -2292,7 +2292,7 @@ impl Blueprints {
 /// `globalModifiers`, `activities`, `distance`, and the nested 6-tuple and
 /// 5-tuple modifier shapes -- are structure machinery, and the row we send
 /// still has to carry them: `docs/lanes/industry.md` §3 has the exact shape.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Facility {
     pub facility_id: i64,
     pub type_id: i64,
@@ -2332,9 +2332,33 @@ pub struct Facility {
     pub structure: Option<StructureTerms>,
 }
 
-/// #57: the terms of an Upwell structure's industry facility for one pilot.
-/// Fixed arrays, so [`Facility`] stays `Copy`.
+/// One modifier a fitted rig gives: one of the client's `(amount, categoryID,
+/// groupID, invTypeID, reference)` tuples **[V]** (`industryCommon.pyc`). A
+/// set category or group limits it to the blueprints of those products.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigTerm {
+    pub activity_id: i64,
+    pub kind: ModKind,
+    pub amount: f64,
+    pub category: Option<i64>,
+    pub group: Option<i64>,
+}
+
+impl RigTerm {
+    /// Whether the term applies to a product of `(category, group)`; with no
+    /// product only an unfiltered term does.
+    pub fn applies(&self, product: Option<(i64, i64)>) -> bool {
+        match (self.category, self.group) {
+            (None, None) => true,
+            (category, group) => product.is_some_and(|(c, g)| {
+                category.is_none_or(|x| x == c) && group.is_none_or(|x| x == g)
+            }),
+        }
+    }
+}
+
+/// #57: the terms of an Upwell structure's industry facility for one pilot.
+#[derive(Debug, Clone, PartialEq)]
 pub struct StructureTerms {
     /// `serviceAccess`: up to 16 `(serviceID, rate)` pairs the pilot may use,
     /// the rate a fraction (setting percent / 100).
@@ -2346,6 +2370,8 @@ pub struct StructureTerms {
     /// The hull's `(time, material, cost)` multipliers per activity, indexed
     /// like [`ACTIVITIES`]; 1.0 where the hull has none.
     pub hull: [(f64, f64, f64); 6],
+    /// What the fitted rigs add; empty without rigs or out of service.
+    pub rigs: Vec<RigTerm>,
 }
 
 impl StructureTerms {
@@ -2356,6 +2382,7 @@ impl StructureTerms {
         activities: [0; 6],
         activities_len: 0,
         hull: [(1.0, 1.0, 1.0); 6],
+        rigs: Vec::new(),
     };
 
     /// The `(serviceID, rate)` pairs in use.
@@ -2389,10 +2416,22 @@ impl Facility {
     /// The `(time, material, cost)` multipliers this facility applies to
     /// `activity`: its own scalars times the structure hull's triple (#57).
     /// An NPC station's are all 1.0.
-    pub fn multipliers(&self, activity: i64) -> (f64, f64, f64) {
-        let (t, m, c) = self
+    /// `product` is the `(category, group)` of what the job makes, which the
+    /// rigs' filters are matched against.
+    pub fn multipliers(&self, activity: i64, product: Option<(i64, i64)>) -> (f64, f64, f64) {
+        let (mut t, mut m, mut c) = self
             .structure
+            .as_ref()
             .map_or((1.0, 1.0, 1.0), |s| s.hull_for(activity));
+        for r in self.structure.iter().flat_map(|s| &s.rigs) {
+            if r.activity_id == activity && r.applies(product) {
+                match r.kind {
+                    ModKind::Time => t *= r.amount,
+                    ModKind::Material => m *= r.amount,
+                    ModKind::Cost => c *= r.amount,
+                }
+            }
+        }
         (
             self.time_multiplier * t,
             self.material_multiplier * m,
@@ -2960,9 +2999,6 @@ impl Jobs {
         {
             return Err(Refusal::FacilityActivity(activity));
         }
-        // The facility's own scalars times the structure hull's triple (#57);
-        // an NPC station's are 1.0.
-        let (f_time, f_material, f_cost) = facility.multipliers(activity);
         // `if self.distance is None or self.distance > self.max_distance:
         //      FACILITY_DISTANCE`. Level 0 of the activity's distance skill
         // (Supply Chain Management, or Scientific Networking for science) is
@@ -3058,11 +3094,18 @@ impl Jobs {
             _ => bp.blueprint_type_id,
         };
 
+        // The facility's own scalars times the structure's hull and rigs; an
+        // NPC station's are 1.0. Science jobs have no product a rig filters on.
+        let product = matches!(activity, MANUFACTURING | REACTION)
+            .then(|| item::find_in(content, product_type_id))
+            .flatten()
+            .map(|i| (i.category_id, i.group_id));
+        let (f_time, f_material, f_cost) = facility.multipliers(activity, product);
         // #57: the structure service this job needs, and the pilot's rate for
         // it. `FACILITY_DENIED` when `serviceAccess` has no entry (the
         // client's `Job._get_errors` for category 65). The job is taxed at
         // that rate (`facility.tax` is `None` for a structure).
-        let mut priced = *facility;
+        let mut priced = facility.clone();
         if let Some(t) = &facility.structure {
             let rate =
                 crate::structure_industry::service_for_product(content, activity, product_type_id)
@@ -6275,10 +6318,10 @@ type\t990723\t990701\t16\t1\t1\t0\t0\t0\t0\t0\t\t\tSkill none
 
     #[test]
     fn a_stations_multipliers_are_all_one() {
-        assert_eq!(station().multipliers(MANUFACTURING), (1.0, 1.0, 1.0));
+        assert_eq!(station().multipliers(MANUFACTURING, None), (1.0, 1.0, 1.0));
         let f = structure_facility((0.5, 0.9, 0.97));
-        assert_eq!(f.multipliers(MANUFACTURING), (0.5, 0.9, 0.97));
-        assert_eq!(f.multipliers(REACTION), (1.0, 1.0, 1.0));
+        assert_eq!(f.multipliers(MANUFACTURING, None), (0.5, 0.9, 0.97));
+        assert_eq!(f.multipliers(REACTION, None), (1.0, 1.0, 1.0));
     }
 
     #[test]
