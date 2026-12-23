@@ -1285,14 +1285,14 @@ fn pay(
     });
 }
 
-/// The edits that take everything directly inside `container` to `to`, and
-/// re-own everything inside *those* to `to.owner_id` where it sits: a ship
-/// keeps its fitting and cargo, a container its contents.
+/// The edits that take everything directly inside `container` to `to`, each
+/// with what is inside it (`Store::with_contents`): a ship keeps its fitting
+/// and cargo, a container its contents.
 ///
 /// `container` is an escrow location or a courier package; both hold their
 /// goods at the top level and the goods' own contents beneath.
 fn release_from(reg: &Registry, container: i64, to: crate::item::Slot) -> Vec<crate::item::Edit> {
-    use crate::item::{Edit, Slot};
+    use crate::item::Edit;
     let mut edits = Vec::new();
     let top: Vec<i64> = reg
         .store()
@@ -1302,13 +1302,7 @@ fn release_from(reg: &Registry, container: i64, to: crate::item::Slot) -> Vec<cr
         .map(|i| i.item_id)
         .collect();
     for id in top {
-        edits.push(Edit::Move { item_id: id, to });
-        for inner in contents(reg.store(), id) {
-            edits.push(Edit::Move {
-                item_id: inner.item_id,
-                to: Slot::new(to.owner_id, inner.location_id, inner.flag_id),
-            });
-        }
+        edits.extend(reg.store().with_contents(Edit::Move { item_id: id, to }));
     }
     edits
 }
@@ -1605,16 +1599,10 @@ fn create_contract(
             return Err(con_error("ConCannotTradeItemSanity", vec![]));
         };
         if qty == item.quantity {
-            edits.push(Edit::Move {
+            edits.extend(reg.store().with_contents(Edit::Move {
                 item_id,
                 to: escrow,
-            });
-            for inner in contents(reg.store(), item_id) {
-                edits.push(Edit::Move {
-                    item_id: inner.item_id,
-                    to: Slot::new(con::ESCROW_OWNER, inner.location_id, inner.flag_id),
-                });
-            }
+            }));
         } else {
             edits.push(Edit::Split {
                 item_id,

@@ -2391,6 +2391,38 @@ impl Store {
             .map(move |&pos| &self.items[pos])
     }
 
+    /// `edit`, and for a whole item that moves, the edits that give what is
+    /// inside it, at any depth, to the new owner, each staying where it sits:
+    /// a ship's modules, charges, rigs, drones and holds, a container's
+    /// contents. Every move that hands an item over goes through this, in one
+    /// plan with the move itself. A split stack holds nothing. A courier
+    /// package is sealed: its goods stay the contract's whoever holds it.
+    pub fn with_contents(&self, edit: Edit) -> Vec<Edit> {
+        let mut edits = vec![edit];
+        let Edit::Move { item_id, to } = edits[0] else {
+            return edits;
+        };
+        let mut open = vec![item_id];
+        while let Some(id) = open.pop() {
+            if self
+                .get(id)
+                .is_some_and(|i| i.type_id == crate::contracts::TYPE_PLASTIC_WRAP)
+            {
+                continue;
+            }
+            for inner in self.contents_of(id) {
+                open.push(inner.item_id);
+                if inner.owner_id != to.owner_id {
+                    edits.push(Edit::Move {
+                        item_id: inner.item_id,
+                        to: Slot::new(to.owner_id, inner.location_id, inner.flag_id),
+                    });
+                }
+            }
+        }
+        edits
+    }
+
     /// The merges that would stack everything at one address.
     ///
     /// This is "Stack All" as a plan: group the items at `slot` by type, and
@@ -3492,6 +3524,26 @@ mod tests {
         check(&s, &[5_000, HANGAR]);
         let copy = s.clone();
         check(&copy, &[5_000, HANGAR]);
+    }
+
+    #[test]
+    fn what_is_inside_follows_but_a_courier_package_stays_sealed() {
+        let mut reg = crate::testkit::registry_with(|_| {});
+        let hull = loaded::fill(&mut reg, 1_001, 5_000, 34)[0].item_id;
+        let package = reg
+            .apply_items(&[Edit::Create {
+                type_id: crate::contracts::TYPE_PLASTIC_WRAP,
+                quantity: 1,
+                to: Slot::new(1_001, hull, 5),
+            }])
+            .expect("wrapped")[0]
+            .item_id();
+        let goods = loaded::fill(&mut reg, 1_002, package, 34);
+        let to = Slot::new(1_003, 6_000, 4);
+        let edits = reg.store().with_contents(Edit::Move { item_id: hull, to });
+        reg.apply_items(&edits).expect("moved");
+        assert_eq!(reg.item(package).expect("package").owner_id, 1_003);
+        loaded::assert_owned(&reg, &goods, 1_002);
     }
 
     #[test]
@@ -4681,5 +4733,55 @@ mod tests {
         let c = Content::fixture();
         let group = |id| find_in(&c, id).map(|t| t.group_id);
         assert_eq!(group(184), group(185));
+    }
+}
+
+/// A loaded hull for the tests of every path that hands one over.
+#[cfg(test)]
+pub(crate) mod loaded {
+    use super::{Change, Edit, Item, Slot};
+    use crate::service::Registry;
+
+    /// Fill `ship` with a module, a charge, a rig, a drone, cargo, a special
+    /// bay and a container in the cargo hold that holds another, all of
+    /// `type_id` and owned by `owner`. Answers them as they were made.
+    pub(crate) fn fill(reg: &mut Registry, owner: i64, ship: i64, type_id: i64) -> Vec<Item> {
+        let mut put = |location: i64, flag: i64| {
+            let made = reg
+                .apply_items(&[Edit::Create {
+                    type_id,
+                    quantity: 7,
+                    to: Slot::new(owner, location, flag),
+                }])
+                .expect("made");
+            made.iter()
+                .find_map(|c| match c {
+                    Change::Created { item_id, .. } => Some(*item_id),
+                    _ => None,
+                })
+                .expect("an id")
+        };
+        // Fitting slots (27 twice: module and charge), rig, drone bay, cargo,
+        // ore hold.
+        let mut ids: Vec<i64> = [27, 27, 92, 87, 5, 134]
+            .into_iter()
+            .map(|flag| put(ship, flag))
+            .collect();
+        let outer = put(ship, 5);
+        let inner = put(outer, 0);
+        ids.extend([outer, inner, put(inner, 0)]);
+        ids.into_iter()
+            .map(|id| reg.item(id).expect("made").clone())
+            .collect()
+    }
+
+    /// Every item of `was` is still where it was, as many as it was, and
+    /// belongs to `owner`.
+    pub(crate) fn assert_owned(reg: &Registry, was: &[Item], owner: i64) {
+        for w in was {
+            let mut want = w.clone();
+            want.owner_id = owner;
+            assert_eq!(reg.item(w.item_id), Some(&want));
+        }
     }
 }

@@ -1761,3 +1761,62 @@ fn a_blueprint_in_a_running_job_is_not_delivered() {
     assert!(refused(&e, "CustomNotify"), "{e:?}");
     assert_eq!(reg.item(blueprint).expect("kept").owner_id, ALICE);
 }
+
+// ---------------------------------------------------------------------------
+// What is inside follows the owner
+// ---------------------------------------------------------------------------
+
+use crate::item::loaded::{assert_owned, fill};
+
+/// A stack standing for a hull, loaded, in Alice's hangar.
+fn loaded_hull(reg: &mut Registry) -> (i64, Vec<crate::item::Item>) {
+    let hull = ore(reg, ALICE, 1);
+    let type_id = reg.item(hull).expect("made").type_id;
+    let inside = fill(reg, ALICE, hull, type_id);
+    let _ = reg.take_pending();
+    (hull, inside)
+}
+
+#[test]
+fn a_deposit_and_a_take_carry_what_is_inside() {
+    let (mut reg, corp, office) = with_office();
+    let (hull, inside) = loaded_hull(&mut reg);
+    let total = census(&reg, inside[0].type_id);
+    add(&mut reg, ALICE, office, hull, STATION, DIV2, None).expect("deposited");
+    assert_eq!(reg.item(hull).expect("hull").owner_id, corp);
+    assert_owned(&reg, &inside, corp);
+    let hangar = crate::model::FLAG_HANGAR;
+    add(
+        &mut reg,
+        ALICE,
+        CONTAINER_HANGAR,
+        hull,
+        office,
+        hangar,
+        None,
+    )
+    .expect("taken");
+    assert_eq!(reg.item(hull).expect("hull").owner_id, ALICE);
+    assert_owned(&reg, &inside, ALICE);
+    assert_eq!(census(&reg, inside[0].type_id), total);
+}
+
+#[test]
+fn a_released_impound_carries_what_is_inside_at_every_depth() {
+    let (mut reg, corp, office) = with_office();
+    let (hull, inside) = loaded_hull(&mut reg);
+    add(&mut reg, ALICE, office, hull, STATION, DIV2, None).expect("deposited");
+    om(&mut reg, ALICE, "UnrentOffice", vec![], STATION).expect("given up");
+    let price = co::release_price();
+    fund(&mut reg, corp, price);
+    om(
+        &mut reg,
+        ALICE,
+        "GetItemsFromImpound",
+        vec![PyValue::Real(price)],
+        STATION,
+    )
+    .expect("released");
+    assert_eq!(reg.item(hull).expect("hull").owner_id, ALICE);
+    assert_owned(&reg, &inside, ALICE);
+}

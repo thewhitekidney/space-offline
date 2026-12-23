@@ -754,6 +754,50 @@ mod tests {
         assert_eq!(at(&reg, ITEM), Slot::new(BOB, STATION, FLAG_HANGAR));
     }
 
+    /// What is inside a traded ship or container changes hands with it, each
+    /// pilot is told, and a swap that fails leaves it all as it was.
+    #[test]
+    fn a_trade_carries_what_is_inside() {
+        use crate::item::loaded::{assert_owned, fill};
+        const TRITANIUM: i64 = 34;
+        let mut reg = world();
+        let hull = fill(&mut reg, ALICE, ITEM, TRITANIUM);
+        let other = fill(&mut reg, BOB, BOBS_ITEM, TRITANIUM);
+        let c = start(&mut reg);
+        sess(&mut reg, ALICE, "Add", &[PyValue::Int(ITEM)]).unwrap();
+        sess(&mut reg, BOB, "Add", &[PyValue::Int(BOBS_ITEM)]).unwrap();
+        let m = manifest(c, [0.0, 0.0], &[ITEM, BOBS_ITEM]);
+        tr::POISON.with(|p| p.set(true));
+        for who in [ALICE, BOB] {
+            sess(&mut reg, who, "MakeOffer", std::slice::from_ref(&m)).unwrap();
+        }
+        tr::POISON.with(|p| p.set(false));
+        assert_owned(&reg, &hull, ALICE);
+        assert_owned(&reg, &other, BOB);
+        let _ = pushes(&mut reg);
+        for who in [ALICE, BOB] {
+            sess(&mut reg, who, "MakeOffer", std::slice::from_ref(&m)).unwrap();
+        }
+        assert!(reg.trades.is_empty());
+        assert_owned(&reg, &hull, BOB);
+        assert_owned(&reg, &other, ALICE);
+        let sent = pushes(&mut reg);
+        let told = sent
+            .iter()
+            .filter(|p| p.0 == "OnItemChange" && p.1 == vec![ALICE, BOB])
+            .count();
+        assert!(told >= 2 + hull.len() + other.len(), "{told}");
+        let done = sent
+            .iter()
+            .find(|p| p.0 == "OnTradeComplete")
+            .expect("done");
+        assert_eq!(
+            done.2[1],
+            PyValue::List(vec![PyValue::Int(ITEM), PyValue::Int(BOBS_ITEM)]),
+            "the offered things only"
+        );
+    }
+
     /// An accept that cannot be paid for moves neither items nor ISK.
     #[test]
     fn a_balance_that_fell_short_moves_nothing() {

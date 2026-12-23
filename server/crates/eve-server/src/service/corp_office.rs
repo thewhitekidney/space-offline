@@ -412,14 +412,17 @@ fn release(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceErro
         None => return Err(Args::new(req).bad("(quotedPrice)")),
     }
     super::corp_wallet::check_fee(reg, corp, cw::MASTER_KEY, price)?;
-    // The top level of what the office held; a container's contents go
-    // with it.
+    // The top level of what the office held moves; what is inside each thing
+    // stays in it and changes owner with it.
+    let to = Slot::new(actor, station, crate::model::FLAG_HANGAR);
     let mut plan: Vec<Edit> = reg
         .store()
         .contents_of(o.office_id)
-        .map(|i| Edit::Move {
-            item_id: i.item_id,
-            to: Slot::new(actor, station, crate::model::FLAG_HANGAR),
+        .flat_map(|i| {
+            reg.store().with_contents(Edit::Move {
+                item_id: i.item_id,
+                to,
+            })
         })
         .collect();
     plan.push(Edit::Destroy {
@@ -1013,8 +1016,8 @@ fn deposit(
         }
     }
     let to = Slot::new(corp, office.office_id, flag);
-    let edit = move_edit(reg, item_id, qty, to)?;
-    reg.apply_items(&[edit]).map_err(plan_failed)?;
+    let edits = reg.store().with_contents(move_edit(reg, item_id, qty, to)?);
+    reg.apply_items(&edits).map_err(plan_failed)?;
     invalidate_readers(reg, corp, Some(flag), actor, vec![office.office_id]);
     Ok(())
 }
@@ -1044,8 +1047,8 @@ fn take(
         return Err(refuse("NoOfficeAtStation", vec![]));
     }
     let to = Slot::new(actor, station, crate::model::FLAG_HANGAR);
-    let edit = move_edit(reg, item_id, qty, to)?;
-    reg.apply_items(&[edit]).map_err(plan_failed)?;
+    let edits = reg.store().with_contents(move_edit(reg, item_id, qty, to)?);
+    reg.apply_items(&edits).map_err(plan_failed)?;
     invalidate_readers(reg, corp, flag, actor, vec![loc]);
     Ok(())
 }
@@ -1220,8 +1223,8 @@ fn deliver_to_corp_hangar(reg: &mut Registry, req: &Request<'_>) -> Result<PyVal
             .ok_or_else(|| custom_notify("That item is not in a corporation hangar."))?;
         may_take_from(corp, s, k)?;
         let to = Slot::new(corp, office.office_id, flag);
-        let edit = move_edit(reg, id, qty, to)?;
-        reg.apply_items(&[edit]).map_err(plan_failed)?;
+        let edits = reg.store().with_contents(move_edit(reg, id, qty, to)?);
+        reg.apply_items(&edits).map_err(plan_failed)?;
         invalidate_readers(reg, corp, Some(flag), actor, vec![office.office_id]);
         Ok(())
     })
@@ -1304,19 +1307,7 @@ fn deliver_one(
     if item.slot() == to {
         return Ok(());
     }
-    let first = move_edit(reg, item_id, qty, to)?;
-    let whole = matches!(first, Edit::Move { .. });
-    let mut edits = vec![first];
-    if whole {
-        for inner in descendants(reg, item_id) {
-            if let Some(i) = reg.item(inner) {
-                edits.push(Edit::Move {
-                    item_id: inner,
-                    to: Slot::new(member, i.location_id, i.flag_id),
-                });
-            }
-        }
-    }
+    let edits = reg.store().with_contents(move_edit(reg, item_id, qty, to)?);
     reg.apply_items(&edits).map_err(plan_failed)?;
     if let Some((flag, location)) = from {
         invalidate_readers(reg, corp, flag, actor, vec![location]);

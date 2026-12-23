@@ -499,15 +499,18 @@ fn complete(reg: &mut Registry, t: &Trade) {
     let enough =
         |reg: &Registry, id: i64, m: f64| reg.character(id).is_some_and(|c| c.balance >= m);
     let mut edits = Vec::new();
+    // The offered items; what is inside them follows in the same plan.
+    let mut offered = Vec::new();
     for id in staged_ids(reg, t.container_id) {
         let Some(item) = reg.store().get(id) else {
             continue;
         };
         let to = if item.owner_id == a { b } else { a };
-        edits.push(Edit::Move {
+        offered.push(id);
+        edits.extend(reg.store().with_contents(Edit::Move {
             item_id: id,
             to: Slot::new(to, t.station_id, FLAG_HANGAR),
-        });
+        }));
     }
     #[cfg(test)]
     if POISON.with(std::cell::Cell::get) {
@@ -537,18 +540,10 @@ fn complete(reg: &mut Registry, t: &Trade) {
             credit(reg, payee, m, payer, t.container_id);
         }
     }
-    let ids: Vec<PyValue> = edits
-        .iter()
-        .filter_map(|e| match e {
-            Edit::Move { item_id, .. } => Some(PyValue::Int(*item_id)),
-            _ => None,
-        })
-        .collect();
-    for e in &edits {
-        if let Edit::Move { item_id, .. } = e {
-            unstage(reg, *item_id);
-        }
+    for id in &offered {
+        unstage(reg, *id);
     }
+    let ids = offered.into_iter().map(PyValue::Int).collect();
     reg.trades.remove(t.container_id);
     reg.mark_dirty();
     reg.push(TradeNote {
