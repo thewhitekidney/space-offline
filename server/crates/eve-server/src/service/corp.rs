@@ -152,6 +152,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
         // window's gate, and answering it is what lets the window open.
         "corpStationMgr" => match req.method {
             "DoStandingCheckForStationService" => Ok(PyValue::None),
+            "MoveCorpHQHere" => move_hq(reg, req),
             _ => Err(reg.no_method(req)),
         },
         // Unreachable: `SERVICES` above gates the call. Spelled out rather
@@ -452,11 +453,11 @@ fn opt_int(v: Option<i64>) -> PyValue {
 /// name. `walletDivision1` is never read (division 1 is the Master Wallet)
 /// and is here for the shape.
 ///
-/// `stationID` is `None` because this server does not model corporation
-/// headquarters. `stationController.IsMyHQ` compares it and simply never
-/// matches, which is honest; inventing our own station would claim that an
-/// NPC corporation is headquartered where the player happens to be docked,
-/// and `mapObjects.db` says station 60012526 belongs to corporation 1000126.
+/// `stationID` is a player corporation's headquarters once a director has
+/// set one ([`move_hq`]), and `None` otherwise. `stationController.IsMyHQ`
+/// compares it, and the Home tab and the info window name the station
+/// **[V]**. An NPC corporation has none here: inventing one would claim it is
+/// headquartered where the player happens to be docked.
 ///
 /// **A player corporation fills the same header with its own values**
 /// ([`CorpView`]): its name and ticker, the founder as `ceoID` and
@@ -507,7 +508,7 @@ fn corporation_row(reg: &Registry, corp_id: i64) -> PyValue {
         PyValue::Int(0),
         PyValue::Int(v.ceo_id),
         PyValue::Int(v.creator_id),
-        PyValue::None,
+        opt(v.station_id),
         // The corp's alliance (SOC-C1), `None` for the NPC corp.
         opt(crate::alliance::of_corp(reg.deltas(), corp_id)),
         // `allowWar` (C8): the war permit.
@@ -718,6 +719,9 @@ pub struct Corporation {
     /// The Home tab's "accept structures" switch. Stored and served only:
     /// nothing here transfers a structure.
     pub accept_structures: bool,
+    /// The NPC station a director made the headquarters, served as the
+    /// corporation's `stationID`.
+    pub hq_station: Option<i64>,
 }
 
 /// One character's membership of a player corporation. A character with no
@@ -733,8 +737,8 @@ pub struct Member {
     /// edits them (SOC-C3): `grantableRoles`, `rolesAtHQ`,
     /// `grantableRolesAtHQ`, `rolesAtBase`, `grantableRolesAtBase`,
     /// `rolesAtOther`, `grantableRolesAtOther` -- [`crate::corp_roles::MASK_NAMES`]
-    /// `[1..]`. The location masks are stored and sent back as set; with no
-    /// HQ, base or office here the client's derived `corprole` is
+    /// `[1..]`. The location masks are stored and sent back as set; the
+    /// session is given no HQ or base id, so the client's derived `corprole` is
     /// `rolesAtAll | rolesAtOther` **[V]** (`basesession`).
     pub grantable_roles: i64,
     pub roles_at_hq: i64,
@@ -1012,7 +1016,7 @@ impl Corporations {
         for c in self.corps.values() {
             let _ = writeln!(
                 out,
-                "corp\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "corp\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 c.corporation_id,
                 c.ceo_id,
                 c.creator_id,
@@ -1039,6 +1043,7 @@ impl Corporations {
                 o(c.welcome_at),
                 u8::from(c.restrict_mail),
                 u8::from(c.accept_structures),
+                o(c.hq_station),
             );
         }
         self.title_book.render(out);
@@ -1132,7 +1137,7 @@ impl Corporations {
                     description: text(17)?,
                     url: text(18)?,
                     deleted: f.len() > 19 && num(19)? != 0,
-                    // Columns 22-26 came with the Home tab's settings.
+                    // Columns 22-27 came with the Home tab's settings and HQ.
                     welcome_mail: if f.len() > 22 {
                         text(22)?
                     } else {
@@ -1142,6 +1147,7 @@ impl Corporations {
                     welcome_at: if f.len() > 24 { opt(24)? } else { None },
                     restrict_mail: f.len() > 25 && num(25)? != 0,
                     accept_structures: f.len() > 26 && num(26)? != 0,
+                    hq_station: if f.len() > 27 { opt(27)? } else { None },
                 };
                 if !(MIN_PLAYER_CORPORATION_ID..=MAX_PLAYER_CORPORATION_ID)
                     .contains(&c.corporation_id)
@@ -1619,6 +1625,7 @@ fn add_corporation(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, Ser
         welcome_at: None,
         restrict_mail: false,
         accept_structures: false,
+        hq_station: None,
     };
     reg.corporations.corps.insert(corporation_id, corp);
     // The fee goes to the station's owner, the counterparty a docked
@@ -2195,7 +2202,7 @@ fn public_info(reg: &Registry, corporation_id: i64) -> PyValue {
         ("description", PyValue::Unicode(v.description.clone())),
         ("url", PyValue::Unicode(v.url.clone())),
         ("deleted", PyValue::Int(i64::from(v.deleted))),
-        ("stationID", PyValue::None),
+        ("stationID", opt_int(v.station_id)),
         ("shares", PyValue::Int(0)),
         ("memberCount", PyValue::Int(v.member_count)),
         ("taxRate", PyValue::Real(v.tax_rate)),
@@ -2223,6 +2230,7 @@ struct CorpView {
     shapes: [Option<i64>; 3],
     colors: [Option<i64>; 3],
     deleted: bool,
+    station_id: Option<i64>,
 }
 
 fn corp_view(reg: &Registry, corporation_id: i64) -> CorpView {
@@ -2243,6 +2251,7 @@ fn corp_view(reg: &Registry, corporation_id: i64) -> CorpView {
             shapes: c.shapes,
             colors: c.colors,
             deleted: c.deleted,
+            station_id: c.hq_station,
         },
         // A militia's own NPC corporation names itself (FW-2).
         None if reg
@@ -2275,6 +2284,7 @@ fn corp_view(reg: &Registry, corporation_id: i64) -> CorpView {
                 shapes: [None; 3],
                 colors: [None; 3],
                 deleted: false,
+                station_id: None,
             }
         }
         // The NPC corp, exactly as `corporation_row` described it before
@@ -2295,6 +2305,7 @@ fn corp_view(reg: &Registry, corporation_id: i64) -> CorpView {
             shapes: [None; 3],
             colors: [None; 3],
             deleted: false,
+            station_id: None,
         },
     }
 }
@@ -3920,6 +3931,37 @@ fn register_switch(
     Ok(PyValue::None)
 }
 
+/// `corpStationMgr.MoveCorpHQHere()`, the station's "Set HQ" button **[V]**
+/// (`stationController`): a director docked in an NPC station makes it the
+/// headquarters. The members' cached corporation rows are told.
+fn move_hq(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceError> {
+    let corp = director_corp(reg, req.actor, "move the headquarters")?;
+    let station = req
+        .actor
+        .and_then(|a| reg.docked_station(a))
+        .filter(|s| crate::hypernet::is_station(*s))
+        .ok_or_else(|| denied("Dock in a station to move the headquarters there."))?;
+    let Some(c) = reg.corporations.get_mut(corp) else {
+        return Err(denied("You are not in a player corporation."));
+    };
+    let was = c.hq_station;
+    if was == Some(station) {
+        return Ok(PyValue::None);
+    }
+    c.hq_station = Some(station);
+    reg.dirty = true;
+    let to = reg.corporations.members_of(corp);
+    reg.push(CorporationChanged {
+        to,
+        corporation_id: corp,
+        change: vec![
+            ("corporationID", PyValue::Int(corp), PyValue::Int(corp)),
+            ("stationID", opt_int(was), PyValue::Int(station)),
+        ],
+    });
+    Ok(PyValue::None)
+}
+
 /// `UpdateLogo(shape1, shape2, shape3, color1, color2, color3, typeface)`
 /// from the corp-details form **[V]** (`CorpDetails.Submit`). A director
 /// edits it. The form asks the pilot to accept `corpLogoChangeCost` first;
@@ -4193,6 +4235,7 @@ pub(crate) fn dev_join(reg: &mut Registry, actor: i64, ticker: &str) -> String {
         welcome_at: None,
         restrict_mail: false,
         accept_structures: false,
+        hq_station: None,
     };
     reg.corporations.corps.insert(corporation_id, corp);
     move_character(reg, actor, Some((corporation_id, CEO_ROLES)));
@@ -6346,6 +6389,34 @@ mod tests {
     }
 
     #[test]
+    fn a_director_docked_in_a_station_moves_the_headquarters() {
+        let (mut reg, corp) = alice_and_bob_in_one_corp();
+        let hq =
+            |reg: &mut Registry, who: i64| on(reg, who, "corpStationMgr", "MoveCorpHQHere", &[]);
+        let info = public_info(&reg, corp);
+        assert_eq!(attr(&info, "stationID"), PyValue::None);
+        let e = hq(&mut reg, BOB).unwrap_err();
+        assert_eq!(key_of(&e), "CrpAccessDenied");
+        let here = reg.docked_station(ALICE).expect("docked");
+        hq(&mut reg, ALICE).expect("the CEO may");
+        let info = public_info(&reg, corp);
+        assert_eq!(attr(&info, "stationID"), PyValue::Int(here));
+        assert_eq!(reg.corporations.get(corp).unwrap().hq_station, Some(here));
+        // A structure is not a station.
+        reg.character_mut(ALICE).unwrap().station_id = Some(1_000_000_000_001);
+        let e = hq(&mut reg, ALICE).unwrap_err();
+        assert_eq!(key_of(&e), "CrpAccessDenied");
+        assert_eq!(reg.corporations.get(corp).unwrap().hq_station, Some(here));
+    }
+
+    #[test]
+    fn an_npc_corporation_pilot_cannot_move_a_headquarters() {
+        let mut reg = two();
+        let e = on(&mut reg, BOB, "corpStationMgr", "MoveCorpHQHere", &[]).unwrap_err();
+        assert_eq!(key_of(&e), "CrpAccessDenied");
+    }
+
+    #[test]
     fn the_settings_survive_the_records_and_an_older_row_still_reads() {
         let (mut reg, corp) = alice_and_bob_in_one_corp();
         reg_call(&mut reg, ALICE, "SetCorpWelcomeMail", &[uni("a\tb\nc")]).unwrap();
@@ -6355,6 +6426,8 @@ mod tests {
         ] {
             reg_call(&mut reg, ALICE, method, &[PyValue::Bool(true)]).unwrap();
         }
+        on(&mut reg, ALICE, "corpStationMgr", "MoveCorpHQHere", &[]).expect("moved");
+        assert!(reg.corporations.get(corp).unwrap().hq_station.is_some());
         let mut text = String::new();
         reg.corporations.render(&mut text);
         let mut back = Corporations::default();
@@ -6377,6 +6450,7 @@ mod tests {
             ("", None, false)
         );
         assert!(!c.accept_structures);
+        assert_eq!(c.hq_station, None);
     }
 
     // -----------------------------------------------------------------------
