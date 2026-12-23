@@ -1674,6 +1674,9 @@ def eoci_main(EOCI_NAME):
         ok, job = try_call(svc.CreateJob, bp, activity, facility_id, runs)
         if not ok:
             return None, 'CreateJob raised %s' % text(job)
+        # CreateJob's _ApplyJobSettings puts the window's saved runs (1) over the
+        # argument (see fci_invention): set them as the window's field does.
+        safe(lambda: setattr(job, 'runs', runs))
         located, _w = wait_for(lambda: getattr_safe(job, 'inputLocation') is not None
                                and getattr_safe(job, 'outputLocation') is not None, timeout_ms=15000)
         if not located:
@@ -1843,8 +1846,8 @@ def eoci_main(EOCI_NAME):
               wallet0 is not None and wallet1 is not None and quote is not None
               and abs((wallet0 - wallet1) - float(quote)) <= 1.0,
               '%s -> %s, quote %s' % (text(wallet0), text(wallet1), text(quote)))
-        real_time = seconds_of(getattr_safe(inst, 'timeInSeconds'))
-        check('timeInSeconds is the time the client quoted (the hull multiplier is applied)',
+        real_time = seconds_of(getattr_safe(inst, 'time'))    # JobData: from timeInSeconds
+        check('the installed job\'s length is the time the client quoted (the hull multiplier is applied)',
               real_time is not None and quoted_time is not None and abs(real_time - quoted_time) <= 1.0,
               'server %s quoted %s' % (text(real_time), text(quoted_time)))
         end_before = getattr_safe(inst, 'endDate')
