@@ -248,6 +248,9 @@ pub struct Live {
     /// The mission each pocket (a ring or a dungeon) was made for. A pocket
     /// is reused only by the same mission; another is dropped first.
     pocket_mission: BTreeMap<(i64, i64), i64>,
+    /// `site id -> the fleet` of a mission site whose dungeon has no spawn
+    /// rows ([`stand_in`]).
+    stand_ins: BTreeMap<i64, Vec<crate::npc_gen::SlotSquad>>,
     /// NPC types derived from `npc_data` rows, leaked once per type: `Npc`
     /// holds a `&'static NpcType`.
     rats: BTreeMap<i64, &'static NpcType>,
@@ -1162,22 +1165,36 @@ fn spawn_dungeon_pocket(w: &mut Registry, k: (i64, i64), c: &Current) -> Result<
     if !crate::site::instantiate(w, &s) {
         return Err(format!("dungeon {did} could not be instantiated"));
     }
-    let (squads, ships) = w
+    let groups = w
         .ext::<crate::site::Sites>()
         .get(id)
-        .map(|inst| {
-            let groups = crate::site_spawn::open(w, inst).groups;
-            let ships: usize = groups
-                .iter()
-                .filter(|g| !g.gated)
-                .map(|g| g.members.len())
-                .sum();
-            (groups.len(), ships)
-        })
-        .unwrap_or((0, 0));
-    if squads == 0 {
-        crate::site_spawn::discard(w, id);
-        return Err(format!("dungeon {did} has no squads in its entry room"));
+        .map(|inst| crate::site_spawn::open(w, inst).groups)
+        .unwrap_or_default();
+    let squads = groups.len();
+    let ships: usize = groups
+        .iter()
+        .filter(|g| !g.gated)
+        .map(|g| g.members.len())
+        .sum();
+    // A squad with no ship (no NPC row fills it) is nothing to kill, and a
+    // pocket with nothing to kill is never cleared.
+    let here: Vec<i64> = groups.into_iter().flat_map(|g| g.members).collect();
+    if !here
+        .into_iter()
+        .any(|t| crate::site_spawn::kind_of(w, t).is_some())
+    {
+        match beyond_the_entry_room(w, k.0, c, did) {
+            Ok(None) => {}
+            Ok(Some(fleet)) => {
+                w.ext_mut::<Live>().stand_ins.insert(id, fleet);
+            }
+            Err(why) => {
+                crate::site_spawn::discard(w, id);
+                return Err(format!(
+                    "dungeon {did} has no ship in its entry room, and {why}"
+                ));
+            }
+        }
     }
     let live = w.ext_mut::<Live>();
     live.sites.insert(k, id);
@@ -1199,6 +1216,99 @@ fn spawn_dungeon_pocket(w: &mut Registry, k: (i64, i64), c: &Current) -> Result<
     Ok(())
 }
 
+/// The inventory group of the capsule **[V]** (`inventorycommon/const.py`).
+const GROUP_CAPSULE: i64 = 29;
+
+/// **Where the fight of a dungeon with an empty entry room is**, decided from
+/// the data before the pilot is sent there. `Ok(None)`: in later rooms, every
+/// gate up to the last of them leading on (`combat_site::chain`) and
+/// admitting `ch`'s ship (a capsule says nothing about the ship that will
+/// fight). `Ok(Some(fleet))`: the dungeon has no spawn rows, and `fleet`
+/// stands in its entry room, as much bounty as the level's reward is priced
+/// on. `Err`: `ch` could not finish it.
+fn beyond_the_entry_room(
+    w: &mut Registry,
+    ch: i64,
+    c: &Current,
+    did: i64,
+) -> Result<Option<Vec<crate::npc_gen::SlotSquad>>, String> {
+    let d = w
+        .content()
+        .try_get::<crate::dungeon_data::Table>()
+        .and_then(|t| t.dungeons.get(&did))
+        .cloned()
+        .ok_or("it is not in the catalogue")?;
+    let entry = crate::site::entry_room(&d).ok_or("it has no room")?;
+    let stand_in = d.spawns.is_empty();
+    let squads = {
+        let data = w
+            .content()
+            .try_get::<crate::npc_data::Table>()
+            .ok_or("no NPC data is loaded")?;
+        let seed = w.world().seed;
+        if stand_in {
+            let in_entry = || d.objects.iter().filter(|o| o.room == entry);
+            let object = in_entry()
+                .find(|o| Some(o.id) == d.entry_object)
+                .or_else(|| in_entry().next())
+                .ok_or("its entry room is bare")?
+                .id;
+            let enemy = c.m.enemy_faction.ok_or("the mission names no enemy")?;
+            let budget = crate::mission_rewards::isk_base(w, c.m.level.unwrap_or(c.agent.level));
+            crate::npc_gen::stand_in_squads(&d, data, enemy, budget, (entry, object), seed)
+        } else {
+            crate::npc_gen::dungeon_squads(&d, data, seed, &[])
+        }
+    };
+    let members: Vec<i64> = squads
+        .iter()
+        .flat_map(|s| s.squad.members.iter().copied())
+        .collect();
+    if !members
+        .into_iter()
+        .any(|t| crate::site_spawn::kind_of(w, t).is_some())
+    {
+        return Err("no ship of its squads can be spawned".to_owned());
+    }
+    if stand_in {
+        return Ok(Some(squads));
+    }
+    let hops = crate::combat_site::chain(&d).ok_or("its gates do not lead through its rooms")?;
+    let last = squads
+        .iter()
+        .filter(|s| !s.squad.members.is_empty())
+        .filter_map(|s| hops.iter().position(|h| h.to == s.room))
+        .max()
+        .ok_or("no later room holds a squad")?;
+    let ship = w.character(ch).map_or(0, |x| x.ship_type_id);
+    let row = w
+        .content()
+        .try_get::<crate::typedata::Installed>()
+        .and_then(|t| t.table().get(ship))
+        .filter(|r| r.group_id != GROUP_CAPSULE);
+    let lists = w
+        .content()
+        .try_get::<crate::dungeon_data::Table>()
+        .map(|t| &t.typelists);
+    if let (Some(row), Some(lists)) = (row, lists) {
+        for hop in &hops[..=last] {
+            let gate = d.gates.iter().find(|g| g.from_object == hop.gate_object);
+            let admit =
+                crate::combat_site::admits(lists, gate, ship, row.group_id, row.category_id);
+            if admit != crate::combat_site::Admit::Yes {
+                return Err("a gate on the way does not admit the pilot's ship".to_owned());
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The fleet put in the entry room of mission site `site_id`, whose dungeon
+/// has no spawn rows ([`beyond_the_entry_room`]).
+pub fn stand_in(w: &Registry, site_id: i64) -> Option<Vec<crate::npc_gen::SlotSquad>> {
+    w.ext::<Live>().stand_ins.get(&site_id).cloned()
+}
+
 /// Let `k`'s pocket go: its record, and a dungeon pocket's NPCs and instance.
 /// The ring of rats' NPCs are left as they stood (their wrecks are loot).
 fn drop_pocket(w: &mut Registry, k: (i64, i64)) {
@@ -1212,6 +1322,7 @@ fn drop_pocket(w: &mut Registry, k: (i64, i64)) {
         crate::npc::despawn_ids(w, p.solar_system_id, &p.npc_ids);
     }
     if let Some(site) = site {
+        w.ext_mut::<Live>().stand_ins.remove(&site);
         crate::site_spawn::discard(w, site);
     }
 }
@@ -3656,8 +3767,11 @@ mod tests {
 
         #[test]
         fn a_dungeon_with_no_squads_falls_back_to_the_ring() {
-            // Known, but it has no spawn rows: nothing to fill.
-            let mut w = world_with(dungeon(Vec::new()));
+            // Spawn rows, but no faction to fill them with.
+            let mut w = world_with(Dungeon {
+                faction: None,
+                ..dungeon(vec![spawn(1, 71)])
+            });
             act(&mut w, KILLER, Some(ACTION_ACCEPT));
             assert!(w.ext::<Live>().sites.is_empty());
             assert!(w.ext::<crate::site::Sites>().iter().next().is_none());
@@ -3944,6 +4058,204 @@ mod tests {
             assert!(w.ext::<crate::site::Sites>().get(site).is_none());
             let c = current(&w, ME, KILLER, crate::pyutil::filetime_now()).expect("current");
             assert!(objective_done(&w, ME, &c));
+        }
+
+        /// Invented: the entry room (the highest id) holds a structure and a
+        /// gate, the later room the squad.
+        const ENTRY: i64 = 9;
+        const LATER: i64 = 1;
+        const GATE: i64 = 3;
+        const LIST: i64 = 999_411;
+        const HULL: i64 = 990_451;
+        const HULL_GROUP: i64 = 990_452;
+
+        fn gated(list: Option<i64>) -> Dungeon {
+            let obj = |room, id, x| Object {
+                room,
+                id,
+                type_id: STRUCTURE,
+                pos: [x, 0.0, 0.0],
+                radius: Some(500.0),
+                ..Object::default()
+            };
+            Dungeon {
+                objects: vec![
+                    obj(ENTRY, 1, 0.0),
+                    obj(ENTRY, GATE, 5_000.0),
+                    obj(LATER, 4, 0.0),
+                ],
+                rooms: [ENTRY, LATER]
+                    .into_iter()
+                    .map(|id| Room {
+                        id,
+                        ..Room::default()
+                    })
+                    .collect(),
+                gates: vec![crate::dungeon_data::Gate {
+                    from_object: GATE,
+                    allowed_ships_list: list,
+                    ..Default::default()
+                }],
+                ..dungeon(vec![Spawn {
+                    room: LATER,
+                    ..spawn(4, 71)
+                }])
+            }
+        }
+
+        /// [`world_with`] `d`, the pilot in a hull no `LIST` gate admits.
+        fn hulled(d: Dungeon) -> Registry {
+            let row = format!(
+                "type\t{HULL}\t{HULL_GROUP}\t6\t1\t1\t1000.0\t500.0\t1000000.0\t30.0\t0\t\t\tFixture Hull\n"
+            );
+            let types =
+                crate::typedata::Table::parse(&format!("{}{row}", crate::typedata::FIXTURE))
+                    .expect("the row parses");
+            let mut dungeons = crate::dungeon_data::Table::fixture();
+            dungeons.dungeons.insert(d.id, d);
+            dungeons.typelists.insert(
+                LIST,
+                crate::dungeon_data::TypeList {
+                    inc_groups: vec![HULL_GROUP + 1],
+                    ..Default::default()
+                },
+            );
+            let mut c = crate::content::Content::fixture();
+            c.insert("mission_pool", table());
+            c.insert("npc_data", rows());
+            c.insert("dungeon_data", dungeons);
+            c.insert("typedata", crate::typedata::Installed::build(types));
+            let mut w = Registry::new(crate::model::SandboxConfig::default())
+                .with_content(std::sync::Arc::new(c));
+            w.character_mut(ME).expect("me").ship_type_id = HULL;
+            w
+        }
+
+        /// Put the pilot beside the site's gate and take it.
+        fn take_gate(w: &mut Registry, site: i64) {
+            let inst = w.ext::<crate::site::Sites>().get(site).expect("live");
+            let gate = *inst
+                .objects
+                .iter()
+                .find(|p| p.dun_object_id == GATE)
+                .expect("the gate is placed");
+            let system = inst.system;
+            let at = [
+                gate.position[0] + gate.radius + 1_000.0,
+                gate.position[1],
+                gate.position[2],
+            ];
+            w.roster_mut()
+                .arrive(crate::space_state::Presence::arriving(
+                    ME,
+                    100_000_001,
+                    system,
+                    crate::space_state::Motion::arrived(at, [0.0; 3]),
+                ));
+            crate::combat_site::activate(w, ME, gate.item_id).expect("the gate opens");
+        }
+
+        fn done(w: &Registry) -> bool {
+            let c = current(w, ME, KILLER, crate::pyutil::filetime_now()).expect("current");
+            objective_done(w, ME, &c)
+        }
+
+        #[test]
+        fn an_empty_entry_room_leads_through_its_gate_to_the_squads() {
+            let mut w = hulled(gated(None));
+            act(&mut w, KILLER, Some(ACTION_ACCEPT));
+            let site = site_id(&w);
+            step(&mut w, 1);
+            assert_eq!(w.npcs().len(), 0, "the entry room is empty");
+            step(&mut w, 2);
+            assert!(!done(&w), "an empty room is not a cleared one");
+            take_gate(&mut w, site);
+            step(&mut w, 3);
+            assert_eq!(w.npcs().len(), want(&w, site));
+            assert!(!done(&w));
+            kill_all(&mut w, site, 4);
+            step(&mut w, 5);
+            assert!(done(&w));
+            assert_eq!(
+                act(&mut w, KILLER, Some(ACTION_COMPLETE)).1,
+                Some(Change::Completed)
+            );
+            assert!(w.ext::<crate::site::Sites>().get(site).is_none());
+        }
+
+        #[test]
+        fn a_gate_that_refuses_the_pilots_ship_keeps_the_ring() {
+            let mut w = hulled(gated(Some(LIST)));
+            act(&mut w, KILLER, Some(ACTION_ACCEPT));
+            assert!(w.ext::<Live>().sites.is_empty());
+            assert!(w.ext::<crate::site::Sites>().iter().next().is_none());
+            assert_eq!(w.npcs().len(), POCKET_NPCS);
+        }
+
+        #[test]
+        fn an_expired_mission_removes_every_room() {
+            let mut w = hulled(gated(None));
+            act(&mut w, KILLER, Some(ACTION_ACCEPT));
+            let site = site_id(&w);
+            step(&mut w, 1);
+            take_gate(&mut w, site);
+            step(&mut w, 2);
+            assert!(!w.npcs().is_empty());
+            let p = progress(&w, ME, KILLER);
+            let day = crate::seed::day_of(w.world().birth, p.expires_at + 2 * crate::seed::DAY);
+            on_rollover(&mut w, day);
+            assert!(w.ext::<crate::site::Sites>().get(site).is_none());
+            assert_eq!(w.npcs().len(), 0);
+        }
+
+        #[test]
+        fn a_dungeon_with_no_spawn_rows_is_placed_with_a_fleet_in_it() {
+            let mut w = world_with(dungeon(Vec::new()));
+            act(&mut w, KILLER, Some(ACTION_ACCEPT));
+            let site = site_id(&w);
+            let inst = w.ext::<crate::site::Sites>().get(site).expect("placed");
+            assert_eq!(inst.objects.len(), 2, "the room's own objects");
+            step(&mut w, 1);
+            let ships = crate::site_spawn::npcs_of(&w, site);
+            assert!(!ships.is_empty());
+            let bounty = w.content().get::<crate::npc_data::Table>().bounty
+                [&crate::npc::ANGEL_HIJACKER.type_id]
+                .bounty;
+            assert!(ships.len() as f64 * bounty <= crate::mission_rewards::isk_base(&w, 1));
+            assert!(!done(&w));
+            kill_all(&mut w, site, 2);
+            step(&mut w, 3);
+            assert!(done(&w));
+            assert_eq!(
+                act(&mut w, KILLER, Some(ACTION_COMPLETE)).1,
+                Some(Change::Completed)
+            );
+            assert!(stand_in(&w, site).is_none());
+        }
+
+        /// A saved world holds the accepted mission only: the journal read
+        /// puts its dungeon back, and it finishes.
+        #[test]
+        fn an_accepted_mission_loads_and_finishes() {
+            let mut w = hulled(gated(None));
+            let now = crate::pyutil::filetime_now();
+            let p = Progress {
+                mission_id: Some(KILL),
+                state: State::Accepted,
+                offer_seq: 1,
+                accepted_at: now,
+                expires_at: now + OFFER_LIFETIME,
+                history: Vec::new(),
+            };
+            save(&mut w, ME, KILLER, &p);
+            revive(&mut w, Some(ME));
+            let site = site_id(&w);
+            step(&mut w, 1);
+            take_gate(&mut w, site);
+            step(&mut w, 2);
+            kill_all(&mut w, site, 3);
+            step(&mut w, 4);
+            assert!(done(&w));
         }
     }
 }

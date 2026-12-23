@@ -398,6 +398,21 @@ pub fn rooms_unopened(w: &mut Registry, site_id: i64) -> usize {
     order.saturating_sub(open)
 }
 
+/// [`rooms_unopened`], counting only the rooms in `among`.
+pub fn rooms_unopened_among(w: &mut Registry, site_id: i64, among: &BTreeSet<i64>) -> usize {
+    let Some(dungeon) = w.ext::<Sites>().get(site_id).map(|i| i.dungeon_id) else {
+        return 0;
+    };
+    let Some(order) = dungeon_of(w, dungeon).and_then(|d| chain(&d).and(room_order(&d))) else {
+        return 0;
+    };
+    let open = state(w, site_id).map_or(Vec::new(), |s| s.rooms.clone());
+    order
+        .iter()
+        .filter(|r| among.contains(r) && !open.iter().any(|o| o.room == **r))
+        .count()
+}
+
 fn dungeon_of(w: &Registry, id: i64) -> Option<Dungeon> {
     w.content()
         .try_get::<dungeon_data::Table>()?

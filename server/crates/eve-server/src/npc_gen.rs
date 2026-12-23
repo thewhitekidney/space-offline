@@ -559,6 +559,53 @@ pub fn dungeon_squads(
         .collect()
 }
 
+/// `[A]` The squads of a fleet that stands in for a dungeon with no spawn
+/// rows. Falsified by a mission that is far harder or easier than the others
+/// of its level.
+pub const STAND_IN_SQUADS: u64 = 3;
+
+/// **The fleet of a dungeon with no spawn rows**: `faction`'s ships, at most
+/// `budget` of bounty in all, as [`STAND_IN_SQUADS`] squads of `d`'s context
+/// at `object` in `room`; one squad with the whole budget when a share of it
+/// buys no ship. Empty when the faction has no ship inside the budget.
+pub fn stand_in_squads(
+    d: &crate::dungeon_data::Dungeon,
+    data: &Table,
+    faction: i64,
+    budget: f64,
+    (room, object): (i64, i64),
+    seed: u64,
+) -> Vec<SlotSquad> {
+    let filter = |context| Filter {
+        faction_id: faction,
+        context,
+        classes: DUNGEON_CLASSES,
+        tiers: DUNGEON_TIERS,
+    };
+    let mut cands = pool(data, filter(dungeon_context(d.archetype)));
+    if cands.is_empty() {
+        cands = pool(data, filter(ASTEROID));
+    }
+    let draw = |count: u64| -> Vec<SlotSquad> {
+        (0..count)
+            .filter_map(|i| {
+                let mut s = stream(seed, Kind::Spawn, &[d.id as u64, i]);
+                let each = budget / count as f64;
+                let members = fill(&cands, &cands, each, DUNGEON_SQUAD_SIZE, &mut s);
+                (!members.is_empty()).then(|| SlotSquad {
+                    room,
+                    object,
+                    // No row: `site_spawn::groups_of` gives it the defaults.
+                    spawn: i as usize,
+                    squad: squad(Some(faction), members),
+                })
+            })
+            .collect()
+    };
+    let shared = draw(STAND_IN_SQUADS);
+    if shared.is_empty() { draw(1) } else { shared }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

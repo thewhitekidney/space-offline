@@ -455,6 +455,41 @@ pub fn squad_parts(site_id: i64) -> Vec<u64> {
     }
 }
 
+/// The squads of `site_id`'s dungeon, every room's: the R5 fill, or the
+/// fleet a mission put in the entry room of a dungeon with no spawn rows
+/// (`mission::stand_in`).
+fn squads_of(
+    w: &Registry,
+    d: &Dungeon,
+    data: &crate::npc_data::Table,
+    site_id: i64,
+) -> Vec<crate::npc_gen::SlotSquad> {
+    crate::mission::stand_in(w, site_id).unwrap_or_else(|| {
+        crate::npc_gen::dungeon_squads(d, data, w.world().seed, &squad_parts(site_id))
+    })
+}
+
+/// The rooms of `site_id`'s dungeon that hold a ship.
+fn squad_rooms(w: &Registry, site_id: i64) -> std::collections::BTreeSet<i64> {
+    (|| {
+        let inst = w.ext::<Sites>().get(site_id)?;
+        let d = w
+            .content()
+            .try_get::<dungeon_data::Table>()?
+            .dungeons
+            .get(&inst.dungeon_id)?;
+        let data = w.content().try_get::<crate::npc_data::Table>()?;
+        Some(
+            squads_of(w, d, data, site_id)
+                .iter()
+                .filter(|s| !s.squad.members.is_empty())
+                .map(|s| s.room)
+                .collect(),
+        )
+    })()
+    .unwrap_or_default()
+}
+
 /// A new instance's pocket: its room's R5 squads, none spawned yet.
 pub fn open(w: &Registry, inst: &Instance) -> Pocket {
     let groups = (|| {
@@ -465,8 +500,7 @@ pub fn open(w: &Registry, inst: &Instance) -> Pocket {
             .dungeons
             .get(&inst.dungeon_id)?;
         let data = w.content().try_get::<crate::npc_data::Table>()?;
-        let squads =
-            crate::npc_gen::dungeon_squads(d, data, w.world().seed, &squad_parts(inst.site_id));
+        let squads = squads_of(w, d, data, inst.site_id);
         let placed = |object: i64| {
             inst.objects
                 .iter()
@@ -573,9 +607,17 @@ fn step(w: &mut Registry, site_id: i64, ft: BlueTime) {
         };
         let other_goals = rocks > 0 || p.groups.iter().any(|g| !g.members.is_empty());
         // Y-COMBAT: a site whose gates have not all been used is not done,
-        // whatever its first rooms hold.
+        // whatever its first rooms hold. A mission waits only for the rooms
+        // that hold ships.
         let base = (is_complete(&p.groups, p.kills, rocks, left) || harvested_out(w, &p, left))
-            && crate::combat_site::rooms_unopened(w, site_id) == 0;
+            && {
+                if mission {
+                    let rooms = squad_rooms(w, site_id);
+                    crate::combat_site::rooms_unopened_among(w, site_id, &rooms) == 0
+                } else {
+                    crate::combat_site::rooms_unopened(w, site_id) == 0
+                }
+            };
         // An empty pocket (no squad, no rock, no can) has nothing to clear:
         // it never counts as cleared and never pays LP. In build 3707965 the
         // FW complexes (archetypes 33-36) carry no static spawns **[V per
@@ -659,8 +701,7 @@ fn add_room(w: &Registry, p: &mut Pocket, r: crate::combat_site::OpenRoom) {
             .dungeons
             .get(&inst.dungeon_id)?;
         let data = w.content().try_get::<crate::npc_data::Table>()?;
-        let squads =
-            crate::npc_gen::dungeon_squads(d, data, w.world().seed, &squad_parts(p.site_id));
+        let squads = squads_of(w, d, data, p.site_id);
         let placed = |object: i64| {
             inst.objects
                 .iter()
@@ -752,7 +793,7 @@ fn spawn_group(w: &mut Registry, p: &mut Pocket, gi: usize, warp: bool) -> Vec<i
 /// The ship a member names: the hand row or the derived table
 /// (`npc::find`), else the loaded rows over the world's typedata
 /// (`npc::derive_loaded`), derived once and kept.
-fn kind_of(w: &mut Registry, type_id: i64) -> Option<&'static NpcType> {
+pub(crate) fn kind_of(w: &mut Registry, type_id: i64) -> Option<&'static NpcType> {
     if let Some(k) = npc::find(type_id) {
         return Some(k);
     }
