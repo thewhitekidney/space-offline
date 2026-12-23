@@ -112,7 +112,11 @@ pub fn form(teams: &[Team], mt: &MatchType) -> Vec<Team> {
 pub fn composition_errors(team: &[(i64, i64, i64)], mt: &MatchType) -> Vec<Refusal> {
     let mut errors = Vec::new();
     let mut check = |cap: Option<i64>, code: i64, pick: fn(&(i64, i64, i64)) -> i64| {
-        let Some(cap) = cap else { return };
+        // Zero is no cap: the client's data has both at zero for most match
+        // types, which would admit no ship at all **[I]**.
+        let Some(cap) = cap.filter(|&c| c > 0) else {
+            return;
+        };
         let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
         for p in team {
             *counts.entry(pick(p)).or_default() += 1;
@@ -315,5 +319,11 @@ mod tests {
         );
         let none = mt(MATCH, 2, 5);
         assert!(composition_errors(&too_many_group, &none).is_empty());
+        let zero = MatchType {
+            max_of_ship_type_restriction: Some(0),
+            max_of_ship_group_restriction: Some(0),
+            ..mt(MATCH, 2, 5)
+        };
+        assert!(composition_errors(&too_many_group, &zero).is_empty());
     }
 }
