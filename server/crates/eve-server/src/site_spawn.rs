@@ -560,14 +560,21 @@ fn step(w: &mut Registry, site_id: i64, ft: BlueTime) {
             .iter()
             .filter(|id| w.rocks().get(**id).is_some())
             .count();
+        // **A mission is a kill mission**: its rocks and cans are scenery, so
+        // that a pilot with guns alone can finish it.
+        let mission = crate::mission::is_mission_site(site_id);
+        let rocks = if mission { 0 } else { p.rocks.len() };
         // HK2: a data or relic site completes when its cans are hacked or
         // destroyed (`site::complete_with_cans`).
-        let (cans, cans_left) = site::hackables_left(w, site_id);
-        let other_goals = !p.rocks.is_empty() || p.groups.iter().any(|g| !g.members.is_empty());
+        let (cans, cans_left) = if mission {
+            (0, 0)
+        } else {
+            site::hackables_left(w, site_id)
+        };
+        let other_goals = rocks > 0 || p.groups.iter().any(|g| !g.members.is_empty());
         // Y-COMBAT: a site whose gates have not all been used is not done,
         // whatever its first rooms hold.
-        let base = (is_complete(&p.groups, p.kills, p.rocks.len(), left)
-            || harvested_out(w, &p, left))
+        let base = (is_complete(&p.groups, p.kills, rocks, left) || harvested_out(w, &p, left))
             && crate::combat_site::rooms_unopened(w, site_id) == 0;
         // An empty pocket (no squad, no rock, no can) has nothing to clear:
         // it never counts as cleared and never pays LP. In build 3707965 the
@@ -2502,5 +2509,54 @@ mod tests {
             .expect("the pocket");
         assert_eq!(p.kills, 0);
         assert!(p.completed.is_some(), "harvested out");
+    }
+
+    /// A mission is a kill mission: it is done with its ships dead, though
+    /// its rocks still stand.
+    #[test]
+    fn a_mission_pocket_completes_with_its_rocks_standing() {
+        use dungeon_data::{Resource, ResourceKind, RoomRock};
+        let mut d = dungeon();
+        d.spawns = vec![Spawn {
+            spawn_once: true,
+            ..spawn_row(1, 91)
+        }];
+        let cloud = 990_777;
+        d.objects.push(Object {
+            room: 1,
+            id: 9,
+            type_id: cloud,
+            pos: [4_000.0, 0.0, 0.0],
+            radius: Some(2_000.0),
+            ..Object::default()
+        });
+        d.resources = vec![Resource {
+            kind: ResourceKind::Gas,
+            type_ids: vec![cloud],
+            ore_band: None,
+        }];
+        d.room_rocks = vec![RoomRock {
+            room: 1,
+            type_id: cloud,
+            count: 1,
+        }];
+        let mut reg = world_with(d);
+        let mission = Site {
+            site_id: crate::mission::SITE_BASE,
+            ..site()
+        };
+        assert!(site::instantiate(&mut reg, &mission));
+        let now = reg.world().birth;
+        tick(&mut reg, Instant::now(), now);
+        let p = reg.ext::<SiteSpawns>().get(mission.site_id).cloned();
+        let p = p.expect("a pocket");
+        assert!(!p.rocks.is_empty(), "the room has its rock");
+        let ids: Vec<i64> = p.groups.iter().flat_map(|g| g.npcs.clone()).collect();
+        assert!(!ids.is_empty());
+        for id in ids {
+            kill(&mut reg, id, now);
+        }
+        tick(&mut reg, Instant::now(), now + CHECK_EVERY);
+        assert!(is_completed(&reg, mission.site_id));
     }
 }
