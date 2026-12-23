@@ -16,7 +16,8 @@ for its deed.  Then, read off the client's OWN state:
    (`attributeStructureRequiresDeedType`, 3101), which was 0 before this lane;
 3. the core (`/createitem`) moved with `Add(itemID, locationID, qty=1,
    flag=flagStructureDeed)` on the structure's inventory lists in the deed bay;
-4. within 30 s the structure's state is past 102;
+4. within 30 s the hull repair that ends the onlining is running: state 102 with a
+   timer of at most 15 minutes (`DEFAULT_REPAIR_TIMER`; the scenario does not wait it out);
 5. an `Add` of a fuel block into the deed bay raises
    `CannotPutNonDeedInDeedSlot`; into the fuel bay it lands there, owned by
    the pilot's corporation; a non-fuel item into the fuel bay raises
@@ -1463,6 +1464,16 @@ def eoci_main(EOCI_NAME):
         ok, info = rcall('structureDirectory', 'GetStructureInfo', item_id)
         return getattr_safe(info, 'state') if ok else None
 
+    def repair_left(item_id):
+        """Seconds until the timer in the corporation's structure list ends, or None."""
+        ok, rows = rcall('structureDirectory', 'GetMyCorporationStructures')
+        row = rows.get(item_id) if ok else None
+        end = row.get('timerEnd') if row is not None else None
+        if not end:
+            return None
+        import blue
+        return (end - blue.os.GetWallclockTime()) / 10000000
+
     def core_type_of(item_id):
         """The core type the client's own dogma names for the structure
         (attributeStructureRequiresDeedType): `(value, detail)`.  [A] route:
@@ -1640,9 +1651,10 @@ def eoci_main(EOCI_NAME):
             check('the core lists in the deed bay',
                   bool(rows) and getattr_safe(rows[0], 'typeID') == core_tid,
                   text([getattr_safe(r, 'typeID') for r in (rows or [])]))
-            past, _w = wait_for(lambda: state_now(item_id) not in (None, 102), timeout_ms=30000,
-                                step_ms=1000)
-            check('within 30 s the state is past 102', bool(past), text(state_now(item_id)))
+            left, _w = wait_for(lambda: repair_left(item_id), timeout_ms=30000, step_ms=1000)
+            check('within 30 s the hull repair runs, 15 minutes at most, still in state 102',
+                  left is not None and 0 < left <= 900 and state_now(item_id) == 102,
+                  '%s s left, state %s' % (left, text(state_now(item_id))))
             inv = get_svc('invCache')
             ok, v = safe(lambda: inv.GetInventoryFromId(item_id).Add(
                 (rows[0].itemID if rows else 0), item_id, qty=1, flag=4))

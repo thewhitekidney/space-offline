@@ -1596,9 +1596,9 @@ def eoci_main(EOCI_NAME):
         up, waited = wait_for(lambda: sess_attr('shipid') == pod, timeout_ms=60000)
         return bool(up), waited
 
-    CLONE_NAME = 'Standup Cloning Center'
-    REPRO_NAME = 'Standup Reprocessing Facility'
-    MARKET_NAME = 'Standup Market Hub'
+    CLONE_NAME = 'Standup Cloning Center I'
+    REPRO_NAME = 'Standup Reprocessing Facility I'
+    MARKET_NAME = 'Standup Market Hub I'
     SERVICE_REPROCESSING = 4
     SERVICE_MEDICAL = 6
     ATTR_SERVICE_SLOTS = 2056

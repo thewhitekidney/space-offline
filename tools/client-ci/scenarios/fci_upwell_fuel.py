@@ -1598,7 +1598,7 @@ def eoci_main(EOCI_NAME):
         up, waited = wait_for(lambda: sess_attr('shipid') == pod, timeout_ms=60000)
         return bool(up), waited
 
-    CLONE_NAME = 'Standup Cloning Center'
+    CLONE_NAME = 'Standup Cloning Center I'
     FUEL_NAME = 'Nitrogen Fuel Block'
     JUNK_NAME = 'Tritanium'
     SERVICE_MEDICAL = 6

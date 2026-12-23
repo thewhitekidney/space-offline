@@ -1575,7 +1575,7 @@ def eoci_main(EOCI_NAME):
 
 
     TYPE_NAME = 'Raitaru'
-    PLANT_NAME = 'Standup Manufacturing Plant'
+    PLANT_NAME = 'Standup Manufacturing Plant I'
     # The two blueprint originals to try, cheapest first.  [A] that the build has them.
     BLUEPRINT_NAMES = ('EMP S Blueprint', 'Miner I Blueprint', 'Rifter Blueprint')
     SERVICE_MANUFACTURING_BASIC = 22
