@@ -370,6 +370,17 @@ fn settings_of(reg: &Registry, container: i64) -> i64 {
         .unwrap_or(0)
 }
 
+/// `ALSCConfigGet()`: the owner's to read, as to set. The client offers the
+/// dialog on a container of the pilot's or their corporation's
+/// (`OfferConfigureALSC`) and checks no role [V]; a corporation's container is
+/// not served here.
+fn get_settings(reg: &Registry, actor: i64, c: &Item) -> Result<PyValue, ServiceError> {
+    if c.owner_id != actor {
+        return Err(raise("PermissionDenied"));
+    }
+    Ok(PyValue::Int(settings_of(reg, c.item_id)))
+}
+
 /// `ALSCConfigSet(newconfig)`: the owner's to call, and with a configuration
 /// password set only once that is entered **[A]** (falsified by a retail
 /// container whose owner changes its settings without being asked).
@@ -780,7 +791,7 @@ fn container_call(
         "RetrievePassword" => Some(retrieve_password(reg, actor, container, Args::new(req))),
         // `menuFunctions.ConfigureALSC`: the dialog reads the word, and sends
         // it back when the pilot changed it.
-        "ALSCConfigGet" => Some(Ok(PyValue::Int(settings_of(reg, container.item_id)))),
+        "ALSCConfigGet" => Some(get_settings(reg, actor, container)),
         "ALSCConfigSet" => Some(set_settings(reg, actor, container, Args::new(req))),
         // `AuditLogSecureContainerLogViewer` takes `len()` of the answer. No
         // log is kept, so it is empty.

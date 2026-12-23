@@ -1049,6 +1049,10 @@ fn an_audit_container_keeps_its_settings() {
 
     assert!(on_box(&mut reg, BOB, id, "ALSCConfigSet", &[PyValue::Int(0)]).is_err());
     assert!(
+        on_box(&mut reg, BOB, id, "ALSCConfigGet", &[]).is_err(),
+        "nor reads it"
+    );
+    assert!(
         on_box(
             &mut reg,
             ALICE,

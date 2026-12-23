@@ -174,7 +174,7 @@ Corp and social	Corp bulletins	client-proved	fci_settings_bulletins W10
 Corp and social	Share links	client-proved	fci_share_links W10			
 Corp and social	Local chat and private conversations	client-proved	fci_chat_two W10			
 Corp and social	The fleet window's Regroup button brings the members who accept regroups to the commander	built-unproved	fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; test a_regroup_calls_the_members_who_are_here_and_accept_it; no client run yet	#296	3.9	
-Corp and social	An audit-log container keeps the settings its owner picks	built-unproved	containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet; a corporation container is not served yet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet	#296	3.9	the settings are stored, not enforced; no log is kept
+Corp and social	An audit-log container keeps the settings its owner picks	built-unproved	containers.rs get_settings, set_settings (ALSCConfigGet, ALSCConfigSet, both the owner's; a corporation container is not served yet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet	#296	3.9	the settings are stored, not enforced; no log is kept
 Corp and social	Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members	built-unproved	mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters; unit tests; no client run yet	#296	3.9	
 Corp and social	Contacts and standings shown	client-proved	fci_r_rel_3 W10, fci_rel_fix W10			
 Corp and social	Mail from bots parsed and shown	client-proved	fci_doc_6 W10, fci_r_rel_4 W10			
