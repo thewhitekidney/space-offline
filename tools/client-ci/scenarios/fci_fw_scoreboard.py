@@ -1604,7 +1604,9 @@ def eoci_main(EOCI_NAME):
         ok, v = safe(run)
         return v if ok else None
 
-    def find_named(name, limit=6000):
+    walked = [0]        # objects the last `find_named` looked at
+
+    def find_named(name, limit=60000):
         """The first UI object under `uicore.desktop` called `name` (a bounded
         walk of `.children`).  [A] route: the info panel's section is not
         reachable by a service call."""
@@ -1616,6 +1618,7 @@ def eoci_main(EOCI_NAME):
         while todo and seen < limit:
             node = todo.pop()
             seen += 1
+            walked[0] = seen
             if getattr_safe(node, 'name') == name:
                 return node
             kids = getattr_safe(node, 'children')
@@ -1777,9 +1780,13 @@ def eoci_main(EOCI_NAME):
         # the server's own figure: more than enough, and the clamp makes it safe
         att = int(line['attacker_wins'])
         got, waited = wait_for(lambda: find_named('BattlefieldSection_%s' % item) is not None,
-                               timeout_ms=20000, step_ms=1000)
+                               timeout_ms=20000, step_ms=5000)
+        cont = find_named('scoreboardCont')
+        shown = [text(getattr_safe(c, 'name')) for c in (getattr_safe(cont, 'children') or [])]
         check('the info panel has BattlefieldSection_<id>', bool(got),
-              'item %s after %s ms' % (text(item), text(waited)))
+              'item %s after %s ms; scoreboardCont %s holds %s; %s objects walked' % (
+                  text(item), text(waited), 'found' if cont is not None else 'missing',
+                  text(shown)[:200], text(walked[0])))
 
         # 5. hold a capture point: the score rises
         cp = point_ball(park)
