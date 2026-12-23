@@ -527,3 +527,46 @@ fn a_facility_with_no_yields_in_the_type_data_refuses() {
     let id = ore(&mut reg, BOSS, PLAIN_GROUP);
     assert_refused(&mut reg, BOSS, id, "StructureServiceUnavailable");
 }
+
+/// In a structure the output goes to the pilot's hangar there, and a place
+/// that is not theirs is refused with nothing consumed.
+#[test]
+fn a_structures_output_goes_to_the_hangar_and_nowhere_foreign() {
+    let mut reg = world();
+    let id = ore(&mut reg, GUEST, PLAIN_GROUP);
+    let to = |output: i64| {
+        vec![
+            PyValue::List(vec![PyValue::Int(id)]),
+            PyValue::Int(SID),
+            PyValue::Int(BOSS),
+            PyValue::Int(output),
+            PyValue::Int(crate::model::FLAG_HANGAR),
+        ]
+    };
+    let mineral = output();
+    let mut refine = |place: i64| {
+        let args = to(place);
+        let result = reg.dispatch(&Request {
+            service: "reprocessingSvc",
+            method: "Reprocess",
+            args: &args,
+            kwargs: &[],
+            bind_params: None,
+            actor: Some(GUEST),
+        });
+        let kept = reg.store().get(id).map(|i| i.quantity);
+        (
+            result,
+            kept,
+            held(&reg, GUEST, mineral),
+            balance(&reg, GUEST),
+        )
+    };
+    let (result, kept, made, wallet) = refine(SID + 1);
+    assert_eq!(raised_key(&result.expect_err("refused")), "CrpAccessDenied");
+    assert_eq!((kept, made, wallet), (Some(UNITS), 0, BALANCE));
+    let (result, kept, made, _) = refine(SID);
+    result.expect("refines");
+    assert_eq!(kept, None);
+    assert!(made > 0);
+}

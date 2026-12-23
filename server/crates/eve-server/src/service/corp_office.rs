@@ -166,7 +166,7 @@ fn announce(reg: &mut Registry, via: Via, o: &Office) {
 
 /// Tell the members who may look into `flag` (or every member, for `None`)
 /// that `locations` changed, so an open division window asks again.
-fn invalidate_readers(
+pub(crate) fn invalidate_readers(
     reg: &mut Registry,
     corp: i64,
     flag: Option<i64>,
@@ -814,6 +814,25 @@ fn move_edit(
 fn plan_failed(e: crate::item::EditError) -> ServiceError {
     crate::outln!("[office] item plan refused: {e}");
     custom_notify("The server could not move that item.")
+}
+
+/// The slot a product goes to when `actor`, working at `station`, names
+/// division `flag` of the office `office_id`: the live office of their own
+/// corporation at that station, in a division they hold the take bit of. The
+/// corporation owns what lands there. Any other place is refused.
+pub(crate) fn output_division(
+    reg: &Registry,
+    actor: i64,
+    station: i64,
+    office_id: i64,
+    flag: i64,
+) -> Result<Slot, ServiceError> {
+    co::get(reg.deltas(), office_id)
+        .filter(|o| o.live() && o.station == station)
+        .zip(standing(reg, actor))
+        .filter(|(o, (corp, s))| *corp == o.corp && s.can_take(flag))
+        .map(|(o, _)| Slot::new(o.corp, o.office_id, flag))
+        .ok_or_else(|| access_denied("You cannot put the output there."))
 }
 
 /// Put an item into division `flag` of `office`: the drag onto a division

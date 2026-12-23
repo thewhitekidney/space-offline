@@ -1267,3 +1267,175 @@ fn the_votes_tab_question_is_answered_false_and_the_campaign_snapshot_names_the_
         PyValue::Tuple(vec![PyValue::Int(30_990_777), PyValue::None])
     );
 }
+
+// ---------------------------------------------------------------------------
+// Where a reprocess puts its output
+// ---------------------------------------------------------------------------
+
+use crate::reprocess::fixture::ORE as REFINED;
+
+/// The stackable type the refine produces.
+fn mineral() -> i64 {
+    crate::item::SPAWNABLE
+        .iter()
+        .find(|t| !t.singleton)
+        .expect("SPAWNABLE has a stackable type")
+        .type_id
+}
+
+/// [`with_office`] on the invented reprocessing rows, Bob holding the take
+/// role of division two and a stack of ore, Carol a stack and no role. The
+/// ore is in the world before the corporation is, so a load does not undo the
+/// enrolments.
+fn refinery() -> (Registry, i64, i64) {
+    let mut content = crate::content::Content::fixture();
+    content.insert(
+        "reprocess",
+        crate::reprocess::fixture_with_output(mineral()),
+    );
+    let (reg, corp) = world();
+    let mut reg = reg.with_content(std::sync::Arc::new(content));
+    fund(&mut reg, corp, co::OFFICE_RENT_ISK * 10.0);
+    let office = rent_ok(&mut reg, ALICE);
+    set_roles(&mut reg, BOB, co::ROLE_HANGAR_TAKE[1]);
+    (reg, corp, office)
+}
+
+/// A stack of ore in `owner`'s hangar, as an item the store can hold without
+/// knowing its type.
+fn refinable(reg: &mut Registry, owner: i64) -> i64 {
+    let id = ore(reg, owner, 1_000);
+    let mut snap = reg.to_snapshot();
+    let it = snap
+        .items
+        .iter_mut()
+        .find(|i| i.item_id == id)
+        .expect("ore");
+    it.type_id = REFINED;
+    let members: Vec<_> = [ALICE, BOB, CAROL]
+        .into_iter()
+        .filter_map(|who| Some((who, reg.corporations.membership(who)?)))
+        .collect();
+    reg.apply_snapshot(snap);
+    for (who, m) in members {
+        reg.character_mut(who).expect("a pilot").corporation_id = m.corporation_id;
+        reg.corporations
+            .enrol_for_test(who, m.corporation_id, m.roles);
+    }
+    id
+}
+
+fn reprocess(
+    reg: &mut Registry,
+    who: i64,
+    id: i64,
+    owner: Option<i64>,
+    output: Option<i64>,
+    flag: i64,
+) -> Result<PyValue, ServiceError> {
+    let int = |v: Option<i64>| v.map_or(PyValue::None, PyValue::Int);
+    let args = vec![
+        PyValue::List(vec![PyValue::Int(id)]),
+        PyValue::Int(STATION),
+        int(owner),
+        int(output),
+        PyValue::Int(flag),
+    ];
+    reg.dispatch(&Request {
+        service: "reprocessingSvc",
+        method: "Reprocess",
+        args: &args,
+        kwargs: &[],
+        bind_params: None,
+        actor: Some(who),
+    })
+}
+
+fn minerals(reg: &Registry) -> Vec<(i64, i64, i64)> {
+    reg.store()
+        .items()
+        .iter()
+        .filter(|i| i.type_id == mineral())
+        .map(|i| (i.owner_id, i.location_id, i.flag_id))
+        .collect()
+}
+
+#[test]
+fn a_refine_to_the_hangar_is_the_pilots_whatever_owner_is_named() {
+    for (owner, output) in [
+        (Some(BOB), Some(STATION)),
+        (None, None),
+        (Some(CAROL), Some(STATION)),
+        (Some(98_100_001), Some(0)),
+    ] {
+        let (mut reg, _corp, _office) = refinery();
+        let id = refinable(&mut reg, BOB);
+        reprocess(&mut reg, BOB, id, owner, output, DIV2).expect("refines");
+        assert_eq!(
+            minerals(&reg),
+            vec![(BOB, STATION, crate::model::FLAG_HANGAR)],
+            "{owner:?} {output:?}"
+        );
+    }
+}
+
+#[test]
+fn a_taker_refines_into_their_corporations_division() {
+    let (mut reg, corp, office) = refinery();
+    let id = refinable(&mut reg, BOB);
+    reprocess(&mut reg, BOB, id, Some(corp), Some(office), DIV2).expect("refines");
+    assert_eq!(minerals(&reg), vec![(corp, office, DIV2)]);
+}
+
+#[test]
+fn a_refine_naming_another_place_is_refused_and_takes_nothing() {
+    let (mut reg, corp, office) = refinery();
+    let bobs = refinable(&mut reg, BOB);
+    let carols = refinable(&mut reg, CAROL);
+    let other = |office_id, corp, station, impounded_at| Office {
+        office_id,
+        corp,
+        station,
+        system: 1,
+        paid_until: i64::MAX,
+        impounded_at,
+        rented_at: 1,
+    };
+    let (foreign, elsewhere, impounded) = (office + 101, office + 102, office + 103);
+    for o in [
+        other(foreign, 98_100_001, STATION, 0),
+        other(elsewhere, corp, STATION + 1, 0),
+        other(impounded, corp, STATION, 1),
+    ] {
+        co::put(reg.deltas_mut(), &o);
+    }
+    let cases = [
+        (BOB, bobs, STATION + 1, crate::model::FLAG_HANGAR),
+        (BOB, bobs, CAROL + 1, 5),
+        (BOB, bobs, 123_456_789, crate::model::FLAG_HANGAR),
+        (CAROL, carols, office, DIV2),
+        (BOB, bobs, office, DIV3),
+        (BOB, bobs, office, 99),
+        (BOB, bobs, foreign, DIV2),
+        (BOB, bobs, elsewhere, DIV2),
+        (BOB, bobs, impounded, DIV2),
+    ];
+    for (who, id, output, flag) in cases {
+        let before = (
+            reg.character(who).expect("a pilot").balance,
+            reg.journal().entries().len(),
+        );
+        let e = reprocess(&mut reg, who, id, None, Some(output), flag).unwrap_err();
+        assert!(refused(&e, "CrpAccessDenied"), "{output} {flag}: {e:?}");
+        assert_eq!(reg.store().get(id).expect("the ore stays").quantity, 1_000);
+        assert!(minerals(&reg).is_empty());
+        let after = (
+            reg.character(who).expect("a pilot").balance,
+            reg.journal().entries().len(),
+        );
+        assert_eq!(after, before);
+    }
+    // With nothing to refine the place is not what is answered.
+    let e = reprocess(&mut reg, BOB, carols, None, Some(STATION + 1), DIV2).unwrap_err();
+    assert!(refused(&e, "MrNothingToRefine"), "{e:?}");
+}

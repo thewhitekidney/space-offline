@@ -489,12 +489,25 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                 // `_CheckIsRefiningShip` and does not pass it to `Reprocess`,
                 // so this is the server's own copy of that check.
                 let active_ship = reg.character(actor).map(|c| c.ship_id);
-                let output = opt_id(Args::new(req).get(3)).map(|location_id| {
-                    crate::item::Slot::new(
-                        opt_id(Args::new(req).get(2)).unwrap_or(actor),
-                        location_id,
-                        opt_id(Args::new(req).get(4)).unwrap_or(crate::model::FLAG_HANGAR),
-                    )
+                // Where the output goes. The pilot's hangar here, or a
+                // division of their corporation's office here that they may
+                // put into; the owner argument is not read, the place decides
+                // who owns the output. With nothing to refine the place is
+                // not looked at, so `plan` answers `MrNothingToRefine`.
+                let office = opt_id(Args::new(req).get(3))
+                    .filter(|&l| l != 0 && l != station && !inputs.is_empty());
+                let division = match office {
+                    Some(office_id) => Some(crate::service::corp_office::output_division(
+                        reg,
+                        actor,
+                        station,
+                        office_id,
+                        opt_id(Args::new(req).get(4)).unwrap_or(0),
+                    )?),
+                    None => None,
+                };
+                let output = division.unwrap_or_else(|| {
+                    crate::item::Slot::new(actor, station, crate::model::FLAG_HANGAR)
                 });
 
                 let planned = {
@@ -508,7 +521,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                         &facility,
                         &pilot,
                         active_ship,
-                        output,
+                        Some(output),
                         balance,
                     )
                 };
@@ -571,6 +584,15 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                             // the client's own cue to re-select, which is
                             // what we want them to do.
                             return Err(reprocess_error("MrNothingToRefine"));
+                        }
+                        if let Some(to) = division {
+                            crate::service::corp_office::invalidate_readers(
+                                reg,
+                                to.owner_id,
+                                Some(to.flag_id),
+                                actor,
+                                vec![to.location_id],
+                            );
                         }
                         // **And the tax is charged.** It was quoted and not
                         // charged for two rounds, for want of a public debit;
