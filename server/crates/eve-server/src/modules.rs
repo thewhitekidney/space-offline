@@ -3698,11 +3698,20 @@ pub fn stop_ship(w: &mut Registry, ship_id: i64, now: i64) {
         .filter(|r| r.ship_id == ship_id)
         .map(|r| r.module_id)
         .collect();
+    let stopped = !running.is_empty();
     for module_id in running {
         if let Some(r) = w.modules_mut().end(module_id, now) {
             let stop = stop_pushes(w, &r, now);
             send(w, Via::Answer, stop);
         }
+    }
+    // The hull left behind must not keep what its modules gave it: a combat
+    // record holds the profile it was given until it is given another.
+    if stopped
+        && let Some(profile) = crate::dogma::profile(w, ship_id)
+        && let Some(record) = w.combat_mut().ship_mut(ship_id)
+    {
+        record.set_profile(profile, now);
     }
 }
 

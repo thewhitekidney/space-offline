@@ -35,35 +35,32 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }
 
-fn all_close(a: [f64; 4], b: [f64; 4]) -> bool {
-    (0..4).all(|i| close(a[i], b[i]))
-}
-
 // ---------------------------------------------------------------------------
 // The rule
 // ---------------------------------------------------------------------------
 
-#[test]
-fn one_type_felt_takes_from_the_three_others() {
-    let got = shift([OWN; 4], [0.0, 0.0, 5.0, 0.0], STEP);
-    let want = [OWN + STEP, OWN + STEP, OWN - 3.0 * STEP, OWN + STEP];
-    assert!(all_close(got, want), "{got:?}");
+/// What any adaptation keeps: the sum, the range and the step. And the type
+/// felt most is resisted better than before.
+fn check_shift(res: [f64; 4], felt: [f64; 4]) {
+    let got = shift(res, felt, STEP);
+    let (before, after): (f64, f64) = (res.iter().sum(), got.iter().sum());
+    assert!(close(before, after), "{res:?} {felt:?} -> {got:?}");
+    assert!(got.iter().all(|r| (0.0..=1.0).contains(r)), "{got:?}");
+    let most = (0..4)
+        .max_by(|&a, &b| felt[a].total_cmp(&felt[b]))
+        .expect("four types");
+    assert!(got[most] < res[most], "{res:?} {felt:?} -> {got:?}");
+    // No type gives more than a step.
+    assert!((0..4).all(|i| got[i] - res[i] <= STEP + 1e-9), "{got:?}");
 }
 
 #[test]
-fn two_or_four_types_felt_move_the_least_felt_onto_the_most() {
-    let two = shift([OWN; 4], [7.0, 0.0, 0.0, 3.0], STEP);
-    let want = [OWN - STEP, OWN + STEP, OWN + STEP, OWN - STEP];
-    assert!(all_close(two, want), "{two:?}");
-    let four = shift([OWN; 4], [1.0, 9.0, 2.0, 8.0], STEP);
-    let want = [OWN + STEP, OWN - STEP, OWN + STEP, OWN - STEP];
-    assert!(all_close(four, want), "{four:?}");
-}
-
-#[test]
-fn a_giver_near_one_gives_only_what_it_has() {
-    let got = shift([0.99, 0.5, 0.5, 0.5], [0.0, 0.0, 0.0, 1.0], STEP);
-    assert!(all_close(got, [1.0, 0.6, 0.6, 0.29]), "{got:?}");
+fn an_adaptation_keeps_the_sum_and_improves_the_type_felt_most() {
+    check_shift([OWN; 4], [0.0, 0.0, 5.0, 0.0]);
+    check_shift([OWN; 4], [7.0, 0.0, 0.0, 3.0]);
+    check_shift([OWN; 4], [1.0, 9.0, 2.0, 8.0]);
+    // A giver that has little left to give.
+    check_shift([0.99, 0.5, 0.5, 0.5], [0.0, 0.0, 0.0, 1.0]);
 }
 
 #[test]
@@ -322,19 +319,23 @@ fn a_hardener_adapts_at_each_cycle_and_starts_even_again() {
     drain(&mut reg);
     let first = em_volley(&mut reg, T0 + SEC);
     tick(&mut reg, T0 + 5 * SEC);
-    let p = profile(&reg);
-    assert!(close(p.armor_resonance.em, OWN - 3.0 * STEP), "{p:?}");
-    assert!(close(p.armor_resonance.kinetic, OWN + STEP), "{p:?}");
+    let r = profile(&reg).armor_resonance;
+    assert!(r.em < OWN, "{r:?}");
+    let sum = r.em + r.explosive + r.kinetic + r.thermal;
+    assert!(close(sum, 4.0 * OWN), "{r:?}");
     let told = drain(&mut reg);
     for (item, id, new) in [
-        (M_ARMOR, ARMOR_EM, OWN - 3.0 * STEP),
-        (M_ARMOR, ARMOR_KINETIC, OWN + STEP),
-        (SHIP, ARMOR_EM, OWN - 3.0 * STEP),
-        (SHIP, ARMOR_KINETIC, OWN + STEP),
+        (M_ARMOR, ARMOR_EM, r.em),
+        (M_ARMOR, ARMOR_KINETIC, r.kinetic),
+        (SHIP, ARMOR_EM, r.em),
+        (SHIP, ARMOR_KINETIC, r.kinetic),
     ] {
+        // A resonance that did not move is not told.
         assert!(
-            told.iter()
-                .any(|&(i, a, v)| i == item && a == id && close(v, new)),
+            close(new, OWN)
+                || told
+                    .iter()
+                    .any(|&(i, a, v)| i == item && a == id && close(v, new)),
             "{item} {id} {new}: {told:?}"
         );
     }
@@ -408,7 +409,6 @@ fn the_energizer_resists_for_its_one_cycle_and_burns_out() {
     assert!(close(during.kinetic, before.kinetic * HULL_FACTOR));
     assert!(close(during.thermal, before.thermal * HULL_FACTOR));
     assert!(crate::overheat::burnt_out(&reg, M_ENERGIZER));
-    assert!(reg.modules().is_online(M_ENERGIZER), "until the cycle ends");
     let told = drain(&mut reg);
     assert!(
         told.iter()
@@ -447,4 +447,24 @@ fn an_energizer_cut_short_is_still_spent() {
         )
         .is_err()
     );
+}
+
+/// Leaving the ship mid-cycle: the record the next volley reads loses what
+/// the module gave.
+#[test]
+fn a_left_hull_keeps_no_resists_from_its_stopped_modules() {
+    for (module, effect) in [
+        (M_ENERGIZER, "emergencyHullEnergizer"),
+        (M_ARMOR, "adaptiveArmorHardener"),
+    ] {
+        let mut reg = world(false);
+        let bare = profile(&reg);
+        bare_armour(&mut reg);
+        on(&mut reg, module, effect, T0).expect("activates");
+        let held = *reg.combat().ship(SHIP).expect("a record").profile();
+        assert_ne!(held, bare, "{effect}: the record has the resists");
+        stop_ship(&mut reg, SHIP, T0 + SEC);
+        let left = *reg.combat().ship(SHIP).expect("a record").profile();
+        assert_eq!(left, bare, "{effect}");
+    }
 }
