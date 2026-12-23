@@ -42,7 +42,8 @@ pub const EVERY: Duration = Duration::from_millis(200);
 /// Why a script was stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Interrupt {
-    /// Pilots who are locking or shooting this ship, or uncloaked beside it.
+    /// Pilots who are locking or shooting this ship, or uncloaked beside it,
+    /// or shooting a mate on its grid.
     Attacked(Vec<Foe>),
     /// The bot was told to stop, or its run is over.
     Stop,
@@ -113,7 +114,7 @@ impl Guard {
                 }
                 None => {}
             },
-            _ => {}
+            _ => threat::note_fleet(&mut self.judge.mates, event, args),
         }
     }
 
@@ -305,6 +306,41 @@ mod tests {
         let later = now + react::HI;
         assert_eq!(hit(Some((7, 0.5)), false, later), (None, foe));
         assert_eq!(hit(Some((7, 0.5)), false, now), (None, None));
+    }
+
+    #[test]
+    fn shots_at_a_fleet_member_on_the_grid_stop_a_script_too() {
+        const BOB: i64 = 90_000_003;
+        const HIS: i64 = OTHER + 1;
+        let world = grid(&[
+            (SHIP, Some(ME), STARTER, 0.0),
+            (OTHER, Some(ALICE), STARTER, 5_000.0),
+            (HIS, Some(BOB), STARTER, 6_000.0),
+        ]);
+        let (s, now) = (session(false), Instant::now());
+        let shots = [
+            PyValue::Int(OTHER),
+            PyValue::Int(5),
+            PyValue::Int(6),
+            PyValue::Int(HIS),
+            PyValue::None,
+            crate::bstr("effects.Laser"),
+            PyValue::Int(1),
+            PyValue::Int(1),
+        ];
+        let mut w = Watch::default().guard(Some(Guard::new(judge(STARTER), None, 7)));
+        w.on_push("OnSpecialFX", &shots, &s, now);
+        assert_eq!(w.check(&world, &s, now), None, "a stranger's fight");
+        // He joins the fleet while the script runs.
+        let member = PyValue::Dict(vec![(PyValue::Int(BOB), crate::bstr("charID"))]);
+        w.on_push("OnFleetJoin", &[member], &s, now);
+        assert_eq!(
+            w.check(&world, &s, now),
+            Some(Interrupt::Attacked(vec![Foe {
+                char_id: ALICE,
+                cause: Cause::Mate,
+            }]))
+        );
     }
 
     #[test]

@@ -516,7 +516,7 @@ pub fn engage(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
 // ---------------------------------------------------------------------------
 
 /// An attribute of a `KeyVal` (or a dict) as an integer.
-fn attr_int(v: &PyValue, key: &str) -> Option<i64> {
+pub(crate) fn attr_int(v: &PyValue, key: &str) -> Option<i64> {
     match attr(v, key)? {
         PyValue::Int(n) => Some(*n),
         _ => None,

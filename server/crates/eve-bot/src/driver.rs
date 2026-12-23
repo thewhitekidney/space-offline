@@ -1369,6 +1369,9 @@ struct Tracking {
     /// THREAT: other pilots' offensive guns: `shooter ship -> (target, when
     /// last heard)`, from `OnSpecialFX` (NPCs are in `aggressors`).
     player_fire: BTreeMap<i64, (i64, Instant)>,
+    /// THREAT: the fleet and its members, read once from its composition and
+    /// kept by its pushes ([`crate::threat::note_fleet`]).
+    fleet_mates: Option<(i64, BTreeSet<i64>)>,
     /// CLOAK-2: `effects.Uncloak` heard for a ship, and when
     /// ([`crate::threat::decloak_cause`]).
     decloaked: BTreeMap<i64, Instant>,
@@ -4136,8 +4139,14 @@ impl Bot {
         if !policy.threat
             || !(crate::threat::runs(policy.role) || wing)
             || (policy.dev.is_some() && !wing)
-            || !matches!(self.obs.place, Place::InSpace { bound: true, .. })
         {
+            return Ok(());
+        }
+        // Docked too: a trip that begins at the station takes the list along.
+        if !wing {
+            self.read_fleet_mates(conn)?;
+        }
+        if !matches!(self.obs.place, Place::InSpace { bound: true, .. }) {
             return Ok(());
         }
         let (Some(me), Some(ship)) = (conn.session().char_id(), conn.session().ship_id()) else {
@@ -4206,12 +4215,37 @@ impl Bot {
         Ok(())
     }
 
+    /// **Who else is in the fleet**, once per fleet, as the client's fleet
+    /// window shows it: a newcomer hears of nobody's join but the later ones.
+    /// A refusal leaves the list to the pushes.
+    fn read_fleet_mates(&mut self, conn: &mut Conn) -> Result<()> {
+        let fleet = self.obs.fleet.map(|f| f.fleet_id);
+        if self.track.fleet_mates.as_ref().map(|m| m.0) == fleet {
+            return Ok(());
+        }
+        self.track.fleet_mates = None;
+        let Some(fleet) = fleet else { return Ok(()) };
+        let rows = match conn.fleet_composition() {
+            Ok(rows) => rows,
+            Err(Error::Refused(_) | Error::NotSent(_)) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        self.track.fleet_mates = Some((fleet, rows.iter().map(|r| r.char_id).collect()));
+        Ok(())
+    }
+
     /// Whom this bot calls a foe now ([`crate::threat::Judge`]).
     fn judge(&self, me: i64, conn: &Conn) -> crate::threat::Judge {
         crate::threat::Judge {
             me,
             corp: conn.session().get_i64("corpid"),
             boss: self.obs.fleet.as_ref().and_then(|f| f.boss),
+            mates: self
+                .track
+                .fleet_mates
+                .as_ref()
+                .map(|(_, m)| m.clone())
+                .unwrap_or_default(),
             bots: self
                 .config
                 .marker
@@ -4720,6 +4754,9 @@ impl Bot {
             }
             // SOC-C7: the fleet this bot commands, and a primary called.
             "OnFleetJoin" | "OnFleetLeave" | "OnFleetDisbanded" | "OnFleetBroadcast" => {
+                if let Some((_, mates)) = &mut self.track.fleet_mates {
+                    crate::threat::note_fleet(mates, event, args);
+                }
                 self.memory.fleet.on_push(event, args);
                 if let Some(p) = crate::fleet::primary_call(event, args, self.obs.fleet) {
                     self.obs.primary = Some(p);
