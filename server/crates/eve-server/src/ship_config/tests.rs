@@ -8,6 +8,8 @@ use crate::item::find_in;
 use crate::service::Request;
 use crate::space_state::{Motion, Presence};
 
+mod in_space;
+
 const ALICE: i64 = 90_660_001;
 const BOB: i64 = 90_660_002;
 const CAROL: i64 = 90_660_003;

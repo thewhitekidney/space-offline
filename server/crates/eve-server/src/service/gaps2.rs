@@ -295,6 +295,25 @@ pub(crate) fn ship(reg: &mut Registry, req: &Request<'_>) -> Answer {
             crate::jettison::scoop_to_fleet_hangar(reg, req.actor, id)?;
             Ok(PyValue::None)
         })()),
+        // `ScoopToSMA(objectID)`: an abandoned hull into the maintenance bay
+        // (`menusvc.RealScoopSMA`), the answer dropped.
+        "ScoopToSMA" => Some((|| {
+            let Some(id) = Args::new(req).int(0) else {
+                return Err(Args::new(req).bad("(objectID)"));
+            };
+            crate::ship_config::space::scoop(reg, req.actor, id)?;
+            Ok(PyValue::None)
+        })()),
+        // `LaunchFromContainer(locationID, itemID)`: a hull out of that bay
+        // (`invItemFunctions.LaunchSMAContents`), the answer dropped.
+        "LaunchFromContainer" => Some((|| {
+            let (Some(location), Some(item)) = (Args::new(req).int(0), Args::new(req).int(1))
+            else {
+                return Err(Args::new(req).bad("(locationID, itemID)"));
+            };
+            crate::ship_config::space::launch(reg, req.actor, location, item)?;
+            Ok(PyValue::None)
+        })()),
         _ => None,
     }
 }

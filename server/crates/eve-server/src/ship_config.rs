@@ -50,6 +50,8 @@ use crate::model::{CATEGORY_SHIP, Character, FLAG_HANGAR};
 use crate::service::{Registry, ServiceError};
 use eve_marshal::PyValue;
 
+pub mod space;
+
 /// The delta kind this module owns (`delta_kinds::KINDS`): `ship_id ->
 /// fleetHangarFleet fleetHangarCorp smbFleet smbCorp`, each `1` or `0`; only
 /// a ship that differs from [`ShipConfig::DEFAULT`] has a row.

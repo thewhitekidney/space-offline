@@ -70,9 +70,9 @@
 //! wreck: no rights, a suspect where there are suspects. There are no
 //! passwords: nothing sets one, so none is asked for.
 //!
-//! The kinds of scoop that need things this server does not have --
-//! `ScoopToFleetHangar`, `ScoopToInfrastructureHold`, `ScoopToMobileDepotHold`,
-//! `ScoopToSMA`, `LaunchFromContainer` -- are not here.
+//! `ScoopToInfrastructureHold`, which needs things this server does not have,
+//! is not here. `ScoopToSMA` and `LaunchFromContainer`, which move assembled
+//! hulls, are [`crate::ship_config::space`]'s.
 
 use crate::combat::{self, LOOT_RANGE, LOOT_RANGE_SLACK, WRECK_LIFETIME, Wreck};
 use crate::damage::BlueTime;
