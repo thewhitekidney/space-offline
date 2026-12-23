@@ -1222,6 +1222,13 @@ fn deliver_to_corp_member(reg: &mut Registry, req: &Request<'_>) -> Result<PyVal
     let (Some(member), Some(station)) = (a.int(0), a.int(1)) else {
         return Err(a.bad("(memberID, stationID, itemIDs, qty, ownerID, flagID)"));
     };
+    // The place is a station or a structure: a hangar flag elsewhere is not
+    // a hangar.
+    if !crate::hypernet::is_station(station) && !crate::structure_dock::is_structure(reg, station) {
+        return Err(custom_notify(
+            "Items are delivered from a station or a structure.",
+        ));
+    }
     if standing(reg, member).is_none_or(|(c, _)| c != corp) {
         return Err(access_denied(
             "You can only deliver to a member of your corporation.",

@@ -1634,3 +1634,84 @@ fn a_corporation_item_is_delivered_only_under_the_take_role() {
     assert_eq!(units_at(&reg, ALICE, STATION, hangar), 5);
     assert_eq!(census(&reg, type_id), before);
 }
+
+#[test]
+fn a_delivery_from_a_place_that_is_no_hangar_moves_nothing_and_the_trade_goes_on() {
+    let (mut reg, _corp) = world();
+    for (i, who) in [ALICE, BOB].into_iter().enumerate() {
+        reg.session_opened(crate::session_table::SessionEntry {
+            client_id: i as i64 + 1,
+            session_id: i as i64 + 1,
+            user_id: who,
+            character_id: Some(who),
+        });
+    }
+    let stack = ore(&mut reg, ALICE, 10);
+    let call = |reg: &mut Registry, who: i64, service: &str, method: &str, args: &[PyValue]| {
+        reg.dispatch(&Request {
+            service,
+            method,
+            args,
+            kwargs: &[],
+            actor: Some(who),
+            bind_params: None,
+        })
+        .expect("the trade call")
+    };
+    call(
+        &mut reg,
+        ALICE,
+        "trademgr",
+        "InitiateTrade",
+        &[PyValue::Int(BOB)],
+    );
+    let container = reg.trades.of(ALICE).expect("open").container_id;
+    let session = crate::trade::BOUND;
+    call(&mut reg, ALICE, session, "Add", &[PyValue::Int(stack)]);
+    let args = [
+        PyValue::Int(CAROL),
+        PyValue::Int(container),
+        PyValue::List(vec![PyValue::Int(stack)]),
+        PyValue::None,
+        PyValue::Int(ALICE),
+        PyValue::Int(crate::model::FLAG_HANGAR),
+    ];
+    let e = reg
+        .dispatch(&Request {
+            service: "invbroker",
+            method: "DeliverToCorpMember",
+            args: &args,
+            kwargs: &[],
+            actor: Some(ALICE),
+            bind_params: None,
+        })
+        .unwrap_err();
+    assert!(refused(&e, "CustomNotify"), "{e:?}");
+    let item = reg.item(stack).expect("still staged");
+    assert_eq!((item.owner_id, item.location_id), (ALICE, container));
+    let offer = crate::pyutil::keyval(vec![
+        ("tradeContainerID", PyValue::Int(container)),
+        (
+            "money",
+            PyValue::List(vec![PyValue::Real(0.0), PyValue::Real(0.0)]),
+        ),
+        (
+            "tradeItems",
+            PyValue::List(vec![crate::pyutil::keyval(vec![(
+                "itemID",
+                PyValue::Int(stack),
+            )])]),
+        ),
+    ]);
+    for who in [ALICE, BOB] {
+        call(
+            &mut reg,
+            who,
+            session,
+            "MakeOffer",
+            std::slice::from_ref(&offer),
+        );
+    }
+    assert!(reg.trades.of(ALICE).is_none(), "the trade completed");
+    assert_eq!(reg.item(stack).expect("swapped").owner_id, BOB);
+}
