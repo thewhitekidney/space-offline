@@ -1627,6 +1627,32 @@ def eoci_main(EOCI_NAME):
         found = slims_where(park, lambda s: getattr_safe(s, KEY_INFO) is not None)
         return found[0] if found else (None, None)
 
+    def through_gate(park):
+        """`(None, why)` where the complex has no gate, else whether the ship
+        went through it (`keeper.ActivateAccelerationGate`, as
+        `fci_fw_scoreboard`)."""
+        found, _w = wait_for(lambda: bool(slims_where(
+            park, lambda s: getattr_safe(s, 'gateActivationRange') is not None)),
+            timeout_ms=8000, step_ms=1000)
+        if not found:
+            return None, 'no gate'
+        gate, slim = slims_where(
+            park, lambda s: getattr_safe(s, 'gateActivationRange') is not None)[0]
+        ok, detail = approach(
+            park, gate, float(getattr_safe(slim, 'gateActivationRange') or 2500.0) * 0.8)
+        if not ok:
+            return False, detail
+        ok, v = rcall('keeper', 'ActivateAccelerationGate', gate)
+        if not ok:
+            return False, text(v)[:300]
+        ego = park.GetBall(park.ego)
+        went, waited = wait_for(lambda: getattr_safe(ego, 'mode') == MODE_WARP, timeout_ms=30000)
+        if not went:
+            return False, 'no warp after %s ms' % text(waited)
+        over, waited = wait_for(lambda: getattr_safe(ego, 'mode') != MODE_WARP,
+                                timeout_ms=120000, step_ms=500)
+        return bool(over), 'gate %s, warp over after %s ms' % (text(gate), text(waited))
+
     def eoci_body():
         mark = log_mark()
         sess = builtin('session')
@@ -1701,6 +1727,13 @@ def eoci_main(EOCI_NAME):
         check('warped to the complex', ok, detail)
         if not ok:
             return
+        # A complex with an acceleration gate has its fight, and the place the
+        # server judges, behind it.
+        ok, detail = through_gate(park)
+        if ok is not None:
+            check('through the acceleration gate', ok, detail)
+            if not ok:
+                return
         score0 = score_of(p['system'])
         check('the occupation state answers with a _vpScore', score0 is not None, text(score0))
 

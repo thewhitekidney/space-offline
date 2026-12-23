@@ -1630,6 +1630,8 @@ def eoci_main(EOCI_NAME):
         found = slims_where(park, lambda s: getattr_safe(s, KEY_INFO) is not None)
         return found[0][0] if found else None
 
+    MIN_WARP_M = 150000.0
+
     def eoci_body():
         mark = log_mark()
         sess = builtin('session')
@@ -1787,8 +1789,12 @@ def eoci_main(EOCI_NAME):
             return
         gm_check('GM: a %d s capture cycle' % CYCLE_S, '/fwcapture %d' % CYCLE_S,
                  expect=['capture cycle is now %d s' % CYCLE_S])
-        ok, detail = warp_to(park, cp, min_range=2000.0)
-        check('warped to the capture point', ok, detail)
+        # A point nearer than the warp minimum is flown to.
+        if (dist_to(park, cp) or 0) > MIN_WARP_M:
+            ok, detail = warp_to(park, cp, min_range=2000.0)
+        else:
+            ok, detail = approach(park, cp, 5000.0, timeout_ms=400000)
+        check('the ship is at the capture point', ok, detail)
         rose, waited = wait_for(lambda: (score_of(park, item) or 0) > score0,
                                 timeout_ms=CYCLE_WAIT_MS, step_ms=1000)
         score1 = score_of(park, item)
