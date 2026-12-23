@@ -35,8 +35,9 @@
 //!      agent, the journal bookmark's "warp to";
 //!    - in a room of the pocket, quiet, not cleared, a gate on the grid:
 //!      through it ([`site_runner::through`]) to the next room;
-//!    - the same with no gate that takes the ship: a refusal, which sends
-//!      the bot home ([`Homing::Recovery`]).
+//!    - a gate that does not take the ship: quit, decline and fly home;
+//!    - the same with no gate: a refusal, which sends the bot home
+//!      ([`Homing::Recovery`]).
 //!
 //! **Kill or courier** (the `[A]` rule, [`ship_level`] and [`choose`]): a
 //! bot whose ship has guns and a hull in [`HULL_LEVELS`] runs **kill
@@ -1043,10 +1044,20 @@ pub fn field(c: &mut Conn, e: &Errand<'_>) -> Result<Report> {
     };
     if in_room {
         // Quiet and not cleared: the fight is behind the next gate.
-        if let Some(gate) = site_runner::gate_on_grid(c)
-            && site_runner::through(c, gate)?
-        {
-            r.steps.push(Step::Gated { agent: job.agent });
+        if let Some(gate) = site_runner::gate_on_grid(c) {
+            if site_runner::through(c, gate)? {
+                r.steps.push(Step::Gated { agent: job.agent });
+                return Ok(r);
+            }
+            // The fight is out of this ship's reach: give the mission up (a
+            // quit alone keeps the pocket; the decline drops it) and go home.
+            give_up(c, &job, &mut r)?;
+            let (station, system) = agent_location(c, job.agent)?;
+            let trip = fly(c, e, station, system)?;
+            r.steps.push(Step::Travelled {
+                station,
+                jumps: trip.jumps,
+            });
             return Ok(r);
         }
         return Err(Error::Refused(format!(
@@ -1057,6 +1068,24 @@ pub fn field(c: &mut Conn, e: &Errand<'_>) -> Result<Report> {
     warp_to_pocket(c, job.agent)?;
     r.steps.push(Step::Warped { agent: job.agent });
     Ok(r)
+}
+
+/// Quit the accepted mission of `job`, then decline the offer it leaves.
+fn give_up(c: &mut Conn, job: &Job, r: &mut Report) -> Result<()> {
+    let turn = c.talk_to_agent(job.agent)?;
+    c.agent_button(job.agent, &turn, BUTTON_QUIT)?;
+    r.steps.push(Step::Quit {
+        agent: job.agent,
+        mission: job.mission,
+    });
+    let turn = c.talk_to_agent(job.agent)?;
+    c.agent_button(job.agent, &turn, BUTTON_DECLINE)?;
+    r.steps.push(Step::Declined {
+        agent: job.agent,
+        mission: turn.content_id,
+        why: "a gate does not take this ship",
+    });
+    Ok(())
 }
 
 /// Whether `at` is on the grid of one of the rooms of the pocket at
@@ -1873,11 +1902,14 @@ mod harness {
     }
 
     fn start_with(dungeons: Option<dungeon_data::Table>) -> SocketAddr {
+        // The capsule, which every gate without a ship list refuses.
+        let capsule = "type\t670\t29\t6\t1\t1\t1000.0\t500.0\t1000000.0\t30.0\t0\t\t37=355.0;70=3.1;600=5.0\tCapsule\n";
         let mut config = Config::new("127.0.0.1:0".parse().expect("literal"));
         config.sandbox.characters = vec![Character {
             character_id: PILOT,
             name: NAME.to_owned(),
             ship_id: 100_000_001,
+            ship_type_id: 670,
             ..Character::default()
         }];
         let mut content = eve_server::content::Content::fixture();
@@ -1885,6 +1917,9 @@ mod harness {
         let mut npcs = npcs();
         if let Some(d) = dungeons {
             content.insert("dungeon_data", d);
+            let rows = format!("{}{capsule}", eve_server::typedata::FIXTURE);
+            let types = eve_server::typedata::Table::parse(&rows).expect("the rows parse");
+            content.insert("typedata", eve_server::typedata::Installed::build(types));
             let bounty = npc_data::Bounty {
                 bounty: 20_000.0,
                 ..npc_data::Bounty::default()
@@ -2054,6 +2089,43 @@ mod harness {
             [pocket[0], pocket[1] - ROOM_SPACING, pocket[2]],
             pocket
         ));
+    }
+
+    /// The server judges no gate against a capsule, so the pilot gets the
+    /// dungeon; the gate then refuses it, and the mission is given up.
+    #[test]
+    fn a_missioner_refused_at_a_gate_gives_the_mission_up() {
+        let mut c = login(start_with(Some(gated())));
+        let level = HULL_LEVELS[0].1;
+        let errand = |level| Errand {
+            agent: None,
+            level,
+            trips: None,
+        };
+        desk(&mut c, &errand(level)).expect("the desk takes the kill");
+        c.enter_space(home().1).expect("on the grid");
+        let warped = field(&mut c, &errand(level)).expect("warps to the pocket");
+        assert_eq!(warped.steps, vec![Step::Warped { agent: AGENT }]);
+        let r = field(&mut c, &errand(level)).expect("the gate refuses");
+        assert!(
+            matches!(
+                r.steps[..],
+                [
+                    Step::Quit { .. },
+                    Step::Declined { .. },
+                    Step::Travelled { .. }
+                ]
+            ),
+            "{:?}",
+            r.steps
+        );
+        assert!(journal(&mut c).expect("reads").iter().all(|j| !j.accepted));
+        // As the ship it flies (no kill): nothing to undock for.
+        let again = desk(&mut c, &errand(0));
+        assert!(
+            !matches!(&again, Ok(r) if r.steps.contains(&Step::Undocked)),
+            "{again:?}"
+        );
     }
 
     /// An empty entry room: the bot warps to it, takes its gate, fights in
