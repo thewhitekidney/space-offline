@@ -326,6 +326,46 @@ mod tests {
             .collect()
     }
 
+    /// A refused warp (somebody close by, a regroup on one grid) leaves the
+    /// protection; the warp that goes ahead ends it.
+    #[test]
+    fn a_warp_too_short_to_happen_keeps_the_protection() {
+        let mut reg = world();
+        let now = crate::pyutil::filetime_now();
+        grant(&mut reg, ALICE, ALICE_SHIP, now);
+        let from = reg.roster().get(ALICE).expect("in space").motion.position;
+        let warp = |reg: &mut Registry, x: f64| {
+            let req = crate::service::Request {
+                service: "beyonce",
+                method: "CmdWarpToStuff",
+                args: &[],
+                kwargs: &[],
+                bind_params: None,
+                actor: Some(ALICE),
+            };
+            let system = reg.roster().get(ALICE).expect("in space").solar_system_id;
+            reg.roster_mut()
+                .arrive(crate::space_state::Presence::arriving(
+                    ALICE + 1,
+                    ALICE_SHIP + 1,
+                    system,
+                    crate::space_state::Motion::arrived([from[0] + x, from[1], from[2]], [0.0; 3]),
+                ));
+            crate::service::space::warp_guarded(
+                reg,
+                &req,
+                crate::space_state::WARP_SUBJECT_CHAR.to_vec(),
+                Some(&PyValue::Int(ALICE + 1)),
+                0.0,
+                &[],
+            )
+        };
+        assert!(warp(&mut reg, 10_000.0).is_some(), "ten kilometres off");
+        assert!(ship_protected(&reg, ALICE_SHIP, now));
+        assert!(warp(&mut reg, 1.0e12).is_none(), "a real warp");
+        assert!(!ship_protected(&reg, ALICE_SHIP, now));
+    }
+
     #[test]
     fn a_restoring_grant_runs_sixty_seconds_under_its_own_name() {
         let mut reg = world();

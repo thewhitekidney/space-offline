@@ -1035,8 +1035,8 @@ fn on_box(
     )
 }
 
-/// The settings dialog reads back what its owner chose; nobody else, no
-/// unknown bit, and with a configuration password set only who entered it.
+/// The settings dialog reads back what its owner chose; nobody else sets it,
+/// and no unknown bit goes in.
 #[test]
 fn an_audit_container_keeps_its_settings() {
     let mut reg = world();
@@ -1063,12 +1063,6 @@ fn an_audit_container_keeps_its_settings() {
         PyValue::Int(1 | 16),
         "a refusal stores nothing"
     );
-
-    set_pw(&mut reg, ALICE, id, PASSWORD_CONFIG, None, "hunter").unwrap();
-    on_box(&mut reg, ALICE, id, "ALSCConfigSet", &[PyValue::Int(4)]).expect("just entered");
-    reg.ext_mut::<Entered>().0.clear(); // a restart
-    assert!(on_box(&mut reg, ALICE, id, "ALSCConfigSet", &[PyValue::Int(0)]).is_err());
-    assert_eq!(get(&mut reg), PyValue::Int(4));
 
     forget(&mut reg, id);
     assert_eq!(

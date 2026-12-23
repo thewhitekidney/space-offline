@@ -895,9 +895,6 @@ pub(crate) fn warp_guarded(
     if let Some(refusal) = crate::movement_guard::check(guards, reg, actor) {
         return Some(refusal);
     }
-    // UNDOCK-INVULN: a warp gives up the protection.
-    crate::invuln::break_for(reg, actor);
-    crate::cloak::break_jump(reg, actor);
     // **A ship warped to is carried to now first** (mine-range): the roster
     // holds a ship where it was at its last command, so a bot sent to a pilot
     // who has been flying since landed where that pilot *was* -- beside a belt
@@ -972,6 +969,11 @@ pub(crate) fn warp_guarded(
     if let Some(refusal) = too_short(here.motion.position, aim, standoff) {
         return Some(refusal);
     }
+    // UNDOCK-INVULN: a warp gives up the protection, and the cloak a gate
+    // jump left. Only a warp that happens: a refused one (a fleet warp or a
+    // regroup to somebody close by) must not uncover a pilot who stays.
+    crate::invuln::break_for(reg, actor);
+    crate::cloak::break_jump(reg, actor);
     // **A warp bubble on the line drags the ship out of warp at its edge**
     // (BUBBLES-SB, `crate::bubble::drag`): the landing point becomes the
     // entry point, with no standoff. Every pilot of a fleet warp is dragged
