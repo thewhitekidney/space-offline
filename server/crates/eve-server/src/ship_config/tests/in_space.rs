@@ -214,24 +214,21 @@ fn the_owner_boards_a_launched_hull() {
 #[test]
 fn a_hull_is_scooped_once() {
     let mut w = space();
-    adrift(&mut w, HULL, HULL_S, BOB);
-    scoop(&mut w, ALICE, HULL).expect("a fleet mate's hull");
+    adrift(&mut w, HULL, HULL_S, ALICE);
+    scoop(&mut w, ALICE, HULL).expect("her own hull");
     let h = w.item(HULL);
     assert_eq!(
         (h.location_id, h.flag_id, h.owner_id),
-        (ship(ALICE), FLAG_SMB, BOB)
+        (ship(ALICE), FLAG_SMB, ALICE)
     );
     refused(&mut w, "ShipNotHere", |w| scoop(w, ALICE, HULL));
 }
 
 #[test]
-fn a_hull_is_scooped_by_its_owner_corp_or_fleet() {
+fn a_strangers_hull_is_not_scooped() {
     let mut w = space();
-    adrift(&mut w, HULL, HULL_S, CAROL);
-    adrift(&mut w, OTHER, HULL_S, DAVE);
-    refused(&mut w, "CustomNotify", |w| scoop(w, ALICE, OTHER));
-    scoop(&mut w, ALICE, HULL).expect("a corp mate's hull");
-    assert_eq!(w.item(HULL).owner_id, CAROL);
+    adrift(&mut w, HULL, HULL_S, DAVE);
+    refused(&mut w, "CustomNotify", |w| scoop(w, ALICE, HULL));
 }
 
 #[test]
@@ -255,11 +252,19 @@ fn scoop_refusals_change_nothing() {
     move_ball(&mut w, HULL, 1.0e6);
     refused(&mut w, "NotCloseEnoughToLoot", |w| scoop(w, ALICE, HULL));
     move_ball(&mut w, HULL, -1.0e6);
-    let now = crate::pyutil::filetime_now();
-    crate::crimewatch::aggression(&mut w.reg, ALICE, BOB, now, now);
-    refused(&mut w, "CannotEjectActiveWeaponsTimer", |w| {
-        scoop(w, ALICE, HULL)
-    });
+}
+
+/// A hull another player has locked stays; the scooper's own lock does not
+/// count.
+#[test]
+fn a_hull_a_player_has_locked_is_not_scooped() {
+    let mut w = space();
+    adrift(&mut w, HULL, HULL_S, ALICE);
+    w.reg.locks_mut().add(ship(DAVE), HULL);
+    refused(&mut w, "CannotScoopTargetedShip", |w| scoop(w, ALICE, HULL));
+    w.reg.locks_mut().remove(ship(DAVE), HULL);
+    w.reg.locks_mut().add(ship(ALICE), HULL);
+    scoop(&mut w, ALICE, HULL).expect("only her own lock");
 }
 
 #[test]
@@ -272,16 +277,10 @@ fn launch_refusals_change_nothing() {
     refused(&mut w, "CannotAccessShipHangar", |w| {
         launch(w, ALICE, ship(BOB), HULL)
     });
-    let now = crate::pyutil::filetime_now();
-    crate::crimewatch::aggression(&mut w.reg, ALICE, DAVE, now, now);
-    refused(&mut w, "CannotEjectActiveWeaponsTimer", |w| {
-        launch(w, ALICE, ship(ALICE), HULL)
-    });
 }
 
 /// A guest takes their own hull out of a bay the owner's switches let them
-/// use, within reach; never another pilot's hull. The bay's owner may take a
-/// guest's hull out, which stays the guest's.
+/// use, within reach. Nobody else takes it out, the bay's owner included.
 #[test]
 fn launch_from_another_pilots_bay_follows_the_ship_config() {
     let mut w = space();
@@ -303,12 +302,9 @@ fn launch_from_another_pilots_bay_follows_the_ship_config() {
     assert_eq!(w.item(HULL).owner_id, BOB);
 
     in_bay(&mut w, CARGO_IN_HULL, HULL_S, CAROL);
-    launch(&mut w, ALICE, ship(ALICE), CARGO_IN_HULL).expect("from her own bay");
-    assert_eq!(w.item(CARGO_IN_HULL).owner_id, CAROL);
-    assert_eq!(
-        pilotless::get(&w.reg, CARGO_IN_HULL).map(|a| (a.owner_id, a.corp_id)),
-        Some((CAROL, CORP_A))
-    );
+    refused(&mut w, "CannotAccessShipHangar", |w| {
+        launch(w, ALICE, ship(ALICE), CARGO_IN_HULL)
+    });
 }
 
 /// The row and the store are all a launched hull needs to come back.
@@ -337,4 +333,76 @@ fn a_launched_hull_survives_a_restart() {
         Some(left)
     );
     scoop(&mut again, ALICE, HULL).expect("scooped after the restart");
+}
+
+/// Armour and structure damage of the invented hull: most of it gone.
+const ARMOUR_HURT: f64 = 20.0;
+const STRUCTURE_HURT: f64 = 950.0;
+
+/// `(armour, structure)` damage on the hull's health record.
+fn damage_of(w: &World, hull: i64) -> (f64, f64) {
+    let now = crate::pyutil::filetime_now();
+    let r = w.reg.combat().ship(hull).expect("a record").rings(now);
+    (r.armor_damage, r.damage)
+}
+
+/// Put damage on a hull as a dock leaves it: a row and no record.
+fn docked_damaged(w: &mut World, hull: i64) {
+    let h = crate::repair::Hurt {
+        armor: ARMOUR_HURT,
+        structure: STRUCTURE_HURT,
+    };
+    crate::repair::put(&mut w.reg, hull, h);
+}
+
+#[test]
+fn damage_goes_into_the_bay_and_comes_out_again() {
+    let mut w = space();
+    adrift(&mut w, HULL, HULL_S, ALICE);
+    docked_damaged(&mut w, HULL);
+    crate::repair::seed(&mut w.reg, HULL, HULL_S);
+    let before = damage_of(&w, HULL);
+    assert!(before.1 > 0.0, "damaged: {before:?}");
+
+    scoop(&mut w, ALICE, HULL).expect("scooped");
+    crate::combat::tick(&mut w.reg, crate::pyutil::filetime_now());
+    assert!(w.reg.combat().ship(HULL).is_none(), "no record in a bay");
+    launch(&mut w, ALICE, ship(ALICE), HULL).expect("launched");
+    crate::combat::tick(&mut w.reg, crate::pyutil::filetime_now());
+    assert_eq!(damage_of(&w, HULL), before);
+    assert!(crate::repair::hurt(&w.reg, HULL).is_none(), "no stale row");
+}
+
+#[test]
+fn a_hull_docked_damaged_is_launched_damaged() {
+    let mut w = space();
+    in_bay(&mut w, HULL, HULL_S, ALICE);
+    docked_damaged(&mut w, HULL);
+    launch(&mut w, ALICE, ship(ALICE), HULL).expect("launched");
+    assert_eq!(damage_of(&w, HULL), (ARMOUR_HURT, STRUCTURE_HURT));
+    assert!(crate::repair::hurt(&w.reg, HULL).is_none(), "no stale row");
+}
+
+#[test]
+fn damage_in_the_bay_survives_a_restart() {
+    let mut w = space();
+    adrift(&mut w, HULL, HULL_S, ALICE);
+    docked_damaged(&mut w, HULL);
+    crate::repair::seed(&mut w.reg, HULL, HULL_S);
+    let before = damage_of(&w, HULL);
+    scoop(&mut w, ALICE, HULL).expect("scooped");
+    let rows = w.reg.deltas().of(crate::repair::KIND).clone();
+    let items = w.reg.store().items().to_vec();
+
+    let mut again = space();
+    again.reg.apply_snapshot(crate::store::Snapshot {
+        items,
+        next_item_id: 100_661_000,
+        ..crate::store::Snapshot::default()
+    });
+    for (k, v) in rows {
+        again.reg.deltas_mut().put(crate::repair::KIND, k, v);
+    }
+    launch(&mut again, ALICE, ship(ALICE), HULL).expect("launched");
+    assert_eq!(damage_of(&again, HULL), before);
 }

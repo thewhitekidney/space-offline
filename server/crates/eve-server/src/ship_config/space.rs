@@ -16,12 +16,18 @@
 //! The raise sites are the server's **[A]** (the client has none), with these
 //! rules, each with its falsifier:
 //!
-//! - **[A]** another pilot's hull comes out only of the bay of the actor's own
-//!   ship (a live fleet mate launching a third pilot's ship);
+//! - **[A]** a hull comes out of a bay only for its own owner, on whichever
+//!   ship's bay that owner may use: the bay's pilot may not launch a guest's
+//!   ship, as they may not move it ([`super::plan`]) (a live carrier pilot
+//!   launching a guest's ship from the bay);
 //! - **[A]** a hull is scooped by its owner, or by a pilot of the owner's
 //!   player corporation or fleet, and by nobody else (a live scoop of a
 //!   stranger's empty hull);
 //! - **[A]** a weapons timer refuses both (a live launch under a timer).
+//!
+//! A hull another player's ship has locked is not scooped
+//! (`CannotScoopTargetedShip`). Armour, structure and module damage go into
+//! the bay and come out again as they do over a dock ([`crate::repair`]).
 //!
 //! Tethering is not checked: the server keeps no tether state.
 
@@ -117,13 +123,9 @@ pub fn launch(
         })
         .cloned()
         .ok_or_else(|| refuse("ShipNotHere"))?;
-    if hull.owner_id != me && location_id != c.ship_id {
+    if hull.owner_id != me {
         return Err(BayRefusal::NoAccess.to_error());
     }
-    let owner = reg
-        .character(hull.owner_id)
-        .ok_or_else(|| refuse("ShipNotHere"))?;
-    let (corp_id, alliance_id) = (owner.corporation_id, owner.alliance_id);
 
     // ---- the store ----
     let system = here.solar_system_id;
@@ -149,12 +151,15 @@ pub fn launch(
         ship_id: item_id,
         type_id: hull.type_id,
         owner_id: hull.owner_id,
-        corp_id,
-        alliance_id,
+        corp_id: c.corporation_id,
+        alliance_id: c.alliance_id,
         system,
         abandoned_at: now,
     };
     pilotless::abandon(reg, a, motion);
+
+    // Damage it went into the bay with, before the gauges are read.
+    crate::repair::seed(reg, item_id, hull.type_id);
 
     // ---- what the park is told ----
     let ball = pilotless::ball(reg, &a, &motion);
@@ -188,6 +193,19 @@ fn may_scoop(reg: &Registry, me: i64, a: &Abandoned) -> bool {
                 .is_some_and(|c| !crate::war::is_npc_corporation(c.corporation_id)))
 }
 
+/// Does a player's ship other than `own` have `ship` locked, or is it locking
+/// it?
+fn locked_by_a_player(reg: &Registry, ship: i64, own: i64) -> bool {
+    reg.locks().targeters_of(ship).into_iter().any(|s| {
+        s != own
+            && reg
+                .roster()
+                .by_ship(s)
+                .and_then(|p| reg.pilot(p.character_id))
+                .is_some_and(|p| p.char_id.is_some())
+    })
+}
+
 /// `ship.ScoopToSMA(objectID)`.
 pub fn scoop(reg: &mut Registry, actor: Option<i64>, object_id: i64) -> Result<(), ServiceError> {
     // ---- refusals, nothing changed ----
@@ -213,6 +231,9 @@ pub fn scoop(reg: &mut Registry, actor: Option<i64>, object_id: i64) -> Result<(
     }
     if !may_scoop(reg, me, &a) {
         return Err(notify("That is not yours to scoop."));
+    }
+    if locked_by_a_player(reg, object_id, c.ship_id) {
+        return Err(refuse("CannotScoopTargetedShip"));
     }
     if crate::item::hold_capacity_in(reg.content(), c.ship_type_id, FLAG_SMB) <= 0.0 {
         return Err(notify("Your ship has no ship maintenance bay."));
@@ -250,6 +271,10 @@ pub fn scoop(reg: &mut Registry, actor: Option<i64>, object_id: i64) -> Result<(
         to: Slot::new(hull.owner_id, c.ship_id, FLAG_SMB),
     }])
     .map_err(store_refused)?;
+
+    // The damage goes with it: the next combat tick forgets the record of a
+    // ship that is out of space.
+    crate::repair::stash(reg, object_id);
 
     // ---- the world: locks first, while the roster still finds the ball ----
     crate::targeting::left_space(

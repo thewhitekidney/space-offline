@@ -58,7 +58,7 @@ fn content() -> crate::content::Content {
             &format!(";908={SMB_M3};912={HANGAR_M3}"),
             "Invented Carrier"
         ),
-        hull(HULL_S, GROUP_HULL, HULL_M3, "", "Invented Hull"),
+        hull(HULL_S, GROUP_HULL, HULL_M3, ";265=100.0", "Invented Hull"),
         hull(CAPSULE_T, GROUP_CAPSULE, 1.0, "", "Invented Capsule"),
         hull(
             MINI,

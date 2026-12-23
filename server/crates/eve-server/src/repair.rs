@@ -116,9 +116,14 @@ pub fn prune(reg: &mut Registry) {
 /// damage, and forget the in-memory record. Called by `Registry::dock_change`
 /// before the roster forgets the pilot.
 pub fn on_dock(reg: &mut Registry, actor: i64) {
-    let Some(ship_id) = reg.character(actor).map(|c| c.ship_id) else {
-        return;
-    };
+    if let Some(ship_id) = reg.character(actor).map(|c| c.ship_id) {
+        stash(reg, ship_id);
+    }
+}
+
+/// [`on_dock`] for the hull `ship_id`, with or without a pilot: also what a
+/// scoop into a maintenance bay does ([`crate::ship_config::space`]).
+pub fn stash(reg: &mut Registry, ship_id: i64) {
     let now = crate::pyutil::filetime_now();
     if let Some(rec) = reg.combat_mut().take_ship(ship_id) {
         let r = rec.rings(now);
@@ -155,9 +160,14 @@ pub fn on_dock(reg: &mut Registry, actor: i64) {
 /// the stashed armour and structure; its modules' damage goes back to the
 /// heat slot. The rows go: the record is the truth while in space.
 pub fn on_undock(reg: &mut Registry, actor: i64) {
-    let Some((ship_id, type_id)) = reg.character(actor).map(|c| (c.ship_id, c.ship_type_id)) else {
-        return;
-    };
+    if let Some((ship_id, type_id)) = reg.character(actor).map(|c| (c.ship_id, c.ship_type_id)) {
+        seed(reg, ship_id, type_id);
+    }
+}
+
+/// [`on_undock`] for the hull `ship_id` of `type_id`: also what a launch from
+/// a maintenance bay does.
+pub fn seed(reg: &mut Registry, ship_id: i64, type_id: i64) {
     let now = crate::pyutil::filetime_now();
     if let Some(h) = hurt(reg, ship_id) {
         let profile = crate::dogma::profile(reg, ship_id).unwrap_or_else(|| {
