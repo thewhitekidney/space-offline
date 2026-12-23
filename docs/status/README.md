@@ -4,7 +4,7 @@
 
 Latest client wave: **11**, 135 of 136 passed (full).
 
-**16 of 223** client-proved features have passed on client build 3731714; the others on an older one, or before builds were recorded (each line below says which).
+**16 of 223** client-proved features have passed on client build 3857798; the others on an older one, or before builds were recorded (each line below says which).
 
 ![Overall: one mark per feature, proved, built, part built, missing, unknown](overall.svg)
 
@@ -277,8 +277,8 @@ Closed by default; each line says how much of the system is proved.
 
 <details><summary><b>Login and sessions</b>: 9 of 14 proved, 5 open</summary>
 
-- [x] Log in and reach space; every scenario depends on this: *client-proved* (build 3731714, 2026-11-23), fci_reads W10; ballpark_smoke W11
-- [x] Two clients at once, each seen in the station guest list: *client-proved* (build 3731714, 2026-11-23), lobby_guests W8
+- [x] Log in and reach space; every scenario depends on this: *client-proved* (build 3857798, 2026-12-23), fci_reads W10; ballpark_smoke W11
+- [x] Two clients at once, each seen in the station guest list: *client-proved* (build 3857798, 2026-12-23), lobby_guests W8
 - [x] Log off in space and come back where you were: *client-proved* (build 3670638, 2026-11-07), fci_logoff_space W10
 - [x] The client sends nothing to CCP on the current build: *client-proved*, census of build 3662168
 - [x] Dev world for testing: *client-proved* (build 3670638, 2026-11-07), fci_dev_mode W10
@@ -296,19 +296,19 @@ Closed by default; each line says how much of the system is proved.
 
 <details><summary><b>Space and movement</b>: 14 of 16 proved, 2 open</summary>
 
-- [x] Undock, throttle, warp: *client-proved* (build 3731714, 2026-11-23), undock_distance W8, throttle_and_warp W8. A follow or orbit from a shut throttle (0, however set) now opens it to full, as align and warp do; our choice [A], built-unproved: service::space a_follow_from_a_shut_throttle_opens_it, no scenario yet (#205)
+- [x] Undock, throttle, warp: *client-proved* (build 3857798, 2026-12-23), undock_distance W8, throttle_and_warp W8. A follow or orbit from a shut throttle (0, however set) now opens it to full, as align and warp do; our choice [A], built-unproved: service::space a_follow_from_a_shut_throttle_opens_it, no scenario yet (#205)
 - [x] The sun and warping to it: *client-proved* (build 3670638, 2026-11-07), fci_sun W10
-- [x] Shield, armour and hull on the HUD: *client-proved* (build 3731714, 2026-11-23), hud_health W8
+- [x] Shield, armour and hull on the HUD: *client-proved* (build 3857798, 2026-12-23), hud_health W8
 - [x] The list of objects near you: *client-proved* (build 3670638, 2026-11-07), park_census W8
 - [x] Warp state as the client writes it: *client-proved* (build 3670638, 2026-11-07), warp_blob W8
-- [x] Refuse a dock from out of range: *client-proved* (build 3731714, 2026-11-23), fci_dock_range W10
+- [x] Refuse a dock from out of range: *client-proved* (build 3857798, 2026-12-23), fci_dock_range W10
 - [x] Refuse a wormhole entry from out of range: *client-proved* (build 3670638, 2026-11-07), fci_wh_range W10
 - [x] The cloak you get arriving through a gate: *client-proved* (build 3670638, 2026-11-07), fci_gate_cloak W10
 - [x] Ship mass and agility follow propulsion modules: *client-proved* (build 3670638, 2026-11-07), fci_mjd W10
 - [x] A landing keeps a viewer's orbit, follow or lock: *client-proved* (build 3670638, 2026-11-07), fci_landing_orbit (regress-w28a, two clients): A's orbit and lock on B, then a follow, survive B's landing on A's grid; the ball is never removed
 - [x] Destiny coalescing (grouping movement updates): *client-proved* (build 3662168, 2026-11-03), fci_pa10_coalesce@on W8. On by default since wave 14 (destiny-batch); --no-coalesce-destiny turns it off
 - [x] Stargate jumps: *client-proved* (build 3670638, 2026-11-07), fci_gate_jump 11-03
-- [x] Autopilot: *client-proved* (build 3731714, 2026-11-23), fci_autopilot 11-03
+- [x] Autopilot: *client-proved* (build 3857798, 2026-12-23), fci_autopilot 11-03
 - [ ] Time dilation: *missing*, advised against at this scale. Not planned
 - [x] NPC warp-in effects: *client-proved* (build 3670638, 2026-11-07), fci_npc_warpin 11-03 (regress-w21b); npc::spawn_warping_in; commit 728a25c
 - [ ] Piloted ships bump each other: massive balls and the client's own collision response on the server (NPCs, drones, fighters, pilotless hulls, stations, gates, rocks and wrecks not yet): *built-unproved*, collision.rs unit tests (time of impact, elastic and static response, overlap push, damping, broad phase and gate against brute force, one and four threads); space_state tests (read-alone path, aligning gate, ghost and cloaked samples, followers at range 0, STOP vy damping before the step, applied commanded velocity); fci_bump_pair (agreement at rest against the server's /where, an undock leg) written, not run. Carbon Potential diffed against the compiled client; [A] 2 km cell, whole-span catch-up of a colliding system (3,600 ticks at most), 10 s rest-hull cache keyed by pilot and entry, NPC warp-in landing told not massive, bumped aligning warp arrival predicted unbumped; undock_distance prints useIterativeCollision
@@ -319,9 +319,9 @@ Closed by default; each line says how much of the system is proved.
 
 - [x] Turrets hit and miss by the client's formula: *client-proved* (build 3670638, 2026-11-07), fci_doc_0 W10
 - [x] A gun stops when its target is gone: *client-proved* (build 3670638, 2026-11-07), fci_engine_fix W10
-- [x] Ammo counts on the HUD: *client-proved* (build 3731714, 2026-11-23), fci_ammo_count W10
+- [x] Ammo counts on the HUD: *client-proved* (build 3857798, 2026-12-23), fci_ammo_count W10
 - [x] Combat log names the weapon and damage: *client-proved* (build 3670638, 2026-11-07), fci_doc_3 W10
-- [x] Capacitor: *client-proved* (build 3731714, 2026-11-23), capacitor W8
+- [x] Capacitor: *client-proved* (build 3857798, 2026-12-23), capacitor W8
 - [x] Overheating, burnt modules, nanite repair, weapon banks: *client-proved* (build 3670638, 2026-11-07), fci_k_overheat W10
 - [x] Command bursts: *client-proved* (build 3670638, 2026-11-07), fci_bursts W10
 - [x] Fighters: *client-proved* (build 3670638, 2026-11-07), fci_fighters W10
@@ -375,7 +375,7 @@ Closed by default; each line says how much of the system is proved.
 - [x] Skill gates on boarding, fitting and onlining: *client-proved* (build 3670638, 2026-11-07), fci_skillgate W10
 - [x] Eject and board; an abandoned ship stays in space: *client-proved* (build 3662168, 2026-11-02), fci_board_eject W10
 - [x] Rename a ship, notes, jettison: *client-proved* (build 3670638, 2026-11-07), fci_gaps2 W10
-- [x] Multi-fit window: fit N ships from the hangar or a container: *client-proved* (build 3731714, 2026-11-23), fci_fitfix 11-02
+- [x] Multi-fit window: fit N ships from the hangar or a container: *client-proved* (build 3857798, 2026-12-23), fci_fitfix 11-02
 - [x] The server refuses a module the hull cannot fit: *client-proved* (build 3670638, 2026-11-07), fci_fit_refuse 2026-11-04 (43 checks: a second Damage Control refused with CantFitTooManyByGroup and left in the hangar; a power-hungry module fits offline and its online is refused with NotEnoughPower); unit tests
 - [ ] A module stack sitting in a slot is not fitted, so it cannot go online: *built-unproved*, modules.rs fitted() requires a singleton; modules::fit_new creates and assembles in place; tests modules/online_slot_tests.rs a_module_stack_in_a_slot_is_not_fitted_to_set_online_either and the fit_new test
 - [ ] Overload and repair refuse a module stack or a loaded charge in a slot: *built-unproved*, overheat.rs fitted() refuses !singleton and is_loaded_charge; test overheat/tests.rs an_unassembled_stack_or_a_loaded_charge_is_not_a_fitted_module; one check since #178: overheat calls modules::fitted, which also refuses a loaded charge, and burn-out skips charges (tests a_singleton_charge_in_a_slot_is_not_fitted_to_set_online, a_singleton_charge_is_never_a_burn_out_candidate)
@@ -383,7 +383,7 @@ Closed by default; each line says how much of the system is proved.
 - [x] Mutated drones fly their roll: *client-proved*, drones::kind_of (roll at launch, ball from kind.hull, resonances from the roll), drone_skills::stats with fitted mutated modules, mining drone_cycle_item; fci_mutated_drone green 48/48 on 11-15
 - [ ] Applying a mutaplasmid in the crafting window: *built-unproved*, dynamic_item.rs create (service/dynamic_item.rs arm); scenario fci_mutaplasmid green 36/36 on 11-10; the 11-15 rerun is red, 3 of 36 checks (a second craft from the same source stack, the rolled attributes of craft 2, a mutated item as the mutaplasmid); a known push-order race, diagnosed, fix pending
 - [ ] Mutated item Show Info and inventory tooltip: *built-unproved*, fci_dynamic_info green 22/22 on 11-15: Show Info, GetDynamicItemInfo and the rolled attributes; the inventory tooltip is not in the scenario; GetDynamicItemInfo carries characterID (creator, None when 0) for the Show Info header (ci-1110)
-- [x] Fitted mutated module stats agree with the fitting window: *client-proved* (build 3731714, 2026-11-23), dogma::Overrides, dynamic_item::fitted, fci_mutaplasmid_fit green 26/26 11-15; the readers that skipped the roll read it first: overheat::module_hp_of, modules::rolled (reload time, repeat limit, no-sheet cycle, capacitor need and online cpu/power), tackle::Live::module_attr, ewar::turret_base, dbuff::attribute_changes_rolled (system_effect, buff pushes, booster pushes: boosters::after_change (unit-tested)), latent [I] arms in mining (Take::of_module, reach) and salvage (module_value, tractor_seconds): no mutated laser or salvager exists today; required skills stay the static type's; repair quotes divide by the item's own hit points; module_attr, spool_pair and chargeRate no-sheet fallbacks read it too
+- [x] Fitted mutated module stats agree with the fitting window: *client-proved* (build 3857798, 2026-12-23), dogma::Overrides, dynamic_item::fitted, fci_mutaplasmid_fit green 26/26 11-15; the readers that skipped the roll read it first: overheat::module_hp_of, modules::rolled (reload time, repeat limit, no-sheet cycle, capacitor need and online cpu/power), tackle::Live::module_attr, ewar::turret_base, dbuff::attribute_changes_rolled (system_effect, buff pushes, booster pushes: boosters::after_change (unit-tested)), latent [I] arms in mining (Take::of_module, reach) and salvage (module_value, tractor_seconds): no mutated laser or salvager exists today; required skills stay the static type's; repair quotes divide by the item's own hit points; module_attr, spool_pair and chargeRate no-sheet fallbacks read it too
 - [x] Dragging a module onto a slot redraws the window: *client-proved* (build 3670638, 2026-11-07), fci_fit_drag (w24f) checks the slot widgets, not only the controllers: green for a slot drop, a ship-centre drop and a recorded sequence (a hovered singleton dragged out of the hangar window and back, on a Merlin); the owner's 11-03 play test (a Vargur) saw no redraw, so a person must re-check; #13 cause [V] (11-06): right after boarding, _MakeShipActive holds scatterAttributeChanges False, so a module dogma fits in that window gets no OnDogmaItemChange/_UpdateSlots (fci_fit_drag case (f) reproduced it in 2 of 4 runs). fitstate.rs now pushes one plural OnModuleAttributeChanges (hi/med/low slots) when the fitted set changes, which re-runs _UpdateSlots via OnAttributes; case (f) stage taps; cost-guard test; with the fix (724d9d3), fci_fit_drag passed 4 of 4 runs, 435/435 checks each (regress-w33fd1-4), against 2 of 4 red before
 - [ ] Rig sets: a synchronizer's bonus scales with the faction modules fitted beside it: *built-unproved*, no server code: the engine takes the chain from the bundle; dogma.rs tests a_rig_set_counts_faction_modules_and_scales_the_synchronizer, a_rig_set_counter_is_passive_and_its_bonus_needs_the_rig_online; fci_rig_set (written, not yet run on 3707965: the client's gun damageMultiplier rises with the rig and with a third faction module; the client's dogma top speed against the ego ball during an Aberrant burst); [I] the chain is exact against the client, falsified by fci_rig_set or the fitting window showing another damage figure; the scenario's item names are [A]
 - [ ] A module fits from the active ship's cargo hold, skill-gated and onlined like one from the hangar: *built-unproved*, fitting.rs plan_fit_with accepts a cargo module (test a_module_fits_from_the_ships_cargo_hold, a_hull_restricted_module_in_cargo_is_refused_on_the_wrong_hull); service/inventory.rs fit_one_as counts it as not yet fitted (same ship AND a fitting slot, the client's isFitted rule), tests from_cargo:: an_unskilled_module_from_cargo_is_refused_like_one_from_the_hangar, a_module_from_cargo_over_the_cpu_goes_on_offline, a_module_from_cargo_that_fits_the_budget_comes_up_online, a_stack_in_cargo_leaves_the_rest_in_cargo; no client scenario yet. a rig or a subsystem in cargo is still refused (rigs::plan_fit, subsystems::plan_fit have their own source checks)
@@ -414,8 +414,8 @@ Closed by default; each line says how much of the system is proved.
 
 <details><summary><b>Market and wallet</b>: 24 of 35 proved, 11 open</summary>
 
-- [x] Market trade between two clients: *client-proved* (build 3731714, 2026-11-23), fci_market_trade W10
-- [x] The wallet journal's Type column names every entry type, from the content bundle's table: *client-proved* (build 3731714, 2026-11-23), ledger.rs EntryTypes + content_wallet.py (wallet/entry-types.tsv) with unit tests; a bundle without the file answers by the formula run alone (an empty Type cell past the run); fci_market_trade checks the Type text of two entry types: green 32/32 on 11-15
+- [x] Market trade between two clients: *client-proved* (build 3857798, 2026-12-23), fci_market_trade W10
+- [x] The wallet journal's Type column names every entry type, from the content bundle's table: *client-proved* (build 3857798, 2026-12-23), ledger.rs EntryTypes + content_wallet.py (wallet/entry-types.tsv) with unit tests; a bundle without the file answers by the formula run alone (an empty Type cell past the run); fci_market_trade checks the Type text of two entry types: green 32/32 on 11-15
 - [x] Buying with the corporation wallet: *client-proved* (build 3670638, 2026-11-07), fci_corp_buy W10
 - [x] Contracts: *client-proved* (build 3670638, 2026-11-07), fci_contracts W10
 - [x] Regional market: a far seller in the book: *client-proved* (build 3670638, 2026-11-07), fci_prog_null W10
@@ -466,7 +466,7 @@ Closed by default; each line says how much of the system is proved.
 - [ ] Bots roll the mutaplasmids they hold, fly a good roll in place of its source and sell the rest by contract: *built-unproved*, server/crates/eve-bot/src/contracts/mutate.rs unit tests (plan, score, verdict, info read); driver Act::SellLoot calls roll_held; no soak yet; the fit-refusal refit path (wire) has no test. supply: abyss caches (row 245); every number [A] (MAX_PER_DOCK, KEEP_SCORE, ASK_SPAN)
 - [ ] Bots run HyperNet offers with surplus loot, buy tickets with surplus ISK and claim wins: *built-unproved*, server/crates/eve-bot/src/nes_use/hypernet.rs (Act::HyperNet; surplus_item, offer_shape, ticket_budget, pick_raffles unit tests) and tests/bots/hypernet_bots.rs on a live socket: a loot-holding bot offers with cores it holds or buys from an ask, a second bot buys every ticket, the seller is paid less the fee and the winner claims; only single non-charge items are offered; no GM grants and no cores from nowhere; no soak or client run yet. RECHECK, MIN_ITEM_ISK, MIN_TICKET_ISK, RESERVE, SPEND, CORE_MAX_ISK and MAX_OPEN are [A] (falsifiers beside each constant)
 - [ ] /bots despawn takes a dev bot's anchored units out of space with it; the bot's ship leaves by the log-off rule: *built-unproved*, bot_control.rs remove_bot_units/remove_doomed (only after eve-bots answers despawned; only provision-made bots; exact group match, rebuilt from bot accounts after a restart), crimewatch.rs release_holds logs every kept or dropped hold, tests/bot_despawn_socket.rs (a closed socket's ship leaves the roster after the hold), eve-bot tests/bots/bot_ctl.rs drives /bots despawn through the real driver to the log-off hold, and the hull leaves when the hold's end is ticked (crimewatch::tick by hand). A group of 11+ next to its namesake-plus-digit group is ambiguous after a restart [A]; the exact fix is a delta kind (hot)
-- [x] A real client beside live bots: *client-proved* (build 3731714, 2026-11-23), fci_wing_follow W10. The first bot half really ran in wave 5
+- [x] A real client beside live bots: *client-proved* (build 3857798, 2026-12-23), fci_wing_follow W10. The first bot half really ran in wave 5
 - [x] Hostile bots use smartbombs: *client-proved* (build 3670638, 2026-11-07), fci_bot_smartbomb W10
 - [x] Hostile bots use a Micro Jump Drive: *client-proved* (build 3670638, 2026-11-07), fci_bot_mjd W10
 - [x] Bots aim EWAR by kind and reach: *client-proved* (build 3670638, 2026-11-07), fci_bot_ewar_aim W10
@@ -555,7 +555,7 @@ Closed by default; each line says how much of the system is proved.
 - [x] Notifications: *client-proved* (build 3670638, 2026-11-07), fci_notifications W10
 - [x] Corp bulletins: *client-proved* (build 3670638, 2026-11-07), fci_settings_bulletins W10
 - [x] Share links: *client-proved* (build 3670638, 2026-11-07), fci_share_links W10
-- [x] Local chat and private conversations: *client-proved* (build 3731714, 2026-11-23), fci_chat_two W10
+- [x] Local chat and private conversations: *client-proved* (build 3857798, 2026-12-23), fci_chat_two W10
 - [x] Contacts and standings shown: *client-proved* (build 3670638, 2026-11-07), fci_r_rel_3 W10, fci_rel_fix W10
 - [x] Mail from bots parsed and shown: *client-proved* (build 3670638, 2026-11-07), fci_doc_6 W10, fci_r_rel_4 W10
 - [x] Coalitions and wars set by bot alliances: *client-proved* (build 3670638, 2026-11-07), fci_r_rel_5 W10
@@ -577,7 +577,7 @@ Closed by default; each line says how much of the system is proved.
 <details><summary><b>Fleet</b>: all 11 proved</summary>
 
 - [x] Fleet composition with live locations: *client-proved* (build 3670638, 2026-11-07), fci_fleet_comp W10; green 22/22 11-15
-- [x] Bots join your wing and follow: *client-proved* (build 3731714, 2026-11-23), fci_wing_follow W10
+- [x] Bots join your wing and follow: *client-proved* (build 3857798, 2026-12-23), fci_wing_follow W10
 - [x] Following a commander who warps off grid: *client-proved* (build 3670638, 2026-11-07), fci_wing_offgrid W10
 - [x] Fleet tags reach the wing: *client-proved* (build 3670638, 2026-11-07), fci_wing_tags W10. An early green here ran without its bot half; that was fixed before W5
 - [x] Typed wing orders: *client-proved* (build 3670638, 2026-11-07), fci_wing_words W10
@@ -636,7 +636,7 @@ Closed by default; each line says how much of the system is proved.
 
 <details><summary><b>Factional warfare</b>: 3 of 10 proved, 7 open</summary>
 
-- [x] Enlist, read state, retire, cooldown: *client-proved* (build 3731714, 2026-11-23), fci_fw_enlist W10; GetMyDirectEnlistmentDate (service/facwar_mgr.rs, unit test a_direct_enlistment_answers_the_date_it_began) and the Memberships-tab checks in fci_fw_enlist are built-unproved until a 3707965 run; the post-retire cooldown-timestamp check waits for the client's cache refresh (unit test a_retired_pilot_reads_the_cooldown_timestamp_and_gets_the_state_push), unproved until a 3707965 rerun
+- [x] Enlist, read state, retire, cooldown: *client-proved* (build 3857798, 2026-12-23), fci_fw_enlist W10; GetMyDirectEnlistmentDate (service/facwar_mgr.rs, unit test a_direct_enlistment_answers_the_date_it_began) and the Memberships-tab checks in fci_fw_enlist are built-unproved until a 3707965 run; the post-retire cooldown-timestamp check waits for the client's cache refresh (unit test a_retired_pilot_reads_the_cooldown_timestamp_and_gets_the_state_push), unproved until a 3707965 rerun
 - [x] Kills pay LP: *client-proved* (build 3670638, 2026-11-07), fci_fw_kill_lp (regress-w27d, two clients): A kills B in a warzone, A is paid LP with his militia (LPSvc and the wallet service agree), the stats kill count rises, B earns nothing; ratio and split [A]
 - [x] Stats and the enlistment rules (player refusals): *client-proved* (build 3670638, 2026-11-07), fci_fw_refuse (regress-w27d): enlisting at another militia's station or below the standing bar is refused and changes nothing, then the same enlistment succeeds
 - [ ] Bots enlist at a militia office: *built-unproved*, socket tests in tests/bots/fwlp.rs: a plexer (stepped and driver-spawned) flies through a gate to a militia office, docks and enlists; a bot with no office is refused (#7); not yet seen on a client

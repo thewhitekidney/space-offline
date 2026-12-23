@@ -2,18 +2,18 @@
 # `python3 -I tools/status-page.py --proofs DIR --client-build N` after a run; the status page shows it.
 # Runs before 2026-12-23 recorded no build: theirs is the reference build of that day (tools/builds.tsv).
 scenario	build	date
-ballpark_smoke	3731714	2026-11-23
-capacitor	3731714	2026-11-23
+ballpark_smoke	3857798	2026-12-23
+capacitor	3857798	2026-12-23
 fci_abandon_kill	3670638	2026-11-07
 fci_abyss_enter	3670638	2026-11-07
 fci_abyss_run	3670638	2026-11-07
 fci_abyss_waves	3670638	2026-11-07
 fci_advanced_ammo	3670638	2026-11-07
-fci_ammo_count	3731714	2026-11-23
+fci_ammo_count	3857798	2026-12-23
 fci_anchor_small	3670638	2026-11-07
 fci_ansiblex	3670638	2026-11-07
 fci_api_probe	3670638	2026-11-07
-fci_autopilot	3731714	2026-11-23
+fci_autopilot	3857798	2026-12-23
 fci_belt_combat	3670638	2026-11-07
 fci_belt_rocks	3670638	2026-11-07
 fci_board_eject	3662168	2026-11-02
@@ -35,7 +35,7 @@ fci_char_certs	3670638	2026-11-07
 fci_char_delete	3670638	2026-11-07
 fci_chat_channels	3670638	2026-11-07
 fci_chat_moderation	3670638	2026-11-07
-fci_chat_two	3731714	2026-11-23
+fci_chat_two	3857798	2026-12-23
 fci_cloak	3670638	2026-11-07
 fci_combat_site	3670638	2026-11-07
 fci_concord	3670638	2026-11-07
@@ -54,7 +54,7 @@ fci_dividend	3670638	2026-11-07
 fci_doc_0	3670638	2026-11-07
 fci_doc_3	3670638	2026-11-07
 fci_doc_6	3670638	2026-11-07
-fci_dock_range	3731714	2026-11-23
+fci_dock_range	3857798	2026-12-23
 fci_doomsday	3670638	2026-11-07
 fci_drone_bay_damage	3670638	2026-11-07
 fci_drone_mining	3670638	2026-11-07
@@ -69,14 +69,14 @@ fci_faction_police	3670638	2026-11-07
 fci_fighters	3670638	2026-11-07
 fci_fit_drag	3670638	2026-11-07
 fci_fit_refuse	3670638	2026-11-07
-fci_fitfix	3731714	2026-11-23
+fci_fitfix	3857798	2026-12-23
 fci_fleet_comp	3670638	2026-11-07
 fci_fleet_hangar	3670638	2026-11-07
 fci_fleet_mission	3670638	2026-11-07
 fci_fleet_reconnect	3670638	2026-11-07
 fci_free_sp	3670638	2026-11-07
 fci_fw_capture	3670638	2026-11-07
-fci_fw_enlist	3731714	2026-11-23
+fci_fw_enlist	3857798	2026-12-23
 fci_fw_kill_lp	3670638	2026-11-07
 fci_fw_refuse	3670638	2026-11-07
 fci_gang_summon	3670638	2026-11-07
@@ -102,7 +102,7 @@ fci_landing_orbit	3670638	2026-11-07
 fci_logoff_space	3670638	2026-11-07
 fci_lpstore	3670638	2026-11-07
 fci_mail	3670638	2026-11-07
-fci_market_trade	3731714	2026-11-23
+fci_market_trade	3857798	2026-12-23
 fci_medals	3670638	2026-11-07
 fci_mine_crit	3670638	2026-11-07
 fci_mining_hold	3670638	2026-11-07
@@ -135,7 +135,7 @@ fci_r_rel_4	3670638	2026-11-07
 fci_r_rel_5	3670638	2026-11-07
 fci_rat_point	3670638	2026-11-07
 fci_reactions	3670638	2026-11-07
-fci_reads	3731714	2026-11-23
+fci_reads	3857798	2026-12-23
 fci_rel_fix	3670638	2026-11-07
 fci_reprocess	3670638	2026-11-07
 fci_review_fix	3670638	2026-11-07
@@ -173,14 +173,14 @@ fci_upwell_profiles	3670638	2026-11-07
 fci_upwell_relog	3670638	2026-11-07
 fci_upwell_repair	3670638	2026-11-07
 fci_upwell_revive	3670638	2026-11-07
-fci_upwell_safety	3731714	2026-11-23
+fci_upwell_safety	3857798	2026-12-23
 fci_upwell_timers	3670638	2026-11-07
 fci_upwell_view	3670638	2026-11-07
 fci_war	3670638	2026-11-07
 fci_wh_effects	3670638	2026-11-07
 fci_wh_mass	3670638	2026-11-07
 fci_wh_range	3670638	2026-11-07
-fci_wing_follow	3731714	2026-11-23
+fci_wing_follow	3857798	2026-12-23
 fci_wing_offgrid	3670638	2026-11-07
 fci_wing_tags	3670638	2026-11-07
 fci_wing_words	3670638	2026-11-07
@@ -191,9 +191,9 @@ fci_x_ice	3670638	2026-11-07
 fci_x_rig	3670638	2026-11-07
 fci_y_escal	3670638	2026-11-07
 fci_y_wh	3670638	2026-11-07
-hud_health	3731714	2026-11-23
-lobby_guests	3731714	2026-11-23
+hud_health	3857798	2026-12-23
+lobby_guests	3857798	2026-12-23
 park_census	3670638	2026-11-07
-throttle_and_warp	3731714	2026-11-23
-undock_distance	3731714	2026-11-23
+throttle_and_warp	3857798	2026-12-23
+undock_distance	3857798	2026-12-23
 warp_blob	3670638	2026-11-07
