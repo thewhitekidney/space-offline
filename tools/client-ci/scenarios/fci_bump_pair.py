@@ -1434,6 +1434,9 @@ def eoci_main(EOCI_NAME):
     # The harness sets this to the OTHER client's character id.
     EXPECT_CHARID = 0
     BOUNCE_WAIT_MS = 120000
+    START_GAP_M = 3000.0
+    WARP_BACK_M = 400000.0      # past the 150 km warp minimum, inside one grid
+    LANDED_M = 20000.0
     SAMPLE_MS = 250
     AGREE_M = 50.0              # [A] falsified by this scenario's own print
     MASSIVE_WAIT_MS = 30000
@@ -1548,6 +1551,16 @@ def eoci_main(EOCI_NAME):
         p = cur_park()
         return p, p.GetBall(p.ego), p.GetBall(peer_ball(p))
 
+    def fresh_gap_over(metres):
+        """A test that the two ships, looked up anew, are more than `metres` apart."""
+        def over():
+            p = cur_park()
+            peer = peer_ball(p) if p is not None else None
+            mine = p.GetBall(p.ego) if peer is not None else None
+            other = p.GetBall(peer) if peer is not None else None
+            return mine is not None and other is not None and gap_between(mine, other) > metres
+        return over
+
     def bump_run(is_a):
         pair = settle_pair('A' if is_a else 'B')
         if pair is None:
@@ -1557,6 +1570,17 @@ def eoci_main(EOCI_NAME):
         ok, _w = wait_for(lambda: massive(ego) and massive(peer), timeout_ms=MASSIVE_WAIT_MS, step_ms=500)
         check('%s: the ego ball and the other pilot\'s ball are massive' % ('A' if is_a else 'B'),
               bool(ok), 'ego isMassive %s, peer isMassive %s' % (text(massive(ego)), text(massive(peer))))
+        # The jump-in puts both ships on one spot: B moves off, so that it can fly in.
+        if not is_a:
+            at = pos_of(peer)
+            gm('/tr me pos=%d,%d,%d' % (at[0] + START_GAP_M, at[1], at[2]))
+        apart, _w = wait_for(fresh_gap_over(START_GAP_M / 2), timeout_ms=60000, step_ms=250)
+        precondition('%s: the ships stand apart before the run' % ('A' if is_a else 'B'), bool(apart),
+                     'wanted more than %s m' % fmt(START_GAP_M / 2, 0))
+        pair = settle_pair('A' if is_a else 'B')
+        if pair is None or not apart:
+            return
+        park, ego, peer = pair
         start_gap = gap_between(ego, peer)
         precondition('%s: the two ships start within 20 km' % ('A' if is_a else 'B'),
                      start_gap < 20000, '%s m apart' % fmt(start_gap, 0))
@@ -1637,6 +1661,19 @@ def eoci_main(EOCI_NAME):
             if planets:
                 ok_w, detail = warp_to(park, planets[0][0], min_range=50000.0)
                 check('A: warped to a planet', ok_w, detail)
+                # B's ball is off this grid now, and a client can only warp to a ball it
+                # has: back onto B's grid past the warp minimum, then the warp to 0 m.
+                there = server_position(EXPECT_CHARID)
+                precondition('A: the server states where B is', there is not None, text(there))
+                if there is None:
+                    return
+                gm('/tr me pos=%d,%d,%d' % (there[0] + WARP_BACK_M, there[1], there[2]))
+                back, _w = wait_for(fresh_gap_over(WARP_BACK_M / 2), timeout_ms=60000, step_ms=500)
+                precondition('A: back on B\'s grid, past the warp minimum', bool(back), text(back))
+                pair = settle_pair('A')
+                if pair is None or not back:
+                    return
+                park, ego, peer = pair
                 ok_b, detail = warp_to(park, peer_ball(park), min_range=0.0)
                 check('A: warped back to B at 0 m', ok_b, detail)
                 got, _w = wait_for(lambda: massive(ego), timeout_ms=MASSIVE_WAIT_MS, step_ms=500)
@@ -1646,8 +1683,18 @@ def eoci_main(EOCI_NAME):
             else:
                 precondition('a planet slim is in the park for the warp leg', False, 'no groupID 7 slim')
         else:
-            sleep_ms(60000)
-            check('B: A\'s ball is massive after A\'s landing', massive(peer), text(massive(peer)))
+            left, _w = wait_for(lambda: not fresh_gap_over(-1e12)() or fresh_gap_over(LANDED_M)(),
+                                timeout_ms=120000, step_ms=500)
+            precondition('B: A leaves the spot', bool(left), text(left))
+
+            def landed():
+                p = cur_park()
+                ball = p.GetBall(peer_ball(p)) if p is not None and peer_ball(p) else None
+                return (ball is not None and massive(ball)
+                        and gap_between(p.GetBall(p.ego), ball) < LANDED_M)
+            got, waited = wait_for(landed, timeout_ms=240000, step_ms=500)
+            check('B: A\'s ball is massive after A\'s landing', bool(got), 'after %s ms' % text(waited))
+            sleep_ms(8000)
         blob, _why = log_since(log_mark_start[0])
         check('%s: no "Ship stuck in extended warp" in the client log' % label,
               blob is not None and 'Ship stuck in extended warp' not in blob)
