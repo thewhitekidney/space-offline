@@ -503,6 +503,12 @@ fn come_out_hook(c: &mut Conn) -> Result<()> {
 /// end, a lost connection): away from this grid first, to a planet, because
 /// the scan for the way out takes minutes; then [`come_out`].
 pub fn escape(c: &mut Conn) -> Result<()> {
+    leave_grid(c)?;
+    come_out_hook(c)
+}
+
+/// Warp to the nearest planet or belt that is a warp away.
+pub(crate) fn leave_grid(c: &mut Conn) -> Result<()> {
     probe::bound(c)?;
     let far = crate::abyss_run::spots(c).into_iter().find(|&id| {
         let w = c.world_now();
@@ -513,7 +519,7 @@ pub fn escape(c: &mut Conn) -> Result<()> {
     if let Some(spot) = far {
         probe::reach(c, spot, f64::INFINITY)?;
     }
-    come_out_hook(c)
+    Ok(())
 }
 
 // ---- the trip ---------------------------------------------------------------

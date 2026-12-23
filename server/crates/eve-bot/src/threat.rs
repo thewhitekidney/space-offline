@@ -414,11 +414,19 @@ pub fn note_lock(lockers: &mut BTreeSet<i64>, args: &[PyValue]) {
     }
 }
 
-/// **Does this role run from a player?** Every civilian does, and so does a
-/// mission runner: its ship is fitted for the mission's rats. The other armed
-/// roles have their own rules for a fight.
+/// **Does this role run from a player?** Every civilian does, and so do the
+/// runners of missions, wormhole sites and the Abyss: their ships are fitted
+/// for the rats they hunt. The other armed roles have their own rules for a
+/// fight.
 pub fn runs(role: crate::brain::RoleRef) -> bool {
-    role.civilian || std::ptr::eq(role, &crate::missioner::ROLE)
+    role.civilian
+        || [
+            &crate::missioner::ROLE,
+            &crate::wh_raid::ROLE,
+            &crate::abyss_run::ROLE,
+        ]
+        .iter()
+        .any(|r| std::ptr::eq(role, *r))
 }
 
 /// The aggressors of `foes` that are in Local (pure).
@@ -431,6 +439,10 @@ pub fn present(foes: &BTreeSet<i64>, local: &BTreeSet<i64>) -> BTreeSet<i64> {
 pub fn act(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
     if !m.policy.threat || !runs(m.policy.role) {
         m.threat.alert = None;
+        return None;
+    }
+    // Its way out is the Abyss gate, and those rules have the turn.
+    if crate::abyss_run::at_the_gate(m, o) {
         return None;
     }
     match o.place {
@@ -1301,6 +1313,8 @@ pub(crate) mod tests {
             (&crate::ice::ROLE, true),
             (&crate::huffer::ROLE, true),
             (&crate::missioner::ROLE, true),
+            (&crate::wh_raid::ROLE, true),
+            (&crate::abyss_run::ROLE, true),
             (&crate::hunt::ROLE, false),
         ] {
             assert_eq!(runs(role), want, "{}", role.name);
@@ -1316,5 +1330,14 @@ pub(crate) mod tests {
             "{acts:?}"
         );
         assert_eq!(m.homing, Some(Homing::Threat));
+        // In wormhole space a raider's way home is the way out.
+        let mut m = playing();
+        m.policy.role = &crate::wh_raid::ROLE;
+        alarm(&mut m, &[lock(ALICE)]);
+        let mut o = space(Vec::new());
+        o.j_space = true;
+        o.park.as_mut().expect("a park").station = None;
+        let acts = turn(&mut m, &o);
+        assert_eq!(acts, [Act::Raid(crate::wh_raid::Op::Out)]);
     }
 }

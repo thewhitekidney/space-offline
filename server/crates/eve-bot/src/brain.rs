@@ -377,6 +377,9 @@ pub enum Homing {
     /// The bot's session is over (SOC-A2, `driver::Timetable`): it docks,
     /// then logs off.
     LogOff,
+    /// Wanted elsewhere, and in a place no gate leads out of: it takes the
+    /// way out first.
+    Called,
 }
 
 impl Memory {
@@ -2638,6 +2641,12 @@ pub(crate) fn go_home(m: &mut Memory, o: &Observation, park: &ParkView) -> Vec<A
         // Wormhole space has none: the way home is the way out of it.
         if o.j_space && m.policy.role.civilian && o.failed(ActKind::Dive) < GIVE_UP_AFTER {
             return vec![Act::Dive];
+        }
+        if o.j_space
+            && std::ptr::eq(m.policy.role, &crate::wh_raid::ROLE)
+            && o.failed(ActKind::Raid) < GIVE_UP_AFTER
+        {
+            return vec![Act::Raid(crate::wh_raid::Op::Out)];
         }
         return vec![
             Act::Missing("a station to go home to"),

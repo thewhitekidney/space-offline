@@ -1038,8 +1038,14 @@ fn system_of_station(m: &Memory, station: i64) -> Option<i64> {
     m.policy.travel.as_ref()?.system_of(station)
 }
 
-fn in_pocket(o: &Observation) -> bool {
+pub(crate) fn in_pocket(o: &Observation) -> bool {
     matches!(o.place, Place::InSpace { system, .. } if VOID_SYSTEMS.contains(&system))
+}
+
+/// In a pocket, or the leader at the entrance it opened: another pilot's
+/// attack is answered by the run's own rules ([`entrance_verdict`]).
+pub(crate) fn at_the_gate(m: &Memory, o: &Observation) -> bool {
+    in_pocket(o) || (m.abyss.phase == Phase::Deploy && matches!(o.place, Place::InSpace { .. }))
 }
 
 /// Bookkeeping that runs wherever the bot is: a run that is over without the
@@ -1263,7 +1269,7 @@ pub enum Entrance {
 
 /// **The leader's turn at its entrance** (pure). It goes in when every mate
 /// is in or [`ENTRANCE_WAIT`] has run out; a `threatened` leader (hostiles shooting
-/// the leader, or a homing) does not wait: it goes in at once if a mate is
+/// the leader, a pilot attacking it, or a homing) does not wait: it goes in at once if a mate is
 /// inside, else abandons the gang. Nobody inside when the wait runs out is an
 /// abandon too, with a key tier known (`key_known`); a threatened leader
 /// abandons whatever the key.
@@ -1318,6 +1324,8 @@ fn k_space(m: &mut Memory, o: &Observation, park: &brain::ParkView) -> Option<Ve
             // homing, end the wait. Only an NPC with its gun on this ship
             // counts: a belt's passive rats do not make a leader give up.
             let threatened = m.homing.is_some()
+                || !o.threat.foes.is_empty()
+                || m.threat.alert.is_some()
                 || park
                     .hostiles
                     .iter()
@@ -1552,6 +1560,7 @@ fn gather(c: &mut Conn, m: &mut Memory, ship_type: i64, mates: &[i64]) -> Result
     }
     let deadline = clock::instant() + GATHER_WAIT;
     let mut joined = false;
+    let mut cut = None;
     while clock::instant() < deadline {
         if let Ok(rows) = c.fleet_composition()
             && mates.iter().all(|x| rows.iter().any(|r| r.char_id == *x))
@@ -1559,7 +1568,10 @@ fn gather(c: &mut Conn, m: &mut Memory, ship_type: i64, mates: &[i64]) -> Result
             joined = true;
             break;
         }
-        c.pump(Duration::from_millis(500))?;
+        if let Err(e) = c.pump(Duration::from_millis(500)) {
+            cut = Some(e);
+            break;
+        }
     }
     if !joined {
         // A key is not spent on a gang that did not assemble: the run is
@@ -1568,7 +1580,7 @@ fn gather(c: &mut Conn, m: &mut Memory, ship_type: i64, mates: &[i64]) -> Result
         m.abyss.phase = Phase::Docked;
         m.abyss.retry_after = Some(clock::instant() + GANG_RETRY);
         m.abyss.note = Some(format!("[abyss] fleet {fleet}: {mates:?} did not join"));
-        return Ok(());
+        return cut.map_or(Ok(()), Err);
     }
     m.abyss.note = Some(format!("[abyss] fleet {fleet} formed, invited {mates:?}"));
     Ok(())
@@ -1628,7 +1640,8 @@ fn expiry_of_frames(frames: &[PyValue]) -> Option<BlueTime> {
 }
 
 /// A jump took: the session's system changed. Bind there, and look for the
-/// pocket's clock in the pushes that follow.
+/// pocket's clock in the pushes that follow. The pilot is through, whatever
+/// comes up now: a word to stop ends the waits here, not the landing.
 fn landed(c: &mut Conn, m: &mut Memory, from: Option<i64>, frames: &[PyValue]) -> Result<()> {
     let now = c.session().solar_system_id();
     if now.is_none() || now == from {
@@ -1636,13 +1649,20 @@ fn landed(c: &mut Conn, m: &mut Memory, from: Option<i64>, frames: &[PyValue]) -
             "abyss: no solarsystemid session change".to_owned(),
         ));
     }
-    crate::probe::bound(c)?;
+    let mut cut = match crate::probe::bound(c) {
+        Err(Error::Interrupted(_)) => true,
+        done => done.map(|()| false)?,
+    };
     let mut end = expiry_of_frames(frames);
     for _ in 0..3 {
-        if end.is_some() {
+        if end.is_some() || cut {
             break;
         }
-        end = expiry_in(&c.pump(Duration::from_millis(400))?);
+        match c.pump(Duration::from_millis(400)) {
+            Ok(events) => end = expiry_in(&events),
+            Err(Error::Interrupted(_)) => cut = true,
+            Err(e) => return Err(e),
+        }
     }
     m.abyss.run_end = run_end_after(end, m.abyss.run_end, eve_server::pyutil::filetime_now());
     Ok(())
@@ -2481,6 +2501,19 @@ mod tests {
         assert_eq!(m.abyss.phase, Phase::Docked);
         assert_eq!(m.abyss.losses, 1);
         assert!(BOARD.gang(server, o.me).is_none());
+        // So does another pilot's attack, which the leader's rules answer
+        // and not the flight home.
+        let (mut m, mut o, park, server) = at_the_gate(61_253, &[71], &[], false);
+        m.policy.threat = true;
+        m.policy.role = &ROLE;
+        o.threat.foes = vec![crate::threat::Foe {
+            char_id: 72,
+            cause: crate::threat::Cause::Locked,
+        }];
+        assert_eq!(crate::threat::act(&mut m, &o), None);
+        assert!(k_space(&mut m, &o, &park).is_none());
+        assert!(BOARD.gang(server, o.me).is_none());
+        assert!(crate::threat::act(&mut m, &o).is_some(), "then it leaves");
         // A homing does the same, with no hostile in sight.
         let (mut m, o, park, server) = at_the_gate(61_249, &[71], &[], false);
         m.homing = Some(brain::Homing::Recovery);

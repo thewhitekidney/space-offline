@@ -83,6 +83,10 @@ pub struct Guard {
     /// at once (a policy with the reaction jitter off).
     pub think: Option<(u64, f64)>,
     pub rng: u64,
+    /// The least [`Cause`] that stops the script.
+    from: Cause,
+    /// Ships whose fire is known already and stops nothing.
+    known: BTreeSet<i64>,
     seen: react::State,
 }
 
@@ -95,8 +99,21 @@ impl Guard {
             lockers: BTreeSet::new(),
             think,
             rng: rng | 1,
+            from: Cause::Mate,
+            known: BTreeSet::new(),
             seen: react::State::default(),
         }
+    }
+
+    /// **A fighter's eye, in flight**: only a gun or a hold on its own ship
+    /// stops it, whoever the shooter is to it, and not one that was on it
+    /// when it chose to fly on.
+    pub fn fighter(mut self) -> Guard {
+        self.from = Cause::Shot;
+        self.judge.relations = None;
+        self.judge.bots.clear();
+        self.known = std::mem::take(&mut self.fire).into_keys().collect();
+        self
     }
 
     fn on_push(&mut self, event: &str, args: &[PyValue], ship: Option<i64>, now: Instant) {
@@ -106,6 +123,7 @@ impl Guard {
                 Some(threat::Fx::Uncloak(s)) => {
                     self.decloaked.insert(s, now);
                 }
+                Some(threat::Fx::Fire { shooter, .. }) if self.known.contains(&shooter) => {}
                 Some(threat::Fx::Fire { shooter, target }) => {
                     self.fire.insert(shooter, (target, now));
                 }
@@ -128,7 +146,7 @@ impl Guard {
             .retain(|_, (_, at)| now.saturating_duration_since(*at) < threat::FIRE_STALE);
         self.decloaked
             .retain(|_, at| now.saturating_duration_since(*at) < threat::DECLOAK_FRESH);
-        let foes = threat::foes(
+        let mut foes = threat::foes(
             &self.judge,
             world,
             ship,
@@ -140,6 +158,7 @@ impl Guard {
             },
             now,
         );
+        foes.retain(|f| f.cause >= self.from);
         let first = foes.iter().map(|f| f.char_id).min()?;
         if let Some((seed, diligence)) = self.think {
             let on_us = foes.iter().any(|f| f.cause >= Cause::Locked);
@@ -339,6 +358,47 @@ mod tests {
             Some(Interrupt::Attacked(vec![Foe {
                 char_id: ALICE,
                 cause: Cause::Mate,
+            }]))
+        );
+    }
+
+    #[test]
+    fn a_fighter_in_flight_stops_for_a_new_gun_on_it_and_for_nothing_less() {
+        const OLD: i64 = OTHER + 1;
+        const BOB: i64 = 90_000_003;
+        let world = grid(&[
+            (SHIP, Some(ME), STARTER, 0.0),
+            (OTHER, Some(ALICE), STARTER, 5_000.0),
+            (OLD, Some(BOB), STARTER, 6_000.0),
+        ]);
+        let (s, now) = (session(false), Instant::now());
+        let shots = |by: i64| {
+            [
+                PyValue::Int(by),
+                PyValue::Int(5),
+                PyValue::Int(6),
+                PyValue::Int(SHIP),
+                PyValue::None,
+                crate::bstr("effects.Laser"),
+                PyValue::Int(1),
+                PyValue::Int(1),
+            ]
+        };
+        // The other bots of the process are no friends of a fighter they shoot.
+        let mut j = judge(STARTER);
+        j.bots.insert(ALICE);
+        let mut g = Guard::new(j, None, 7);
+        g.fire.insert(OLD, (SHIP, now));
+        let mut w = Watch::default().guard(Some(g.fighter()));
+        w.on_push("OnTarget", &locked(), &s, now);
+        w.on_push("OnSpecialFX", &shots(OLD), &s, now);
+        assert_eq!(w.check(&world, &s, now), None, "a lock, and an old gun");
+        w.on_push("OnSpecialFX", &shots(OTHER), &s, now);
+        assert_eq!(
+            w.check(&world, &s, now),
+            Some(Interrupt::Attacked(vec![Foe {
+                char_id: ALICE,
+                cause: Cause::Shot,
             }]))
         );
     }

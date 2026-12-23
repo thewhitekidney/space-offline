@@ -1323,6 +1323,9 @@ pub struct Hunt {
     pub away: Option<crate::filament::Away>,
     /// Filament activations refused or not completed in a row.
     pub fil_failed: u32,
+    /// The station a flight was bound for when a fight broke it off: the
+    /// hunter flies on once there is nobody left to fight.
+    pub onward: Option<i64>,
     /// The ESS banks it has read and the raid under way ([`crate::ess_raid`]).
     pub ess: crate::ess_raid::Mind,
 }
@@ -1428,6 +1431,7 @@ fn docked(m: &mut Memory, o: &Observation) -> Vec<Act> {
         m.hunt.quiet_sorties += 1;
         m.homing = None;
     }
+    m.hunt.onward = None;
     m.hunt.visited.clear();
     m.hunt.empty_sweeps = 0;
     m.hunt.scan_failed = 0;
@@ -1841,6 +1845,12 @@ fn quiet(
     ground: bool,
     said: Vec<Act>,
 ) -> Vec<Act> {
+    // On with the flight a fight broke off.
+    if m.homing.is_none()
+        && let Some(station) = m.hunt.onward.take()
+    {
+        return [said, vec![Act::Hunt(HuntAct::Roam { station })]].concat();
+    }
     let mut seen = o.clone();
     if let Some(p) = &mut seen.park {
         p.wrecks.extend(o.hunt.wrecks.iter().copied());
@@ -4703,6 +4713,24 @@ mod filament_tests {
             "{acts:?}"
         );
         assert_eq!(m.homing, Some(Homing::NoRocks));
+    }
+
+    /// A flight a fight broke off goes on once nobody is left to fight, once;
+    /// a hunter on its way to a dock docks first, and forgets it there.
+    #[test]
+    fn a_hunter_flies_on_when_the_fight_that_stopped_it_is_over() {
+        let on = Act::Hunt(HuntAct::Roam { station: ELSEWHERE });
+        let o = space_obs();
+        let mut m = hunter();
+        m.hunt.quiet_sorties = 0;
+        m.hunt.onward = Some(ELSEWHERE);
+        assert_eq!(in_space(&mut m, &o), std::slice::from_ref(&on));
+        assert!(!in_space(&mut m, &o).contains(&on), "said once");
+        m.hunt.onward = Some(ELSEWHERE);
+        m.homing = Some(Homing::Repair);
+        assert!(!in_space(&mut m, &o).contains(&on));
+        let _ = docked(&mut m, &docked_obs(HOME));
+        assert_eq!(m.hunt.onward, None);
     }
 
     /// On a filament trip an unarmed pod still goes home (the trip's way home

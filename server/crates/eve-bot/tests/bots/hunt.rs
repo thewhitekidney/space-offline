@@ -16,7 +16,7 @@
 //! "Bob" outside it, both in Rifters); the hunter's hall holds two bot
 //! corps by hand (the hunter's and Bob's), so a kill has a viewer.
 
-use super::common::{SYSTEM, config, dump, login, ok, pilot, serve, until};
+use super::common::{SYSTEM, config, dump, login, ok, pilot, pump_until, serve, until};
 use eve_bot::brain::ActKind;
 use eve_bot::career::{Band, Career, INCOME_REF, Signals, Support};
 use eve_bot::corpmind::{CorpMind, Hall, Member};
@@ -442,6 +442,54 @@ fn a_hunter_roams_over_the_gates_to_a_low_sec_station() {
     let system = hunt::roam(&mut c, &map, STATION_B).expect("the roam flies");
     assert_eq!(system, Some(SYSTEM_B));
     assert_eq!(c.session().station_id(), Some(STATION_B), "docked there");
+}
+
+/// **Told to stop in the middle of a roam**, a hunter ends the flight itself
+/// and closes its connection, rather than have it cut.
+#[test]
+fn a_stop_word_ends_a_hunters_roam_at_its_next_wait() {
+    let mut cfg = config();
+    cfg.sandbox.characters = vec![
+        rifter(in_corp(pilot(HUNTER, "Hunter1", HUNTER_SHIP), CORP)),
+        rifter(pilot(ALICE, "Alice", ALICE_SHIP)),
+        // Seeded at the far station, so this world knows it.
+        Character {
+            character_id: BOB,
+            name: "Bob".to_owned(),
+            ship_id: BOB_SHIP,
+            station_id: Some(STATION_B),
+            solar_system_id: Some(SYSTEM_B),
+            ..Character::default()
+        },
+    ];
+    cfg.sandbox.celestials = catalogue();
+    let addr = serve(cfg);
+    let mut alice = in_space(addr, "Alice");
+    let mut config = hunter_config(addr, HIGH_SEC, &hall());
+    config.policy.pvp = Some(Arc::new(
+        doctrine(HIGH_SEC).with_security(SYSTEM_B, LOW_SEC),
+    ));
+    config.policy.travel = Some(Arc::new(
+        eve_bot::travel::Map::from_catalogue(&catalogue(), None)
+            .with_security(SYSTEM, HIGH_SEC)
+            .with_security(SYSTEM_B, LOW_SEC),
+    ));
+    let (bot, thread) = driver::spawn(config);
+    // It undocks for the roam only: seen in space, it is on its way.
+    let out = pump_until(&mut alice, Duration::from_secs(120), |a| {
+        a.world_now().ship_of(HUNTER).is_some()
+    });
+    assert!(out, "the hunter is under way:\n{}", dump(&bot));
+    bot.stop();
+    thread.join().expect("the bot's thread ends");
+    let log = bot.log();
+    let roam = log.iter().rev().find(|e| e.what.starts_with("roam to"));
+    assert_eq!(
+        roam.map(|e| e.verdict.clone()),
+        Some(driver::Verdict::Interrupted("told to stop".to_owned())),
+        "{}",
+        dump(&bot)
+    );
 }
 
 // ---------------------------------------------------------------------------

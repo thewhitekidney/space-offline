@@ -901,10 +901,44 @@ fn is_no_gate_try(kind: ActKind, verdict: &Verdict) -> bool {
         && matches!(verdict, Verdict::NotSent(w) if crate::abyss_run::is_no_gate(w))
 }
 
-/// **The acts that are scripts**: they hold the bot for minutes, flying or
-/// trading on their own, so they run under a watch ([`crate::watch`]). The
-/// others are one step of a turn, and the turn itself looks around.
-fn is_script(kind: ActKind) -> bool {
+/// **What may stop an act that is a script** (one that holds the bot for
+/// minutes, flying or trading on its own, under a [`crate::watch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watched {
+    /// An errand: whatever would end it in the pilot's eyes does.
+    Trip,
+    /// A fighter on its way somewhere: the same, but a lock at a gate is no
+    /// reason for it to stop. Shots or a hold on the ship are: it is in a
+    /// fight then, and the turn weighs it.
+    Flight,
+    /// The way out of a place with no station: every other word is obeyed by
+    /// going on with it. An attack stops it once, to get off the grid.
+    WayOut,
+    /// Through an Abyss gate: it takes seconds, and there is no other way to
+    /// go. Only the operator's stop word ends it, and never between the
+    /// gate's answer and the landing.
+    Committed,
+}
+
+/// The watch an act runs under; `None` for one step of a turn, which itself
+/// looks around.
+fn watched(act: &Act) -> Option<Watched> {
+    use crate::abyss_run::Op as Abyss;
+    use crate::hunt::HuntAct;
+    use crate::wh_raid::Op as Raid;
+    match act {
+        Act::Raid(Raid::In | Raid::Sweep) => Some(Watched::Trip),
+        Act::Raid(Raid::Out) => Some(Watched::WayOut),
+        Act::Abyss(Abyss::Gather { .. } | Abyss::Deploy { .. }) => Some(Watched::Trip),
+        Act::Abyss(Abyss::Enter { .. } | Abyss::Gate) => Some(Watched::Committed),
+        Act::Hunt(HuntAct::Roam { .. } | HuntAct::Office) => Some(Watched::Flight),
+        Act::Gang(crate::roam_gang::GangAct::Fly { .. }) => Some(Watched::Flight),
+        act => is_errand(act.kind()).then_some(Watched::Trip),
+    }
+}
+
+/// The civilian careers' and the desk's scripts.
+fn is_errand(kind: ActKind) -> bool {
     matches!(
         kind,
         ActKind::Acquire
@@ -1245,10 +1279,36 @@ impl Handle {
         }
     }
 
-    /// A GM's word waits that the bot follows at once: `bring` or `come`.
-    fn called(&self) -> bool {
+    /// A GM's word waits that the bot follows at once: `bring` or `come`,
+    /// and for a pilot who `fights`, in a gang or alone, where to camp or
+    /// what to siege.
+    fn called(&self, fights: bool) -> bool {
         self.brought.lock().is_ok_and(|b| b.is_some())
             || self.summon_cmd.lock().is_ok_and(|s| s.is_some())
+            || (fights
+                && (self.camp_cmd.lock().is_ok_and(|c| c.is_some())
+                    || self.siege_cmd.lock().is_ok_and(|s| s.is_some())))
+    }
+
+    /// **The words that end a script of `class`** ([`Watched`]); `over` says
+    /// that the run's time is up.
+    fn words(&self, class: Watched, over: impl Fn() -> bool + 'static) -> crate::watch::Watch {
+        use crate::watch::{Interrupt, Watch};
+        let h = self.clone();
+        let mut watch = Watch::default().flag(Interrupt::Stop, move || h.stopped() || over());
+        if matches!(class, Watched::WayOut | Watched::Committed) {
+            return watch;
+        }
+        let h = self.clone();
+        watch = watch.flag(Interrupt::Released, move || h.released());
+        if let Some(table) = self.timetable.clone() {
+            watch = watch.flag(Interrupt::SessionEnd, move || {
+                !table.online(clock::unix_secs())
+            });
+        }
+        let h = self.clone();
+        let fights = class == Watched::Flight;
+        watch.flag(Interrupt::Order("a GM's order"), move || h.called(fights))
     }
 
     /// **Cut the bot's connection** from outside, as a network fault
@@ -2046,6 +2106,10 @@ impl Bot {
             // FC-3: the owner's words for the wing.
             for cmd in self.handle.take_orders() {
                 crate::wing::queue(&mut self.memory, cmd);
+            }
+            // Out of wormhole space: the way on is over the gates again.
+            if self.memory.homing == Some(Homing::Called) && !self.obs.j_space {
+                self.memory.homing = None;
             }
             // PULL-LEASE: the bubble lent this bot out, or called it back.
             if let Some(cmd) = self.handle.take_lend() {
@@ -4267,47 +4331,43 @@ impl Bot {
     /// bot's turn while the script holds it. A reason that stands already is
     /// left out, so the bot is not stopped on its way home for the very thing
     /// that sent it.
-    fn set_watch(&mut self, conn: &mut Conn) {
-        use crate::watch::{Guard, Interrupt, Watch};
+    fn set_watch(&mut self, conn: &mut Conn, class: Watched) {
+        use crate::watch::Guard;
         self.handle.watched.store(true, Ordering::SeqCst);
-        let (h, started, run_for) = (self.handle.clone(), self.started, self.config.run_for);
-        let mut watch = Watch::default()
-            .flag(Interrupt::Stop, move || {
-                h.stopped() || run_for.is_some_and(|d| clock::wall_since(started) >= d)
-            })
-            .fleet(self.obs.fleet, self.memory.policy.role);
-        let h = self.handle.clone();
-        watch = watch.flag(Interrupt::Released, move || h.released());
-        if let Some(table) = self.handle.timetable.clone() {
-            watch = watch.flag(Interrupt::SessionEnd, move || {
-                !table.online(clock::unix_secs())
-            });
-        }
-        let h = self.handle.clone();
-        watch = watch.flag(Interrupt::Order("a GM's order"), move || h.called());
-        let policy = &self.memory.policy;
-        let guard = (policy.threat
-            && policy.dev.is_none()
-            && crate::threat::runs(policy.role)
-            && self.memory.threat.alert.is_none())
-        .then(|| conn.session().char_id())
-        .flatten()
-        .map(|me| {
-            let think = policy
-                .react
-                .then_some((self.memory.seed, self.obs.threat.diligence));
-            let mut g = Guard::new(self.judge(me, conn), think, self.rng);
-            g.fire = self.track.player_fire.clone();
-            g.decloaked = self.track.decloaked.clone();
-            g.lockers = self.track.lockers.clone();
-            g
+        let (started, run_for) = (self.started, self.config.run_for);
+        let mut watch = self.handle.words(class, move || {
+            run_for.is_some_and(|d| clock::wall_since(started) >= d)
         });
+        let policy = &self.memory.policy;
+        if matches!(class, Watched::Trip | Watched::Flight) {
+            watch = watch.fleet(self.obs.fleet, policy.role);
+        }
+        let runs = crate::threat::runs(policy.role);
+        let looks = match class {
+            Watched::Trip | Watched::WayOut => runs,
+            Watched::Flight => true,
+            Watched::Committed => false,
+        };
+        let guard =
+            (looks && policy.threat && policy.dev.is_none() && self.memory.threat.alert.is_none())
+                .then(|| conn.session().char_id())
+                .flatten()
+                .map(|me| {
+                    let think = policy
+                        .react
+                        .then_some((self.memory.seed, self.obs.threat.diligence));
+                    let mut g = Guard::new(self.judge(me, conn), think, self.rng);
+                    g.fire = self.track.player_fire.clone();
+                    g.decloaked = self.track.decloaked.clone();
+                    g.lockers = self.track.lockers.clone();
+                    if runs { g } else { g.fighter() }
+                });
         conn.set_watch(Some(watch.guard(guard)));
     }
 
     /// The script is over: the watch comes off, and what it stopped for, if
     /// it did, becomes the driver's business.
-    fn end_watch(&mut self, conn: &mut Conn) -> Option<crate::watch::Interrupt> {
+    fn end_watch(&mut self, conn: &mut Conn, class: Watched) -> Option<crate::watch::Interrupt> {
         use crate::watch::Interrupt;
         let watch = conn.set_watch(None);
         self.handle.watched.store(false, Ordering::SeqCst);
@@ -4316,7 +4376,12 @@ impl Bot {
         let why = watch.and_then(|w| w.tripped().cloned());
         self.defer_rest |= why.is_some() || self.handle.stopped();
         match &why {
-            Some(Interrupt::Attacked(foes)) => crate::threat::alarm(&mut self.memory, foes),
+            Some(Interrupt::Attacked(foes)) if crate::threat::runs(self.memory.policy.role) => {
+                crate::threat::alarm(&mut self.memory, foes);
+            }
+            // A fighter stays: its own rules weigh the fight.
+            Some(Interrupt::Attacked(_)) => return why,
+            Some(Interrupt::Order(_)) if class == Watched::Flight => return why,
             Some(Interrupt::SessionEnd | Interrupt::Released) => {}
             Some(Interrupt::Stop | Interrupt::Order(_)) | None => return why,
         }
@@ -4351,6 +4416,24 @@ impl Bot {
             return shelter;
         }
         self.obs.fleet.is_some() && self.memory.order.is_some() && self.memory.homing.is_none()
+    }
+
+    /// **No gates lead away from here**: not from an Abyss pocket, which has
+    /// its own way out, and not from wormhole space, where the role scans for
+    /// one ([`Homing::Called`]). `true`: the trip to `system` waits for it.
+    fn no_gates_out(&mut self, conn: &Conn, system: Option<i64>) -> bool {
+        if crate::abyss_run::in_pocket(&self.obs) {
+            return true;
+        }
+        let role = self.memory.policy.role;
+        let scans = role.civilian || std::ptr::eq(role, &crate::wh_raid::ROLE);
+        if !self.obs.j_space || !scans || conn.session().solar_system_id2() == system {
+            return false;
+        }
+        if self.memory.homing.is_none() {
+            self.memory.homing = Some(Homing::Called);
+        }
+        true
     }
 
     /// THREAT: the brain asked for guards and this bot has no fleet to
@@ -5089,12 +5172,24 @@ impl Bot {
         let (mut what, ids) = describe(&act);
         self.note = None;
         let armed = self.arm_farewell(conn, &act);
-        let script = is_script(kind);
-        if script {
-            self.set_watch(conn);
+        let class = watched(&act);
+        if let Some(class) = class {
+            self.set_watch(conn, class);
         }
         let mut done = self.execute(conn, &act);
-        if script && let Some(why) = self.end_watch(conn) {
+        if let Some(class) = class
+            && let Some(why) = self.end_watch(conn, class)
+        {
+            // A hunter goes on with its flight once the fight that stopped it
+            // is over (`hunt::quiet`).
+            if let Act::Hunt(op) = &act
+                && self.stranded.is_none()
+            {
+                self.memory.hunt.onward = match op {
+                    crate::hunt::HuntAct::Roam { station } => Some(*station),
+                    _ => self.work_station(),
+                };
+            }
             self.laden |= matches!(
                 kind,
                 ActKind::Acquire | ActKind::Haul | ActKind::Market | ActKind::Pi | ActKind::Trade
@@ -6586,9 +6681,11 @@ impl Bot {
                 let went = crate::hunt::roam(conn, &map, *station);
                 self.track.docked_dirty = true;
                 self.track.cargo_dirty = true;
-                self.memory
-                    .hunt
-                    .on_roam(went.is_ok(), went.as_ref().ok().copied().flatten());
+                if !matches!(went, Err(Error::Interrupted(_))) {
+                    self.memory
+                        .hunt
+                        .on_roam(went.is_ok(), went.as_ref().ok().copied().flatten());
+                }
                 let system = went?;
                 // The base moves with the hunter: a reconnect there is not
                 // a stranding.
@@ -7124,11 +7221,12 @@ impl Bot {
                 };
                 let went = crate::roam_gang::fly(conn, &map, *system);
                 self.track.docked_dirty = true;
-                self.memory.gang.fly_failed = if went.is_ok() {
-                    0
-                } else {
-                    self.memory.gang.fly_failed + 1
-                };
+                match &went {
+                    Ok(_) => self.memory.gang.fly_failed = 0,
+                    // Cut short, not a flight that failed.
+                    Err(Error::Interrupted(_)) => {}
+                    Err(_) => self.memory.gang.fly_failed += 1,
+                }
                 let at = went?;
                 self.note = Some(format!("now in system {at}"));
                 Ok(())
@@ -7396,6 +7494,9 @@ impl Bot {
             self.act(conn, Act::Undock)?;
             return Ok(true);
         }
+        if self.no_gates_out(conn, Some(s.system)) {
+            return Ok(false);
+        }
         if conn.session().solar_system_id2() != Some(s.system) {
             self.act(
                 conn,
@@ -7521,6 +7622,10 @@ impl Bot {
             return Ok(false);
         }
         let map = self.memory.policy.travel.clone();
+        let system = map.as_ref().and_then(|m| m.system_of(home));
+        if self.no_gates_out(conn, system) {
+            return Ok(false);
+        }
         let Some(map) = map.filter(|_| tries < RETURN_TRIES) else {
             self.stranded = None;
             self.record(
@@ -7536,9 +7641,9 @@ impl Bot {
             map: &map,
             floor: self.memory.policy.security_floor,
         };
-        self.set_watch(conn);
+        self.set_watch(conn, Watched::Trip);
         let went = crate::travel::go(conn, trips, home);
-        if self.end_watch(conn).is_some() {
+        if self.end_watch(conn, Watched::Trip).is_some() {
             // Cut short, not a try that failed.
             self.stranded = Some((home, tries));
         }
@@ -7641,6 +7746,11 @@ impl Bot {
     /// career decision at a docked decision point. `Some(exit)` ends the
     /// connection.
     fn society_turn(&mut self, conn: &mut Conn) -> Result<Option<Exit>> {
+        // Nobody logs off in an Abyss pocket, whose clock runs on without
+        // him: the run comes to its end first.
+        if crate::abyss_run::in_pocket(&self.obs) {
+            return Ok(None);
+        }
         // #257: the online budget dropped and this is one of the longest
         // online: end the session the way a bubble release does, never in
         // a fight or a warp.
@@ -8434,6 +8544,87 @@ mod tests {
             ActKind::Abyss,
             &Verdict::Refused(crate::abyss_run::NO_GATE.to_owned())
         ));
+    }
+
+    /// What each script may be stopped for, by the words of its class; a step
+    /// of a turn runs under no watch.
+    #[test]
+    fn a_script_stops_for_the_words_its_class_heeds() {
+        use crate::abyss_run::Op as Abyss;
+        use crate::hunt::HuntAct;
+        use crate::watch::Interrupt;
+        use crate::wh_raid::Op as Raid;
+        for (act, want) in [
+            (Act::Ice, Some(Watched::Trip)),
+            (Act::Raid(Raid::In), Some(Watched::Trip)),
+            (Act::Raid(Raid::Sweep), Some(Watched::Trip)),
+            (Act::Raid(Raid::Out), Some(Watched::WayOut)),
+            (Act::Raid(Raid::Outfit), None),
+            (
+                Act::Abyss(Abyss::Deploy { key: 1, mode: 1 }),
+                Some(Watched::Trip),
+            ),
+            (Act::Abyss(Abyss::Gate), Some(Watched::Committed)),
+            (Act::Abyss(Abyss::Sell), None),
+            (
+                Act::Hunt(HuntAct::Roam { station: 1 }),
+                Some(Watched::Flight),
+            ),
+            (Act::Hunt(HuntAct::Safety), None),
+            (
+                Act::Gang(crate::roam_gang::GangAct::Fly { system: 1 }),
+                Some(Watched::Flight),
+            ),
+            (Act::Undock, None),
+        ] {
+            assert_eq!(watched(&act), want, "{act:?}");
+        }
+        type Word = (&'static str, fn(&Handle), Interrupt, &'static [Watched]);
+        let order = Interrupt::Order("a GM's order");
+        let words: [Word; 4] = [
+            (
+                "stop",
+                Handle::stop,
+                Interrupt::Stop,
+                &[
+                    Watched::Trip,
+                    Watched::Flight,
+                    Watched::WayOut,
+                    Watched::Committed,
+                ],
+            ),
+            (
+                "release",
+                Handle::release,
+                Interrupt::Released,
+                &[Watched::Trip, Watched::Flight],
+            ),
+            (
+                "bring",
+                |h| h.bring(1),
+                order.clone(),
+                &[Watched::Trip, Watched::Flight],
+            ),
+            ("camp", |h| h.camp(1), order, &[Watched::Flight]),
+        ];
+        let session = crate::session::SessionView::default();
+        let world = crate::park::World::default();
+        for (name, say, why, heeded_by) in words {
+            for class in [
+                Watched::Trip,
+                Watched::Flight,
+                Watched::WayOut,
+                Watched::Committed,
+            ] {
+                let h = queued_bot(false).handle;
+                let mut w = h.words(class, || false);
+                let now = clock::instant();
+                assert_eq!(w.check(&world, &session, now), None);
+                say(&h);
+                let want = heeded_by.contains(&class).then(|| why.clone());
+                assert_eq!(w.check(&world, &session, now), want, "{name}, {class:?}");
+            }
+        }
     }
 
     #[test]

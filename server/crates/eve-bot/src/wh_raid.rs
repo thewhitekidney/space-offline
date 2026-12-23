@@ -636,7 +636,13 @@ fn sweep(c: &mut Conn, m: &mut Memory) -> Result<()> {
         ));
     };
     m.raid.swept.push(sig.target_id.clone());
-    probe::warp_to(c, &sig)?;
+    if let Err(e) = probe::warp_to(c, &sig) {
+        // Broken off on the way: the site is still to be done.
+        if matches!(e, Error::Interrupted(_)) {
+            m.raid.swept.pop();
+        }
+        return Err(e);
+    }
     m.raid.sweeping = Some(sig.target_id);
     Ok(())
 }
@@ -647,13 +653,17 @@ fn come_out(c: &mut Conn, m: &mut Memory) -> Result<()> {
     // hacker leaving from the same system finds them.
     let system = m.raid.system.or_else(|| c.session().solar_system_id());
     let from = m.raid.entered.map(|e| e.from);
-    let cleared = std::mem::take(&mut m.raid.cleared);
+    // Another pilot is after it: away from this grid first, for the scan
+    // takes minutes.
+    if m.threat.alert.is_some() {
+        wh_dive::leave_grid(c)?;
+    }
     if !wh_dive::come_out(c, arrival)? {
-        m.raid.cleared = cleared;
         return Err(Error::Refused(
             "raid: no hole out of J-space was found".to_owned(),
         ));
     }
+    let cleared = std::mem::take(&mut m.raid.cleared);
     let server = server_of(c)?;
     let now = clock::instant();
     if let (Some(system), Some(from)) = (system, from) {
