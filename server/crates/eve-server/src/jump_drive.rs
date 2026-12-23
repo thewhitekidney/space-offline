@@ -500,11 +500,30 @@ fn depart_with<P: crate::notify::Push + 'static>(
 /// **What the jumper's own park holds** besides its ship, read before the
 /// park is forgotten (`crate::grid::forget`). Empty for a pilot whose park is
 /// not modelled.
+///
+/// Another pilot's ship in sight on the grid is named too when the park does
+/// not list it yet: it uncloaked or arrived in this same tick, its
+/// `AddBalls2` is still on its way, and it would stay behind with no ego.
+/// `Park.RemoveBalls` passes over a ball it does not have **[V]**
+/// (`michelle.py`, `if ball is None: continue`).
 pub(crate) fn park_held(reg: &Registry, actor: i64, ship_id: i64) -> Vec<i64> {
-    reg.ext::<crate::grid::Parks>()
-        .of(actor)
-        .map(|park| park.iter().copied().filter(|b| *b != ship_id).collect())
-        .unwrap_or_default()
+    let Some(park) = reg.ext::<crate::grid::Parks>().of(actor) else {
+        return Vec::new();
+    };
+    let mut held: Vec<i64> = park.iter().copied().filter(|b| *b != ship_id).collect();
+    if let Some(me) = reg.roster().get(actor) {
+        held.extend(
+            reg.roster()
+                .others_in_system(me.solar_system_id, actor)
+                .into_iter()
+                .filter_map(|c| reg.roster().get(c))
+                .filter(|p| p.ship_id != ship_id && !park.contains(&p.ship_id))
+                .filter(|p| crate::grid::on_grid(me.motion.position, p.motion.position, false))
+                .filter(|p| !crate::cloak::hidden_from(reg, p.ship_id, ship_id))
+                .map(|p| p.ship_id),
+        );
+    }
+    held
 }
 
 /// **A departure's `RemoveBalls`**, on [`jump::REMOVE_AFTER`]; `audience` has

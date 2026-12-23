@@ -921,3 +921,33 @@ fn the_jumper_drops_the_whole_park_with_its_own_ball_and_the_others_only_the_shi
         "and Carol is told of the ship alone: {carol:?}"
     );
 }
+
+/// A ship that came into sight in the same tick, before the park lists it, is
+/// dropped with the rest; a cloaked one or one off the grid is not named.
+#[test]
+fn the_jumper_drops_a_ship_its_park_does_not_list_yet() {
+    let (mut reg, _) = lit_world();
+    let carol = ship(CAROL);
+    let bobs = ship(BOB);
+    let me = *reg.roster().get(BOB).expect("in space");
+    let (system, mut at) = (me.solar_system_id, me.motion.position);
+    let _ = reg.roster_mut().leave(CAROL);
+    crate::destiny::on_ballpark_bind(&mut reg, Some(BOB));
+    let _ = reg.take_pending();
+    place(&mut reg, CAROL, system, at);
+    let listed = |reg: &Registry| {
+        let park = reg.ext::<crate::grid::Parks>().of(BOB).expect("modelled");
+        park.contains(&carol)
+    };
+    assert!(!listed(&reg));
+    let held = park_held(&reg, BOB, bobs);
+    assert_eq!(held.iter().filter(|b| **b == carol).count(), 1);
+    assert!(!held.contains(&bobs));
+    at[0] += 3.0 * crate::grid::GRID_ENTER;
+    place(&mut reg, CAROL, system, at);
+    assert!(!park_held(&reg, BOB, bobs).contains(&carol), "off the grid");
+    at = me.motion.position;
+    place(&mut reg, CAROL, system, at);
+    crate::cloak::set_device_for_test(&mut reg, CAROL, carol);
+    assert!(!park_held(&reg, BOB, bobs).contains(&carol), "cloaked");
+}
