@@ -1719,3 +1719,45 @@ fn a_delivery_from_a_place_that_is_no_hangar_moves_nothing_and_the_trade_goes_on
     assert!(reg.trades.of(ALICE).is_none(), "the trade completed");
     assert_eq!(reg.item(stack).expect("swapped").owner_id, BOB);
 }
+
+#[test]
+fn a_blueprint_in_a_running_job_is_not_delivered() {
+    use crate::industry::{Job, Jobs, MIN_JOB_ID, Status};
+    let (mut reg, _corp) = world();
+    let blueprint = ore(&mut reg, ALICE, 1);
+    let flag = crate::model::FLAG_HANGAR;
+    let job = Job {
+        job_id: MIN_JOB_ID,
+        activity_id: 1,
+        blueprint_id: blueprint,
+        blueprint_type_id: 1,
+        blueprint_location_id: STATION,
+        blueprint_location_flag_id: flag,
+        blueprint_copy: false,
+        facility_id: STATION,
+        owner_id: ALICE,
+        status: Status::Installed,
+        installer_id: ALICE,
+        completed_character_id: None,
+        solar_system_id: 1,
+        station_id: STATION,
+        start_date: 0,
+        end_date: i64::MAX,
+        pause_date: None,
+        runs: 1,
+        licensed_runs: 1,
+        successful_runs: 1,
+        cost: 0,
+        time_in_seconds: 60,
+        probability: 1.0,
+        product_type_id: 1,
+        optional_type_id: None,
+        optional_type_id2: None,
+        output_location_id: STATION,
+        output_flag_id: flag,
+    };
+    *reg.jobs_mut() = Jobs::restore(vec![job], MIN_JOB_ID + 1);
+    let e = deliver(&mut reg, ALICE, BOB, &[blueprint], None).unwrap_err();
+    assert!(refused(&e, "CustomNotify"), "{e:?}");
+    assert_eq!(reg.item(blueprint).expect("kept").owner_id, ALICE);
+}

@@ -1276,6 +1276,9 @@ fn deliver_one(
     if reg.character(actor).is_some_and(|c| c.ship_id == item_id) {
         return Err(refuse("CanNotPlaceActiveShipInAnotherHangar", vec![]));
     }
+    if reg.jobs().job_for_blueprint(item_id).is_some() {
+        return Err(custom_notify("That blueprint is in a running job."));
+    }
     // Where it is kept by the corporation, or `None` for the caller's own
     // hangar.
     let from = if item.owner_id == actor {
