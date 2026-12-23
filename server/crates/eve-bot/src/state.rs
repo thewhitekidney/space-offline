@@ -18,6 +18,7 @@
 //!                                 older file loads as regard `-score`)
 //! corp    <corp>  <joined>  <left or ->
 //! home    <station>               optional (SOC-SIG)
+//! block   <career>  <station>  <until>  <times>  <why>
 //! end     <rows between the first and this one>
 //! ```
 //!
@@ -26,9 +27,15 @@
 //! row, a count that does not match, a field that does not parse, another
 //! character's name -- is **torn**, and [`load_or_seed`] falls back to a
 //! fresh mind from the seed and says why.
+//!
+//! **A newer build's row is not a torn file**: a row (or a goal) of a kind
+//! this build does not know is left out, the rest is read, and one line in
+//! the run's log names what was left out. The next [`save`] writes the file
+//! without it.
 
 use crate::career::{Career, Signals};
 use crate::mind::{Goal, Ledger, Mind, Regard, Stint, Switch, Traits};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -182,8 +189,14 @@ fn text(f: Option<&&str>, what: &str) -> Result<String, String> {
 }
 
 /// Parse a state file's text. The traits are drawn again from the stored
-/// name and seed.
+/// name and seed. Rows of an unknown kind are left out ([`parse_with`]).
 pub fn parse(src: &str) -> Result<Mind, String> {
+    parse_with(src).map(|(m, _)| m)
+}
+
+/// [`parse`], and the kinds of row it did not know, each once.
+pub fn parse_with(src: &str) -> Result<(Mind, BTreeSet<String>), String> {
+    let mut unknown = BTreeSet::new();
     let lines: Vec<&str> = src.lines().collect();
     if lines.first() != Some(&format!("mind\t{VERSION}").as_str()) {
         return Err("no mind header of this version".into());
@@ -230,7 +243,7 @@ pub fn parse(src: &str) -> Result<Mind, String> {
                 to: text(g2, "to")?,
                 at: num(g3, "at")?,
             }),
-            "goal" => m.goals.push(match f.get(1).copied() {
+            "goal" => m.goals.push(match g1.copied() {
                 Some("Rung") => Goal::Rung(num(g2, "rung")?),
                 Some("Skill") => Goal::Skill(num(g2, "skill")?, num(g3, "level")?),
                 Some("Wallet") => Goal::Wallet(num(g2, "wallet")?),
@@ -238,7 +251,11 @@ pub fn parse(src: &str) -> Result<Mind, String> {
                 Some("JoinCorp") => Goal::JoinCorp(text(g2, "profile")?),
                 Some("Claim") => Goal::Claim(num(g2, "system")?),
                 Some("Avenge") => Goal::Avenge(num(g2, "group")?),
-                other => return Err(format!("unknown goal {other:?}")),
+                Some(other) => {
+                    unknown.insert(format!("goal {other}"));
+                    continue;
+                }
+                None => return Err("a goal of no kind".into()),
             }),
             "income" => {
                 let l = Ledger {
@@ -274,14 +291,16 @@ pub fn parse(src: &str) -> Result<Mind, String> {
                 times: num(f.get(4), "times")?,
                 why: text(f.get(5), "reason")?,
             }),
-            other => return Err(format!("unknown row {other:?}")),
+            other => {
+                unknown.insert(other.to_owned());
+            }
         }
     }
     m.name = name.ok_or("no name row")?;
     m.seed = seed.ok_or("no seed row")?;
     (m.career, m.since) = career.ok_or("no career row")?;
     m.traits = Traits::draw(&m.name, m.seed);
-    Ok(m)
+    Ok((m, unknown))
 }
 
 /// Write `m` to its file in `dir` by temp-and-rename, and return the path.
@@ -324,16 +343,23 @@ pub fn load_or_seed(
     };
     let parsed = String::from_utf8(src)
         .map_err(|_| "not UTF-8".to_owned())
-        .and_then(|t| parse(&t))
-        .and_then(|m| {
+        .and_then(|t| parse_with(&t))
+        .and_then(|(m, unknown)| {
             if m.name == name {
-                Ok(m)
+                Ok((m, unknown))
             } else {
                 Err(format!("the file names {:?}", m.name))
             }
         });
     match parsed {
-        Ok(m) => (m, Source::Restored),
+        Ok((m, unknown)) => {
+            if !unknown.is_empty() {
+                eprintln!(
+                    "eve-bot: state file of {name:?}: rows this build does not know are left out: {unknown:?}"
+                );
+            }
+            (m, Source::Restored)
+        }
         Err(why) => (fresh(), Source::Torn(why)),
     }
 }
@@ -437,6 +463,28 @@ mod tests {
         let old = text.replace("regard\t7\t-0.125\t8", "grudge\t7\t0.125\t8");
         assert_ne!(old, text);
         assert_eq!(parse(&old), Ok(m));
+    }
+
+    #[test]
+    fn a_row_of_a_kind_this_build_does_not_know_is_left_out_and_the_rest_is_read() {
+        let m = full();
+        // What a later build may write: a row and a goal of new kinds.
+        let text = render(&m);
+        let n = text.lines().count() - 2;
+        let newer = text
+            .replace("home\t14", "omen\t1\t2\nomen\t3\nhome\t14\ngoal\tRetire\t9")
+            .replace(&format!("end\t{n}"), &format!("end\t{}", n + 3));
+        let (back, unknown) = parse_with(&newer).expect("a whole file");
+        assert_eq!(back, m);
+        let names: Vec<&str> = unknown.iter().map(String::as_str).collect();
+        assert_eq!(names, ["goal Retire", "omen"], "each kind once");
+        assert!(parse_with(&text).expect("a file").1.is_empty());
+        let dir = scratch("newer");
+        let p = save(&dir, &m).unwrap();
+        std::fs::write(&p, &newer).unwrap();
+        let (back, src) = load_or_seed(&dir, &m.name, 999, CAREERS, &Signals::default(), 0);
+        assert_eq!((back, src), (m, Source::Restored));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
