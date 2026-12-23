@@ -28,8 +28,8 @@
 //!   capture at a battlefield go through [`credit`] instead of the system's
 //!   victory points (`fw_capture::tick`) **[A]**.
 //! - Kills score: [`on_kill`] gives [`KILL_POINTS`] to the killer's militia for
-//!   killing a pilot of the other side within [`crate::site::ARRIVAL_RANGE`] of
-//!   the board; NPC kills and capsules do not score **[A]**.
+//!   killing a pilot of the other side on the board's grid
+//!   ([`crate::grid::GRID_ENTER`]); NPC kills and capsules do not score **[A]**.
 //! - A win ([`win`]): [`WON_EVENT`] goes to the characters in the system
 //!   (audience **[A]**), the system's victory points move by
 //!   `facwar::vp_for(68)` toward the winner **[A]**, and the population slot
@@ -450,10 +450,17 @@ pub fn is_won(reg: &Registry, site_id: i64) -> bool {
         .is_some_and(|b| b.won.is_some())
 }
 
+/// Whether `at` is on the grid of a board at `board`. A battlefield's capture
+/// points stand further from its board than a site's arrival range, and the
+/// next room is further than a grid (`combat_site::ROOM_SPACING`).
+fn near(at: [f64; 3], board: [f64; 3]) -> bool {
+    crate::grid::on_grid(at, board, false)
+}
+
 /// **The `kill_hooks::PLAYER` row.** In a warzone system with a live board:
 /// the killer and the victim are enlisted pilots of the system's two sides,
 /// on different ones, the victim's hull is not a capsule, and the killer is
-/// within [`crate::site::ARRIVAL_RANGE`] of the board (the victim's position
+/// on the board's grid ([`near`]; the victim's position
 /// is read, the killer may have left the grid): [`KILL_POINTS`] to the
 /// killer's militia **[A]**. NPC kills do not score **[A]**, and neither does a
 /// drone's final blow (its roster key is no militia pilot) **[A]**.
@@ -487,11 +494,7 @@ pub fn on_kill(reg: &mut Registry, ev: &crate::kill_hooks::KillEvent) {
     let site = reg
         .ext::<State>()
         .boards()
-        .find(|b| {
-            b.system == ev.system
-                && b.won.is_none()
-                && crate::space_state::distance(at, b.position) <= crate::site::ARRIVAL_RANGE
-        })
+        .find(|b| b.system == ev.system && b.won.is_none() && near(at, b.position))
         .map(|b| b.site_id);
     if let Some(site) = site {
         credit(reg, site, kf, KILL_POINTS, ev.when);
@@ -640,11 +643,7 @@ pub fn slash(
             let site = w
                 .ext::<State>()
                 .boards()
-                .find(|b| {
-                    b.system == at.0
-                        && crate::space_state::distance(at.1, b.position)
-                            <= crate::site::ARRIVAL_RANGE
-                })
+                .find(|b| b.system == at.0 && near(at.1, b.position))
                 .map(|b| b.site_id);
             let Some(site) = site else {
                 return say("no battlefield on your grid");
@@ -1051,13 +1050,22 @@ pub(crate) mod tests {
         assert_eq!(bf.score(), KILL_POINTS, "the attacker's kill adds");
         on_kill(&mut bf.reg, &kill_of(fx::ME, fx::YOU, HULL, at(bf.now, 1)));
         assert_eq!(bf.score(), 0, "the occupier's kill subtracts");
+        // At a capture point well past the arrival range, on the same grid.
+        let point = [
+            bf.anchor[0] + 2.0 * crate::site::ARRIVAL_RANGE,
+            bf.anchor[1],
+            bf.anchor[2],
+        ];
+        bf.put(fx::YOU, point);
+        on_kill(&mut bf.reg, &kill_of(fx::YOU, fx::ME, HULL, at(bf.now, 1)));
+        assert_eq!(bf.score(), KILL_POINTS, "a kill at a far capture point");
     }
 
     #[test]
     fn off_grid_non_militia_and_capsule_kills_score_nothing() {
         let mut bf = battlefield(false);
         let far = [
-            bf.anchor[0] + 10.0 * crate::site::ARRIVAL_RANGE,
+            bf.anchor[0] + 2.0 * crate::grid::GRID_ENTER,
             bf.anchor[1],
             bf.anchor[2],
         ];

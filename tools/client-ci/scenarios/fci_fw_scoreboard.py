@@ -40,8 +40,9 @@ or the push is wrong); client thresholds different from the server's
 [A]s: the capture values (60 s, 10 km, 1 point, looping, any ship) are the
 server's `assumed()`, only the cycle is changed here; the win audience is the
 system; the board's capture and kill scoring.  Needs a server with no other
-pilot or bot scoring this battlefield.  Written, not yet run on a client (it
-is in `regress.list`).
+pilot or bot scoring this battlefield.  Run on client 3857798 on
+12-23: 32 of 37, the five fails being this file's desktop walk and the
+command's range; both are fixed, not yet run again.
 """
 
 EOCI_SCENARIO = 'fci_fw_scoreboard'
@@ -1610,7 +1611,8 @@ def eoci_main(EOCI_NAME):
         """The first UI object under `uicore.desktop` called `name` (a bounded
         walk of `.children`).  [A] route: the info panel's section is not
         reachable by a service call."""
-        root = getattr_safe(builtin('uicore'), 'desktop')
+        from carbonui.uicore import uicore
+        root = getattr_safe(uicore, 'desktop')
         if root is None:
             return None
         todo = [root]
