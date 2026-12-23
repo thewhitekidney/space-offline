@@ -1,6 +1,6 @@
 # Status of the reimplementation
 
-**60% proved** (241 of 403) · **96% built** (387 of 403) · 1 parked, not counted.
+**60% proved** (241 of 405) · **96% built** (389 of 405) · 1 parked, not counted.
 
 Latest client wave: **11**, 135 of 136 passed (full).
 
@@ -65,7 +65,9 @@ Latest client wave: **11**, 135 of 136 passed (full).
 ### 3.4 Upwell
 
 - [ ] Reprocessing in a structure: *built-unproved*, reprocessingSvc in a structure uses the reprocessing facility's base yields, the fitted rigs by security band and the hull's bonus, refuses with the client's own keys without the service or the profile's grant, and pays a guest's tax into the owner corporation's Master Wallet; reprocess/structure_tests.rs; no client scenario yet
-- [ ] Structure hull industry bonuses: *built-unproved*, industry/modifier-sources.tsv and industry/target-filters.tsv are two optional bundle files (content_econ.py; absent from a bundle until the coordinator regenerates it, and the server loads without them): the hull's time, material and cost multipliers are read from the type's attributes and sent as HULL 5-tuples; structure_industry::hull_terms; no rig modifiers yet (#59)
+- [ ] Structure hull industry bonuses: *built-unproved*, industry/modifier-sources.tsv and industry/target-filters.tsv are two optional bundle files (content_econ.py; absent from a bundle until the coordinator regenerates it, and the server loads without them): the hull's time, material and cost multipliers are read from the type's attributes and sent as HULL 5-tuples; structure_industry::hull_terms; rigs are the row below (#59)
+- [ ] Structure rig fitting: *built-unproved*, at the controls of a structure a rig is fitted to a rig slot under the right a service module needs, held to the hull's rig size, rig slots and calibration; DestroyFitting destroys it, and it never returns to a hangar; structure_services/tests/rigs.rs; no client scenario yet
+- [ ] Structure engineering rig bonuses: *built-unproved*, fitted rigs change a job's cost, time and materials for the activities and product categories or groups of their filters, scaled by the system's security band, and the facility row carries them as the client's RIG tuples; nothing while the structure is out of service [A]; structure_industry::rig_terms; structure_industry/tests/rigs.rs; no client scenario yet
 - [ ] Moon drills: *built-unproved*, moon_extract.rs world part and moonExtractions (schedule, cancel, resources, corp list): the extraction row, notices 202-204 (oreVolumeByType an integer-keyed dict), the corporation calendar event, the crater on the moon slim, /extraction advance, /world moonyield (default 1, retail); the drill going offline ends it; fci_moon_schedule green on 3857798 on 12-23 (schedule and cancel at the structure). Not built: the chunk, the fracture and the field (#54); FractureChunkWithStructure refuses with ExtractionNotAvailableForFracture
 - [ ] Metenox moon mining: *missing*, no autoMoonMining service
 - [ ] Industry in structures: *built-unproved*, structure_industry.rs, fci_upwell_industry (written, not yet run): a pilot docked in a structure with an online industry service module (Standup Manufacturing Plant, laboratory, reactor) gets a facility row whose typeID is the structure's type, tax None and serviceAccess {service: rate}; only the online services' activities are listed, FACILITY_ACTIVITY (33) and FACILITY_DENIED (41) refuse the rest; the owner corp pays 0 and a guest the lowest profile rate of its groups [A] A11, credited to the owner corp's Master Wallet as a transfer (the rest of the fee is a sink); a finished job is never cancelled by an unfit; a job pauses when its service goes offline and resumes with the lost time added, and is cancelled when its module is unfitted [A] A12 (paused-job notifications 210/211 wait on the structure notification module); a structure with no online industry module has no facility, as before (#56)
@@ -224,7 +226,7 @@ Latest client wave: **11**, 135 of 136 passed (full).
 | Modules | 14 | 5 | 0 | 0 | 0 |
 | Market and wallet | 24 | 12 | 0 | 0 | 0 |
 | Bots | 11 | 49 | 2 | 0 | 1 |
-| Industry and mining | 18 | 6 | 0 | 1 | 0 |
+| Industry and mining | 18 | 8 | 0 | 1 | 0 |
 | Corp and social | 19 | 8 | 2 | 0 | 0 |
 | Fleet | 11 | 0 | 0 | 0 | 0 |
 | Sovereignty | 7 | 6 | 1 | 0 | 0 |
@@ -534,7 +536,7 @@ Closed by default; each line says how much of the system is proved.
 
 </details>
 
-<details><summary><b>Industry and mining</b>: 18 of 25 proved, 7 open</summary>
+<details><summary><b>Industry and mining</b>: 18 of 27 proved, 9 open</summary>
 
 - [x] Mining and the mining hold: *client-proved* (build 3670638, 2026-11-07), fci_mining_hold W10
 - [x] Ice: *client-proved* (build 3670638, 2026-11-07), fci_x_ice W10
@@ -553,7 +555,9 @@ Closed by default; each line says how much of the system is proved.
 - [x] Ancient salvage: *client-proved* (build 3670638, 2026-11-07), fci_t3_salvage W10
 - [x] Motherlode announced to the pilot: *client-proved* (build 3670638, 2026-11-07), fci_motherlode W10
 - [x] Installing an industry job: *client-proved* (build 3670638, 2026-11-07), fci_industry_job W10. Red in wave 8
-- [ ] Structure hull industry bonuses: *built-unproved*, industry/modifier-sources.tsv and industry/target-filters.tsv are two optional bundle files (content_econ.py; absent from a bundle until the coordinator regenerates it, and the server loads without them): the hull's time, material and cost multipliers are read from the type's attributes and sent as HULL 5-tuples; structure_industry::hull_terms; no rig modifiers yet (#59)
+- [ ] Structure hull industry bonuses: *built-unproved*, industry/modifier-sources.tsv and industry/target-filters.tsv are two optional bundle files (content_econ.py; absent from a bundle until the coordinator regenerates it, and the server loads without them): the hull's time, material and cost multipliers are read from the type's attributes and sent as HULL 5-tuples; structure_industry::hull_terms; rigs are the row below (#59)
+- [ ] Structure rig fitting: *built-unproved*, at the controls of a structure a rig is fitted to a rig slot under the right a service module needs, held to the hull's rig size, rig slots and calibration; DestroyFitting destroys it, and it never returns to a hangar; structure_services/tests/rigs.rs; no client scenario yet
+- [ ] Structure engineering rig bonuses: *built-unproved*, fitted rigs change a job's cost, time and materials for the activities and product categories or groups of their filters, scaled by the system's security band, and the facility row carries them as the client's RIG tuples; nothing while the structure is out of service [A]; structure_industry::rig_terms; structure_industry/tests/rigs.rs; no client scenario yet
 - [x] A planetary colony: *client-proved* (build 3670638, 2026-11-07), fci_pi_colony W10
 - [x] Invention: *client-proved* (build 3670638, 2026-11-07), fci_invention 2026-11-04 (40 checks, 8 runs at 60x: the job carries the requested runs, T2 copies with the quoted ME, TE and runs, the source copy used up, a second CompleteJob refused); unit tests
 - [x] Reactions: *client-proved* (build 3670638, 2026-11-07), fci_reactions 11-03
