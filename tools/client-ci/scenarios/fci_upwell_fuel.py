@@ -1635,7 +1635,16 @@ def eoci_main(EOCI_NAME):
     def make_item(label, type_id, qty):
         """`/createitem` a stack and wait for it in the hangar."""
         gm_check('GM: /createitem ' + label, '/createitem %d %d' % (type_id, qty))
-        row, _w = wait_for(lambda: find_hangar_item(type_id, timeout_ms=1000)[0], timeout_ms=20000)
+        def in_hangar():
+            # At a structure's controls the same list carries its bays: only
+            # the hangar flag is the hangar.
+            ok, rows = hangar_items()
+            for r in ((rows or []) if ok else []):
+                if (getattr_safe(r, 'typeID') == type_id
+                        and getattr_safe(r, 'flagID') == FLAG_HANGAR):
+                    return r
+            return None
+        row, _w = wait_for(in_hangar, timeout_ms=20000)
         precondition(label + ' shows in the hangar', row is not None)
         return row
 
