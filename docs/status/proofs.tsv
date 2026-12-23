@@ -27,9 +27,10 @@ fci_bot_ewar_aim	3670638	2026-11-07
 fci_bot_hic_camp	3670638	2026-11-07
 fci_bot_mjd	3670638	2026-11-07
 fci_bot_smartbomb	3670638	2026-11-07
+fci_bot_str_siege	3857798	2026-12-23
 fci_bounty	3670638	2026-11-07
 fci_bubble	3670638	2026-11-07
-fci_bursts	3670638	2026-11-07
+fci_bursts	3857798	2026-12-23
 fci_c6b	3670638	2026-11-07
 fci_calendar	3670638	2026-11-07
 fci_char_certs	3670638	2026-11-07
@@ -114,6 +115,7 @@ fci_mining_hold	3670638	2026-11-07
 fci_mjd	3670638	2026-11-07
 fci_mn_d	3670638	2026-11-07
 fci_mobile_bubble	3670638	2026-11-07
+fci_moon_schedule	3857798	2026-12-23
 fci_motherlode	3670638	2026-11-07
 fci_mtu	3670638	2026-11-07
 fci_mutaplasmid_fit	3857798	2026-12-23
