@@ -1,6 +1,6 @@
 # Status of the reimplementation
 
-**61% proved** (241 of 397) · **96% built** (381 of 397) · 1 parked, not counted.
+**60% proved** (241 of 403) · **96% built** (387 of 403) · 1 parked, not counted.
 
 Latest client wave: **11**, 135 of 136 passed (full).
 
@@ -17,6 +17,7 @@ Latest client wave: **11**, 135 of 136 passed (full).
 ### 3.1 Prove what landed
 
 - [ ] A build 3857798 client's crimewatch lookup of another pilot's corporation, alliance and militia is answered (charMgr.GetCurrentOrganizationInfo): *built-unproved*, service/character.rs answers it with GetPublicInfo's KeyVal (the three keys crimewatch reads unguarded [V], T3.2 read of #319); test get_current_organization_info_answers_the_three_keys_crimewatch_reads
+- [ ] Ship maintenance bay in space: launch a ship from the bay and scoop an abandoned hull into it: *built-unproved*, unit tests (ship_config/tests/in_space.rs); no client run
 - [ ] A GM /giveskill all [level] raises every skill to a level (default 5, 1 to 5) on any world, not only a --dev one: *built-unproved*, slash.rs giveskill_all: the bundle's whole skill table (the set /devskills all5 uses), never lowers a trained level, told as a bulk change (forced refresh and an empty skills-changed dict, as /givestarterskills) and to dogma by a brain update; level clamped 1..5; tests giveskill_all_puts_every_skill_at_five_on_a_normal_world, giveskill_all_takes_a_level_and_never_lowers_one, giveskill_all_with_nothing_to_raise_pushes_nothing, giveskill_all_clamps_its_level_to_one_through_five, giveskill_all_refuses_a_bad_level; no client run yet
 - [ ] Maintenance bots repair the ship or drone they are ordered onto, at the end of each cycle, as help under crimewatch: *built-unproved*, drones.rs engage and drones/utility.rs repair_cycle; drones/utility_tests.rs (invented ids); that the client draws the repair beam from the OnSpecialFX is [I]; no client scenario yet
 - [ ] Salvage drones salvage a named wreck, or the pilot's own wrecks one after another: *built-unproved*, drones/utility.rs salvage and salvage_cycle over salvage.rs work_wreck (the salvager module's attempt); drones/utility_tests.rs; no client scenario yet
@@ -188,9 +189,14 @@ Latest client wave: **11**, 135 of 136 passed (full).
 
 ### 3.9 Corp and social depth
 
-- [ ] The fleet window's Regroup button brings the members who accept regroups to the commander: *built-unproved*, fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; test a_regroup_calls_the_members_who_are_here_and_accept_it; no client run yet
-- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet; a corporation container is not served yet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
-- [ ] Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members: *built-unproved*, mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters; unit tests; no client run yet
+- [ ] The fleet window's Regroup button brings the members who accept regroups to the commander: *built-unproved*, fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; only a fleet, wing or squad commander calls it, and a member already in warp is left alone; tests a_regroup_calls_the_members_who_are_here_and_accept_it, a_boss_without_a_command_seat_regroups_nobody; no client run yet
+- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs get_settings, set_settings (ALSCConfigGet, ALSCConfigSet, both the owner's; a corporation container is not served yet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
+- [ ] Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members: *built-unproved*, mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters (a limit of ids per call [A], one row per character); unit tests; no client run yet
+- [ ] Corp tools: asset search: *built-unproved*, service/corp_office.rs search_assets; tests a_search_*. No client run yet
+- [ ] Corp tools: deliver to corp member: *built-unproved*, service/corp_office.rs deliver_to_corp_member; tests a_delivery_*, a_corporation_item_is_delivered_only_under_the_take_role. No client run yet
+- [ ] Corp tools: welcome mail and Home tab switches: *built-unproved*, service/corp.rs set_welcome_mail, greet, register_switch; mail.rs corp_audience; tests a_joiner_is_sent_the_welcome_mail_*, a_restricted_corporation_*. Accepting structures is stored only; no client run yet
+- [ ] Corp tools: headquarters: *built-unproved*, service/corp.rs move_hq; test a_director_docked_in_a_station_moves_the_headquarters. NPC stations only; HQ roles are not applied; no client run yet
+- [ ] Corp tools: member auditing: *built-unproved*, service/corp.rs audit_member; tests an_audit_*. Joins and leaves; role changes are not recorded yet; no client run yet
 - [ ] Recruitment adverts and corp finder: *partial*, fci_corp_ads (regress-w30a, two clients): A posts an advert, B finds it in the corp finder and applies, A sees the application; corp_rec.rs; the bot side is built-unproved (#152: bot CEOs post an advert while their corp has room and remove it when full; corpless bots search the finder and apply to an advertising bot corp, else the old pick; eve-bot corp_ads.rs, corpmind.rs Plan::Adverts/Plan::Find; open offers count toward a full corp; tests/bots/corp_ads.rs drives tend and find over a socket, including an open offer taking the advert down; society-report counts adverts and finder applications); no soak has shown it yet. The panels no longer fail
 - [ ] Voting: *partial*, fci_corp_votes (regress-w28a, two clients): a Director proposes, two shareholders vote by snapshot weight, a repeat vote and a member's proposal are refused; corp_votes.rs (expiry and result unit-tested); a won CEO vote whose yes holds more than half the issued shares hands over the CEO seat ([A] quorum; corp_votes.rs take_due/ceo_quorum_met, service/corp_votes.rs settle, unit tests; fci_corp_votes step 6 green 11-15: a GM /vote close ends the vote inside the run and the seat changes hands); a won kick vote is a sanctioned action the CEO puts in effect: fci_corp_votes step 7 (CreateVote, vote, /vote close, GetCorpSanctionedActions, ActivateSanctionedAction expels the member, a second Activate refused) green 11-16 through CreateVote (A 32/32, B 36/36); the expelled pilot's own sight of the open case is not proved; a won share-issue vote the CEO puts in effect raises the issued shares and credits them to the corporation's own holding ([A] new shares go to the corp itself; corp_shares.rs create, service/corp_votes.rs activate_sanctioned, unit tests, built-unproved); the CEO quorum counts only shares that can vote, issued less the corp's own holding ([A]; corp_votes.rs ceo_quorum_met); a share vote naming under one share is refused at creation; blueprint lock or unlock refused until built. Research report r-corp-social says keep it last
 
@@ -214,12 +220,12 @@ Latest client wave: **11**, 135 of 136 passed (full).
 | Login and sessions | 9 | 5 | 0 | 0 | 0 |
 | Space and movement | 14 | 1 | 0 | 1 | 0 |
 | Combat | 31 | 16 | 0 | 0 | 0 |
-| Fitting and ships | 14 | 7 | 0 | 0 | 0 |
+| Fitting and ships | 14 | 8 | 0 | 0 | 0 |
 | Modules | 14 | 5 | 0 | 0 | 0 |
 | Market and wallet | 24 | 12 | 0 | 0 | 0 |
 | Bots | 11 | 49 | 2 | 0 | 1 |
 | Industry and mining | 18 | 6 | 0 | 1 | 0 |
-| Corp and social | 19 | 3 | 2 | 0 | 0 |
+| Corp and social | 19 | 8 | 2 | 0 | 0 |
 | Fleet | 11 | 0 | 0 | 0 | 0 |
 | Sovereignty | 7 | 6 | 1 | 0 | 0 |
 | Upwell structures | 15 | 2 | 2 | 1 | 0 |
@@ -368,7 +374,7 @@ Closed by default; each line says how much of the system is proved.
 
 </details>
 
-<details><summary><b>Fitting and ships</b>: 14 of 21 proved, 7 open</summary>
+<details><summary><b>Fitting and ships</b>: 14 of 22 proved, 8 open</summary>
 
 - [x] Fit and online modules: *client-proved* (build 3670638, 2026-11-07), fci_t3_d W10, fci_x_rig W10
 - [x] Rigs: *client-proved* (build 3670638, 2026-11-07), fci_x_rig W10
@@ -378,6 +384,7 @@ Closed by default; each line says how much of the system is proved.
 - [x] Ship sheet and ship tree: *client-proved* (build 3670638, 2026-11-07), fci_ship_sheet W10, fci_ship_tree W10
 - [x] Skill gates on boarding, fitting and onlining: *client-proved* (build 3670638, 2026-11-07), fci_skillgate W10
 - [x] Eject and board; an abandoned ship stays in space: *client-proved* (build 3662168, 2026-11-02), fci_board_eject W10
+- [ ] Ship maintenance bay in space: launch a ship from the bay and scoop an abandoned hull into it: *built-unproved*, unit tests (ship_config/tests/in_space.rs); no client run
 - [x] Rename a ship, notes, jettison: *client-proved* (build 3670638, 2026-11-07), fci_gaps2 W10
 - [x] Multi-fit window: fit N ships from the hangar or a container: *client-proved* (build 3857798, 2026-12-23), fci_fitfix 11-02
 - [x] The server refuses a module the hull cannot fit: *client-proved* (build 3670638, 2026-11-07), fci_fit_refuse 2026-11-04 (43 checks: a second Damage Control refused with CantFitTooManyByGroup and left in the hangar; a power-hungry module fits offline and its online is refused with NotEnoughPower); unit tests
@@ -557,7 +564,7 @@ Closed by default; each line says how much of the system is proved.
 
 </details>
 
-<details><summary><b>Corp and social</b>: 19 of 24 proved, 5 open</summary>
+<details><summary><b>Corp and social</b>: 19 of 29 proved, 10 open</summary>
 
 - [x] Found a corp and an alliance: *client-proved* (build 3670638, 2026-11-07), fci_corp_alliance W10
 - [x] Corporation assets window: *client-proved* (build 3670638, 2026-11-07), fci_corp_assets W10
@@ -565,9 +572,14 @@ Closed by default; each line says how much of the system is proved.
 - [x] Corp bulletins: *client-proved* (build 3670638, 2026-11-07), fci_settings_bulletins W10
 - [x] Share links: *client-proved* (build 3670638, 2026-11-07), fci_share_links W10
 - [x] Local chat and private conversations: *client-proved* (build 3857798, 2026-12-23), fci_chat_two W10
-- [ ] The fleet window's Regroup button brings the members who accept regroups to the commander: *built-unproved*, fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; test a_regroup_calls_the_members_who_are_here_and_accept_it; no client run yet
-- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet; a corporation container is not served yet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
-- [ ] Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members: *built-unproved*, mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters; unit tests; no client run yet
+- [ ] The fleet window's Regroup button brings the members who accept regroups to the commander: *built-unproved*, fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; only a fleet, wing or squad commander calls it, and a member already in warp is left alone; tests a_regroup_calls_the_members_who_are_here_and_accept_it, a_boss_without_a_command_seat_regroups_nobody; no client run yet
+- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs get_settings, set_settings (ALSCConfigGet, ALSCConfigSet, both the owner's; a corporation container is not served yet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
+- [ ] Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members: *built-unproved*, mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters (a limit of ids per call [A], one row per character); unit tests; no client run yet
+- [ ] Corp tools: asset search: *built-unproved*, service/corp_office.rs search_assets; tests a_search_*. No client run yet
+- [ ] Corp tools: deliver to corp member: *built-unproved*, service/corp_office.rs deliver_to_corp_member; tests a_delivery_*, a_corporation_item_is_delivered_only_under_the_take_role. No client run yet
+- [ ] Corp tools: welcome mail and Home tab switches: *built-unproved*, service/corp.rs set_welcome_mail, greet, register_switch; mail.rs corp_audience; tests a_joiner_is_sent_the_welcome_mail_*, a_restricted_corporation_*. Accepting structures is stored only; no client run yet
+- [ ] Corp tools: headquarters: *built-unproved*, service/corp.rs move_hq; test a_director_docked_in_a_station_moves_the_headquarters. NPC stations only; HQ roles are not applied; no client run yet
+- [ ] Corp tools: member auditing: *built-unproved*, service/corp.rs audit_member; tests an_audit_*. Joins and leaves; role changes are not recorded yet; no client run yet
 - [x] Contacts and standings shown: *client-proved* (build 3670638, 2026-11-07), fci_r_rel_3 W10, fci_rel_fix W10
 - [x] Mail from bots parsed and shown: *client-proved* (build 3670638, 2026-11-07), fci_doc_6 W10, fci_r_rel_4 W10
 - [x] Coalitions and wars set by bot alliances: *client-proved* (build 3670638, 2026-11-07), fci_r_rel_5 W10

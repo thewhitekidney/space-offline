@@ -122,7 +122,8 @@ text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}
 <rect x="270.8" y="61.5" width="3" height="3" class="built"/>
 <rect x="274.8" y="61.5" width="3" height="3" class="built"/>
 <rect x="278.8" y="61.5" width="3" height="3" class="built"/>
-<text x="286.8" y="66.0" class="s xs">14/21</text>
+<rect x="282.8" y="61.5" width="3" height="3" class="built"/>
+<text x="290.8" y="66.0" class="s xs">14/22</text>
 <text x="16.0" y="82.0" class="t">Modules</text>
 <rect x="198.8" y="77.5" width="3" height="3" class="proved"/>
 <rect x="202.8" y="77.5" width="3" height="3" class="proved"/>
@@ -297,9 +298,14 @@ text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}
 <rect x="274.8" y="157.5" width="3" height="3" class="built"/>
 <rect x="278.8" y="157.5" width="3" height="3" class="built"/>
 <rect x="282.8" y="157.5" width="3" height="3" class="built"/>
-<rect x="287.3" y="158.0" width="2" height="2" fill="none" class="part-o"/><rect x="286.8" y="159.0" width="3" height="1.5" class="part-f"/>
-<rect x="291.3" y="158.0" width="2" height="2" fill="none" class="part-o"/><rect x="290.8" y="159.0" width="3" height="1.5" class="part-f"/>
-<text x="298.8" y="162.0" class="s xs">19/24</text>
+<rect x="286.8" y="157.5" width="3" height="3" class="built"/>
+<rect x="290.8" y="157.5" width="3" height="3" class="built"/>
+<rect x="294.8" y="157.5" width="3" height="3" class="built"/>
+<rect x="298.8" y="157.5" width="3" height="3" class="built"/>
+<rect x="302.8" y="157.5" width="3" height="3" class="built"/>
+<rect x="307.3" y="158.0" width="2" height="2" fill="none" class="part-o"/><rect x="306.8" y="159.0" width="3" height="1.5" class="part-f"/>
+<rect x="311.3" y="158.0" width="2" height="2" fill="none" class="part-o"/><rect x="310.8" y="159.0" width="3" height="1.5" class="part-f"/>
+<text x="318.8" y="162.0" class="s xs">19/29</text>
 <text x="16.0" y="178.0" class="t">Fleet</text>
 <rect x="198.8" y="173.5" width="3" height="3" class="proved"/>
 <rect x="202.8" y="173.5" width="3" height="3" class="proved"/>
