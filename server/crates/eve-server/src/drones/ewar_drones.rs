@@ -21,51 +21,39 @@ pub(super) fn may_hold(w: &Registry, d: &Drone, target: i64) -> bool {
             && !crate::cloak::is_cloaked(w, target))
 }
 
-/// Every drone holding some target now, with that target.
-fn holding(w: &Registry) -> impl Iterator<Item = (&Drone, i64)> {
-    w.modules()
-        .drones()
-        .iter()
-        .filter(|d| matches!(d.kind.role, Role::Ewar(_)))
-        .filter_map(|d| Some((d, d.firing?)))
-}
-
-/// The balls electronic warfare drones are holding.
-pub(crate) fn ewar_targets(w: &Registry) -> Vec<i64> {
-    holding(w).map(|(_, t)| t).collect()
-}
-
-/// The drones holding `target`, each as a running effect: the owner's, from
-/// the drone's ball.
-pub(crate) fn ewar_running(w: &Registry, target: i64) -> Vec<Running> {
-    holding(w)
-        .filter(|(_, t)| *t == target)
-        .map(|(d, t)| {
-            let (guid, is_offensive) = d.kind.role.fx();
-            let period = d.kind.weapon_period().max(1);
-            Running {
-                character_id: d.owner_id,
-                ship_id: d.id,
-                module_id: d.id,
-                type_id: d.kind.type_id,
-                effect: Effect {
-                    effect_id: effect_of(w, d.kind.type_id),
-                    name: "",
-                    category: crate::modules::CATEGORY_TARGET,
-                    guid,
-                    is_offensive,
-                    duration_attribute: d.kind.role.cycle_attribute(),
-                    warp_safe: None,
-                },
-                target_id: Some(t),
-                started: d.next_shot_at - d.cycles * period,
-                period,
-                repeat: 1000,
-                cycles: d.cycles,
-                stop_at: None,
-            }
-        })
-        .collect()
+/// Every drone holding some target now, as a running effect (the owner's,
+/// from the drone's ball), by the ball it holds.
+pub(crate) fn ewar_running(w: &Registry) -> BTreeMap<i64, Vec<Running>> {
+    let mut by_target: BTreeMap<i64, Vec<Running>> = BTreeMap::new();
+    for d in w.modules().drones().iter() {
+        let (Role::Ewar(_), Some(t)) = (d.kind.role, d.firing) else {
+            continue;
+        };
+        let (guid, is_offensive) = d.kind.role.fx();
+        let period = d.kind.weapon_period().max(1);
+        by_target.entry(t).or_default().push(Running {
+            character_id: d.owner_id,
+            ship_id: d.id,
+            module_id: d.id,
+            type_id: d.kind.type_id,
+            effect: Effect {
+                effect_id: effect_of(w, d.kind.type_id),
+                name: "",
+                category: crate::modules::CATEGORY_TARGET,
+                guid,
+                is_offensive,
+                duration_attribute: d.kind.role.cycle_attribute(),
+                warp_safe: None,
+            },
+            target_id: Some(t),
+            started: d.next_shot_at - d.cycles * period,
+            period,
+            repeat: 1000,
+            cycles: d.cycles,
+            stop_at: None,
+        });
+    }
+    by_target
 }
 
 fn effect_of(w: &Registry, type_id: i64) -> i64 {
@@ -117,6 +105,7 @@ mod tests {
     const NEUT_REACH: f64 = 4_000.0;
     const JAM_MS: i64 = 9_000;
     const JAM_REACH: f64 = 3_000.0;
+    const JAM_LASTS_MS: i64 = 2_000;
     /// Bob's sensor strength; the jammer's is far above it, so it always
     /// jams.
     const SENSOR: f64 = 10.0;
@@ -150,24 +139,39 @@ mod tests {
                 JAMMER,
                 639,
                 EFFECT_EWAR_ECM,
-                &format!("239=1000.0;929={JAM_MS}.0;936={JAM_REACH}"),
+                &format!("239=1000.0;929={JAM_MS}.0;936={JAM_REACH};2822={JAM_LASTS_MS}.0"),
                 "Fixture Jammer",
             ),
         ]
         .concat();
-        // An energy warfare resistance of 1 is the attribute's default.
+        // A resistance of 1 is each resistance attribute's default.
         content_of(&format!(
-            "{rows}attribute\t{}\t1.0\tenergyWarfareResistance\n",
+            "{rows}attribute\t{}\t1.0\tenergyWarfareResistance\n\
+             attribute\t{ECM_RESISTANCE}\t1.0\tECMResistance\n",
             ew::ENERGY_RESISTANCE
         ))
     }
 
     /// Bob's sensors, and the fitted web's strength.
-    struct Fix;
+    struct Fix {
+        /// Bob's ECM resistance, if any.
+        resist: Option<f64>,
+    }
+
+    const PLAIN: Fix = Fix { resist: None };
+    /// `ECMResistance`.
+    const ECM_RESISTANCE: i64 = 2253;
 
     impl Data for Fix {
         fn ship_attr(&self, _: &Registry, ship_id: i64, attribute_id: i64) -> Option<f64> {
-            (ship_id == BOB_SHIP && attribute_id == ew::SCAN_LADAR).then_some(SENSOR)
+            if ship_id != BOB_SHIP {
+                return None;
+            }
+            match attribute_id {
+                ew::SCAN_LADAR => Some(SENSOR),
+                ECM_RESISTANCE => self.resist,
+                _ => None,
+            }
         }
 
         fn module_attr(&self, _: &Registry, r: &Running, attribute_id: i64) -> Option<f64> {
@@ -185,7 +189,7 @@ mod tests {
 
     fn step(reg: &mut Registry, at: BlueTime) {
         tick(reg, at);
-        crate::ewar::reconcile(reg, at, &Fix);
+        crate::ewar::reconcile(reg, at, &PLAIN);
     }
 
     fn engage_bob(reg: &mut Registry, ids: &[i64]) {
@@ -355,8 +359,30 @@ mod tests {
         assert!(reg.locks_mut().add(BOB_SHIP, ALICE_SHIP));
         step(&mut reg, now + 1);
         assert!(!reg.locks().targets_of(BOB_SHIP).is_empty(), "same cycle");
+        // The jam ends before the cycle does, and is not rolled again in it.
+        let over = now + JAM_LASTS_MS * BLUE_PER_MS;
+        assert!(crate::ewar::jammed_at(&reg, BOB_SHIP, over - 1));
+        assert!(!crate::ewar::jammed_at(&reg, BOB_SHIP, over));
+        step(&mut reg, over);
+        assert_eq!(icons(&mut reg, "OnEwarEnd"), [ids[0]]);
+        step(&mut reg, over + 1);
+        assert!(!crate::ewar::jammed_at(&reg, BOB_SHIP, over + 1));
+        assert!(!reg.locks().targets_of(BOB_SHIP).is_empty(), "same cycle");
         step(&mut reg, now + period);
         assert!(reg.locks().targets_of(BOB_SHIP).is_empty(), "the next one");
+    }
+
+    #[test]
+    fn a_ship_that_resists_ecm_is_not_jammed_by_a_drone() {
+        let (mut reg, ids) = world(&[(JAMMER, 1)]);
+        let now = crate::pyutil::filetime_now();
+        assert!(reg.locks_mut().add(BOB_SHIP, ALICE_SHIP));
+        engage_bob(&mut reg, &ids);
+        tick(&mut reg, now);
+        let immune = Fix { resist: Some(0.0) };
+        crate::ewar::reconcile(&mut reg, now, &immune);
+        assert!(!crate::ewar::jammed_at(&reg, BOB_SHIP, now));
+        assert!(!reg.locks().targets_of(BOB_SHIP).is_empty());
     }
 
     #[test]

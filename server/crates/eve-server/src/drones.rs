@@ -58,7 +58,7 @@ use std::time::Duration;
 mod ewar_drones;
 mod utility;
 
-pub(crate) use ewar_drones::{ewar_attribute, ewar_running, ewar_targets};
+pub(crate) use ewar_drones::{ewar_attribute, ewar_running};
 
 /// `const.flagDroneBay` (`inventorycommon/const`) **[V]**; also
 /// `invCtrl.ShipDroneBay.locationFlag` (`invControllers.py:809`) **[V]**.
@@ -3301,12 +3301,17 @@ fn abandon(w: &mut Registry, id: i64) {
         },
         _ => Edit::Destroy { item_id: id },
     };
+    let goes_home = matches!(edit, Edit::Move { .. });
     let Some((_, held)) = apply_held(w, &[edit]) else {
         crate::outln!("[drones] drone {id} could not be taken out of space");
         return;
     };
     if let Some(t) = d.firing {
         fx(w, Via::Clock, &d, t, false);
+    }
+    // Taken home hurt, it stays hurt, as a scooped drone does.
+    if goes_home {
+        stash_damage(w, id);
     }
     let to_park = audience(w, d.solar_system_id);
     crate::targeting::left_space(

@@ -54,8 +54,17 @@ pub(super) fn repair_cycle(w: &mut Registry, d: &Drone, target: i64, now: BlueTi
     .and_then(|id| crate::remote_rep::target_attr(w, &crate::tackle::Live, target, id as i64))
     .unwrap_or(1.0);
     let amount = d.kind.power * resist.max(0.0);
-    let healed = crate::remote_rep::heal(w, target, layer, amount, now);
+    let (healed, change) = crate::remote_rep::mend_layer(w, target, layer, amount, now);
     if healed > 0.0 {
+        // The combat line before the bars, as a remote repair module's
+        // (`crate::remote_rep`).
+        if let Some(to) = w.roster().by_ship(target).map(|p| p.character_id) {
+            let source = (d.owner_id, d.controller_id, d.kind.type_id);
+            crate::remote_rep::tell_assist(w, source, to, target, Some(layer), healed);
+        }
+        if let Some(change) = change {
+            crate::remote_rep::announce_layer(w, target, change, now);
+        }
         crate::crimewatch::assistance(w, d.owner_id, target, now, now);
         crate::npc_threat::assisted(w, d.controller_id, target, healed, now);
     }

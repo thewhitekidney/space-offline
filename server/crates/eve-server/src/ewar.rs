@@ -174,6 +174,9 @@ pub mod attr {
     /// `remoteResistanceID`: on the module, the target attribute that
     /// resists it.
     pub const RESISTANCE_ID: i64 = 2138;
+    /// `ecmJamDuration`, ms: how long a jam lasts when that is shorter than
+    /// the cycle (the ECM drones') [V typedata].
+    pub const JAM_DURATION: i64 = 2822;
     /// A tracking disruptor's or computer's bonus to a turret's `maxRange`
     /// (54), `falloff` (158) and `trackingSpeed` (160) [V
     /// `weaponDisruptionUtil`]; the bonus attributes are the module's own.
@@ -451,6 +454,10 @@ fn weight_of(
     // A player neutralizer or nosferatu names no resistance (no 2138): the
     // target's 2045 stands in [V typedata].
     let named = named.or(energy.then_some(attr::ENERGY_RESISTANCE));
+    // An ECM drone names none either: the ECM resistance the modules name
+    // (`ECMResistance`) stands in [V typedata].
+    let ecm_drone = drone && Kind::of_source(r.effect.effect_id) == Some(Kind::Ecm);
+    let named = named.or(ecm_drone.then_some(BURST_RESISTANCE));
     let resist = named
         .and_then(|id| target_attr(w, d, target.ship_id, id))
         .unwrap_or(1.0);
@@ -484,6 +491,24 @@ pub fn energy_resistance(w: &Registry, d: &dyn Data, ship: i64) -> f64 {
 
 /// Every effect of the ten kinds holding against `ship` at `now`.
 pub fn held(w: &Registry, ship: i64, now: BlueTime, d: &dyn Data) -> Vec<Held> {
+    let drones = crate::drones::ewar_running(w);
+    held_with(
+        w,
+        ship,
+        now,
+        d,
+        drones.get(&ship).map_or(&[], Vec::as_slice),
+    )
+}
+
+/// [`held`] with the drones holding `ship` already picked out.
+fn held_with(
+    w: &Registry,
+    ship: i64,
+    now: BlueTime,
+    d: &dyn Data,
+    drones: &[Running],
+) -> Vec<Held> {
     let Some(target) = w.roster().by_ship(ship).copied() else {
         return Vec::new();
     };
@@ -493,7 +518,7 @@ pub fn held(w: &Registry, ship: i64, now: BlueTime, d: &dyn Data) -> Vec<Held> {
     }
     let d = &WithDrones(d);
     let mut sources = w.modules().running_against(ship);
-    sources.extend(crate::drones::ewar_running(w, ship));
+    sources.extend_from_slice(drones);
     sources
         .into_iter()
         .filter_map(|r| {
@@ -1121,13 +1146,13 @@ pub fn tick(w: &mut Registry, _: std::time::Instant, now: BlueTime) {
 }
 
 /// Every ship an effect of the ten kinds is aimed at.
-fn targets(w: &Registry) -> BTreeSet<i64> {
+fn targets(w: &Registry, drones: &BTreeMap<i64, Vec<Running>>) -> BTreeSet<i64> {
     w.modules()
         .running_all()
         .into_iter()
         .filter(|r| is_ewar(r.effect.effect_id))
         .filter_map(|r| r.target_id)
-        .chain(crate::drones::ewar_targets(w))
+        .chain(drones.keys().copied())
         .collect()
 }
 
@@ -1137,14 +1162,17 @@ fn targets(w: &Registry) -> BTreeSet<i64> {
 pub fn reconcile(w: &mut Registry, now: BlueTime, d: &dyn Data) {
     let d: &dyn Data = &WithDrones(d);
     bursts(w, now, d);
-    let mut ships = targets(w);
+    // The drones are read once: nothing below changes them.
+    let drones = crate::drones::ewar_running(w);
+    let mut ships = targets(w, &drones);
     ships.extend(w.ext::<Ewars>().ships.keys().copied());
     for ship in ships {
-        reconcile_ship(w, ship, now, d);
+        let held_by = drones.get(&ship).map_or(&[][..], Vec::as_slice);
+        reconcile_ship(w, ship, now, d, held_by);
     }
 }
 
-fn reconcile_ship(w: &mut Registry, ship: i64, now: BlueTime, d: &dyn Data) {
+fn reconcile_ship(w: &mut Registry, ship: i64, now: BlueTime, d: &dyn Data, drones: &[Running]) {
     let before = w.ext::<Ewars>().ships.get(&ship).cloned();
     let Some(key) = w.roster().by_ship(ship).map(|p| p.character_id) else {
         // Gone (docked, jumped, died, logged off): the session change
@@ -1153,7 +1181,7 @@ fn reconcile_ship(w: &mut Registry, ship: i64, now: BlueTime, d: &dyn Data) {
         return;
     };
     let pilot = w.character(key).is_some().then_some(key);
-    let found = held(w, ship, now, d);
+    let found = held_with(w, ship, now, d, drones);
     if found.is_empty() && before.is_none() {
         return;
     }
@@ -1212,7 +1240,18 @@ fn reconcile_ship(w: &mut Registry, ship: i64, now: BlueTime, d: &dyn Data) {
         if crate::drone_skills::roll(r.module_id, r.cycles, SALT) >= chance {
             continue;
         }
-        let until = r.next_boundary();
+        // The cycle running ends at the boundary; a jam with a duration of
+        // its own ends that long after the cycle started, if sooner.
+        let mut until = r.next_boundary();
+        if let Some(ms) = d
+            .module_attr(w, &r, attr::JAM_DURATION)
+            .filter(|ms| *ms > 0.0)
+        {
+            until = until.min(until - r.period + ms as i64 * MSEC);
+        }
+        if until <= now {
+            continue;
+        }
         let icon: Icon = (r.ship_id, r.module_id, h.kind.jamming());
         told.jams.insert(icon, until);
         break_locks(w, ship, key);
@@ -1270,7 +1309,9 @@ fn reconcile_ship(w: &mut Registry, ship: i64, now: BlueTime, d: &dyn Data) {
         w.advance_character(key);
     }
     told.factors = now_factors;
-    let idle = told.is_idle();
+    // A source still on the ship keeps its counted cycles, so a jam that
+    // ended (or a roll that lost) is not rolled again in the same cycle.
+    let idle = found.is_empty() && told.is_idle();
     {
         let slot = &mut w.ext_mut::<Ewars>().ships;
         if idle {

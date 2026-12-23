@@ -392,18 +392,15 @@ fn assistance_message(layer: Option<Layer>, target_side: bool) -> &'static str {
 /// Tell both pilots of a remote assist what it was: `amount` restored, the
 /// other ship as `specialObject` and the module's type as `type` `[V,
 /// dogma/combatLogMessages.SendCombatLogAmountMessage]`.
-fn tell_assist(
+pub(crate) fn tell_assist(
     w: &mut Registry,
-    r: &Running,
+    (source_char, source_ship, type_id): (i64, i64, i64),
     target_char: i64,
     ship: i64,
     layer: Option<Layer>,
     amount: f64,
 ) {
-    for (to, target_side, other) in [
-        (target_char, true, r.ship_id),
-        (r.character_id, false, ship),
-    ] {
+    for (to, target_side, other) in [(target_char, true, source_ship), (source_char, false, ship)] {
         if w.character(to).is_some() {
             w.schedule(
                 Duration::ZERO,
@@ -413,7 +410,7 @@ fn tell_assist(
                     args: vec![
                         ("amount", PyValue::Real(amount)),
                         ("specialObject", PyValue::Int(other)),
-                        ("type", PyValue::Int(r.type_id)),
+                        ("type", PyValue::Int(type_id)),
                     ],
                 },
             );
@@ -544,7 +541,8 @@ fn cycle(w: &mut Registry, r: &Running, spec: Spec, index: i64, now: BlueTime, d
             // repair only if the line came within 2 s before it `[V,
             // hud/client/healthTracker]`.
             if spec.remote && healed > 0.0 {
-                tell_assist(w, r, target.character_id, ship, Some(layer), healed);
+                let source = (r.character_id, r.ship_id, r.type_id);
+                tell_assist(w, source, target.character_id, ship, Some(layer), healed);
             }
             if let Some(change) = change {
                 announce_layer(w, ship, change, now);
@@ -553,7 +551,8 @@ fn cycle(w: &mut Registry, r: &Running, spec: Spec, index: i64, now: BlueTime, d
         None => {
             if let Some(moved) = crate::modules::give_capacitor_by(w, ship, amount, now) {
                 if spec.remote {
-                    tell_assist(w, r, target.character_id, ship, None, moved.amount);
+                    let source = (r.character_id, r.ship_id, r.type_id);
+                    tell_assist(w, source, target.character_id, ship, None, moved.amount);
                 }
                 if let Some(push) = moved.push {
                     w.schedule(Duration::ZERO, push);
