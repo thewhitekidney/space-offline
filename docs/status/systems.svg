@@ -138,7 +138,9 @@ text{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px}
 <rect x="254.8" y="77.5" width="3" height="3" class="built"/>
 <rect x="258.8" y="77.5" width="3" height="3" class="built"/>
 <rect x="262.8" y="77.5" width="3" height="3" class="built"/>
-<text x="270.8" y="82.0" class="s xs">13/17</text>
+<rect x="266.8" y="77.5" width="3" height="3" class="built"/>
+<rect x="270.8" y="77.5" width="3" height="3" class="built"/>
+<text x="278.8" y="82.0" class="s xs">13/19</text>
 <text x="16.0" y="98.0" class="t">Market and wallet</text>
 <rect x="198.8" y="93.5" width="3" height="3" class="proved"/>
 <rect x="202.8" y="93.5" width="3" height="3" class="proved"/>

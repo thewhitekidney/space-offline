@@ -1,6 +1,6 @@
 # Status of the reimplementation
 
-**59% proved** (232 of 390) · **96% built** (374 of 390) · 1 parked, not counted.
+**59% proved** (232 of 392) · **96% built** (376 of 392) · 1 parked, not counted.
 
 Latest client wave: **11**, 135 of 136 passed (full).
 
@@ -53,6 +53,8 @@ Latest client wave: **11**, 135 of 136 passed (full).
 - [ ] Shooting a station or gate in low sec is a suspect act (no status charge [A], no CONCORD response); criminal in high sec, free in null: *built-unproved*, concord.rs law_verdict / attack_on_law low-sec AttackFacility arm, crimewatch.rs flag_suspect and attack_refusal suspect key (crimewatchSvc.py:603-606 [V], null gated at :382-383 [V]); tests shooting_a_station_or_gate_in_low_sec_makes_a_suspect, a_station_or_gate_is_criminal_in_high_sec_and_free_in_null_sec, a_faction_police_ship_in_low_sec_stays_free
 - [ ] A gun cannot fire on a lock still being acquired: Activate on a pending lock is refused, a re-lock answers "not yet" (also on a full computer), and bots await the add: *built-unproved*, targeting.rs is_pending and the held branch before the limit; modules.rs activate on targets_of; Conn::lock_and_wait; arena Wait turn; tests a_relock_of_a_pending_pair_answers_not_yet, a_relock_of_a_held_pair_on_a_full_computer_is_not_refused, activate_on_a_pending_lock_is_refused_until_the_add, a_pending_lock_is_a_wait_not_a_fire_and_not_a_close_in, and the socket tests
 - [ ] Target painters and flown signature shorten or lengthen lock time: *built-unproved*, targeting.rs acquisition_delay (signature from dogma::hull, fallback table row * ewar::signature_factor); ewar tests a_painter_shortens_the_lock_on_a_ship, a_drones_lock_uses_its_flown_signature_and_its_paint; the client lock bar uses the type signature [I], so it may finish later than the actual lock; client run on a painted target not done
+- [ ] Reactive Armor and Shield Hardeners adapt to the damage taken; the Capital Emergency Hull Energizer hardens the hull and burns out: *built-unproved*, modules/adaptive.rs; modules/adaptive_tests.rs. The shift rule is assumed
+- [ ] Micro Jump Field Generators jump the ships round them; refused in high security: *built-unproved*, mjd.rs; mjd/tests.rs. Radius and skip rules are assumed; no scramble after the capital jump yet
 - [ ] A camping HIC loads the focused script and points a prey no bubble holds: *built-unproved*, server/crates/eve-bot/tests/hic_point_socket.rs: camp::acts on live sockets locks a warpBubbleImmune hull past a nearer bubbleable decoy, loads the Focused Warp Disruption Script and runs the generator as a point on it, and the prey's warp is refused WarpScrambled; mutation-checked (nearest-prey and no-immunity mutants go red); camp.rs immune_target/load_script_now/point_now, pvp_kit.rs FieldPoint/ScriptOut. No client can fly a super here; the 60 s script hold, LEARN_TURNS and the cloak/logoff misfire of learned immunity are [A]
 - [ ] Rosters and gates: *built-unproved*, tools/soak.sh --hunters/--society-pvp and --dictors/--hics/--foes (a dev roster that buys bubblers), tools/pvp-report.py; every behaviour logs its decision (counter.rs, camp.rs, #136); soak B 2026-11-05 (dictors, HICs, hunters, foes in null sec): probes, fields and bubble holds PASS; it found dictor-held logged by the bubbling side and 459 re-locks of warping targets, fixed in counter.rs (held needs a hostile bubbler on grid) and hunt.rs (LockBackoff, 1 s per target, only the lock act waits) [A] at most 5 cancels per warp burst; drill soak (smartbomb, MJD, gate camp) still to run
 - [ ] Capitals fight: *partial*, capital_fight.rs: bot dreads and FAXes siege/triage on a fight grid and stock the fuel (#34); a sieged pilot locks and fires its guns at the nearest hostile off high sec (#37); they fit the siege or triage module from their own stock or buy it (#140); sov_bot guards launch an owned cyno inhibitor at an enemy capital pair and forget it at expiry (#36); the theatre machine commits our capital pilots against enemy capitals and disengages with none (doctrine_theatre.rs, doctrine::Role::Capital, no seat without a hull seen on sale or held; #35); unit tests; a pair forms in dev rosters and in society play from a held or bought hull; Readiness.capital from a held, paired hull (#35); a pilot logs `[cap] NAME hull=TYPE from=hangar|market` when it boards or buys its hull, and pvp-report checks capital sourced (#35); scenario and titans open
@@ -191,7 +193,7 @@ Latest client wave: **11**, 135 of 136 passed (full).
 ### 3.9 Corp and social depth
 
 - [ ] The fleet window's Regroup button brings the members who accept regroups to the commander: *built-unproved*, fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; test a_regroup_calls_the_members_who_are_here_and_accept_it; no client run yet
-- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
+- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet; a corporation container is not served yet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
 - [ ] Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members: *built-unproved*, mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters; unit tests; no client run yet
 - [ ] Recruitment adverts and corp finder: *partial*, fci_corp_ads (regress-w30a, two clients): A posts an advert, B finds it in the corp finder and applies, A sees the application; corp_rec.rs; the bot side is built-unproved (#152: bot CEOs post an advert while their corp has room and remove it when full; corpless bots search the finder and apply to an advertising bot corp, else the old pick; eve-bot corp_ads.rs, corpmind.rs Plan::Adverts/Plan::Find; open offers count toward a full corp; tests/bots/corp_ads.rs drives tend and find over a socket, including an open offer taking the advert down; society-report counts adverts and finder applications); no soak has shown it yet. The panels no longer fail
 - [ ] Voting: *partial*, fci_corp_votes (regress-w28a, two clients): a Director proposes, two shareholders vote by snapshot weight, a repeat vote and a member's proposal are refused; corp_votes.rs (expiry and result unit-tested); a won CEO vote whose yes holds more than half the issued shares hands over the CEO seat ([A] quorum; corp_votes.rs take_due/ceo_quorum_met, service/corp_votes.rs settle, unit tests; fci_corp_votes step 6 green 11-15: a GM /vote close ends the vote inside the run and the seat changes hands); a won kick vote is a sanctioned action the CEO puts in effect: fci_corp_votes step 7 (CreateVote, vote, /vote close, GetCorpSanctionedActions, ActivateSanctionedAction expels the member, a second Activate refused) green 11-16 through CreateVote (A 32/32, B 36/36); the expelled pilot's own sight of the open case is not proved; a won share-issue vote the CEO puts in effect raises the issued shares and credits them to the corporation's own holding ([A] new shares go to the corp itself; corp_shares.rs create, service/corp_votes.rs activate_sanctioned, unit tests, built-unproved); the CEO quorum counts only shares that can vote, issued less the corp's own holding ([A]; corp_votes.rs ceo_quorum_met); a share vote naming under one share is refused at creation; blueprint lock or unlock refused until built. Research report r-corp-social says keep it last
@@ -217,7 +219,7 @@ Latest client wave: **11**, 135 of 136 passed (full).
 | Space and movement | 14 | 1 | 0 | 1 | 0 |
 | Combat | 31 | 13 | 0 | 0 | 0 |
 | Fitting and ships | 13 | 8 | 0 | 0 | 0 |
-| Modules | 13 | 4 | 0 | 0 | 0 |
+| Modules | 13 | 6 | 0 | 0 | 0 |
 | Market and wallet | 24 | 11 | 0 | 0 | 0 |
 | Bots | 11 | 49 | 2 | 0 | 1 |
 | Industry and mining | 17 | 5 | 0 | 1 | 0 |
@@ -393,13 +395,15 @@ Closed by default; each line says how much of the system is proved.
 
 </details>
 
-<details><summary><b>Modules</b>: 13 of 17 proved, 4 open</summary>
+<details><summary><b>Modules</b>: 13 of 19 proved, 6 open</summary>
 
 - [x] Webs, scramblers and points: *client-proved* (build 3662168, 2026-11-03), fci_tackle 2026-11-03 (regress-w20b); tackle.rs; webs hold drones (#264)
 - [x] ECM, sensor dampeners and target painters: *client-proved* (build 3670638, 2026-11-07), fci_ewar 2026-11-03 (regress-w21a); ewar.rs
 - [x] Energy neutralizers and nosferatus: *client-proved* (build 3670638, 2026-11-07), fci_neut 11-03 (regress-w21b); ewar.rs tests
 - [x] Tracking and guidance disruptors, remote sensor boost, remote tracking, ship and cargo scanners: *client-proved* (build 3670638, 2026-11-07), fci_ewar_2 W10
+- [ ] Reactive Armor and Shield Hardeners adapt to the damage taken; the Capital Emergency Hull Energizer hardens the hull and burns out: *built-unproved*, modules/adaptive.rs; modules/adaptive_tests.rs. The shift rule is assumed
 - [x] Micro Jump Drive: *client-proved* (build 3670638, 2026-11-07), fci_mjd W10
+- [ ] Micro Jump Field Generators jump the ships round them; refused in high security: *built-unproved*, mjd.rs; mjd/tests.rs. Radius and skip rules are assumed; no scramble after the capital jump yet
 - [x] Warp disrupt probes and bubbles: *client-proved* (build 3670638, 2026-11-07), fci_bubble W10. Bubble rules are still assumptions
 - [x] Mobile Warp Disruptor: launch, anchor, lift, scoop: *client-proved* (build 3670638, 2026-11-07), fci_anchor_small 11-03. Needs the typedata section regenerated into a new bundle
 - [x] Mobile Warp Disruptor as a bubble that can be shot dead: *client-proved* (build 3670638, 2026-11-07), fci_mobile_bubble 11-03 (regress-w14); unit tests. Hull points come from the type; no resists
@@ -560,7 +564,7 @@ Closed by default; each line says how much of the system is proved.
 - [x] Share links: *client-proved* (build 3670638, 2026-11-07), fci_share_links W10
 - [x] Local chat and private conversations: *client-proved* (build 3857798, 2026-12-23), fci_chat_two W10
 - [ ] The fleet window's Regroup button brings the members who accept regroups to the commander: *built-unproved*, fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; test a_regroup_calls_the_members_who_are_here_and_accept_it; no client run yet
-- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
+- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet; a corporation container is not served yet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
 - [ ] Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members: *built-unproved*, mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters; unit tests; no client run yet
 - [x] Contacts and standings shown: *client-proved* (build 3670638, 2026-11-07), fci_r_rel_3 W10, fci_rel_fix W10
 - [x] Mail from bots parsed and shown: *client-proved* (build 3670638, 2026-11-07), fci_doc_6 W10, fci_r_rel_4 W10
