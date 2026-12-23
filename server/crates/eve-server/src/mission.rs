@@ -251,6 +251,9 @@ pub struct Live {
     /// `site id -> the fleet` of a mission site whose dungeon has no spawn
     /// rows ([`stand_in`]).
     stand_ins: BTreeMap<i64, Vec<crate::npc_gen::SlotSquad>>,
+    /// The pockets made while a gate on the way refused the pilot's ship
+    /// ([`way_refused`]): a re-accept in a ship judged otherwise remakes them.
+    refused: std::collections::BTreeSet<(i64, i64)>,
     /// NPC types derived from `npc_data` rows, leaked once per type: `Npc`
     /// holds a `&'static NpcType`.
     rats: BTreeMap<i64, &'static NpcType>,
@@ -1059,12 +1062,19 @@ fn rat(w: &mut Registry, enemy: i64) -> Option<&'static NpcType> {
 
 fn spawn_pocket(w: &mut Registry, ch: i64, c: &Current) {
     let k = (ch, c.agent.id);
-    if w.ext::<Live>().pocket_mission.get(&k) == Some(&c.m.id) && pocket_alive(w, k) {
+    let refused = c.m.dungeon.is_some_and(|did| way_refused(w, ch, did));
+    if w.ext::<Live>().pocket_mission.get(&k) == Some(&c.m.id)
+        && pocket_alive(w, k)
+        && w.ext::<Live>().refused.contains(&k) == refused
+    {
         return;
     }
     // A pocket left behind (another mission's, cleared, or its instance gone)
     // is let go first.
     drop_pocket(w, k);
+    if refused {
+        w.ext_mut::<Live>().refused.insert(k);
+    }
     match spawn_dungeon_pocket(w, k, c) {
         Ok(()) => return,
         Err(why) => crate::outln!(
@@ -1192,6 +1202,11 @@ fn spawn_dungeon_pocket(w: &mut Registry, k: (i64, i64), c: &Current) -> Result<
                 ));
             }
         }
+    } else if way_refused(w, k.0, did) {
+        crate::site_spawn::discard(w, id);
+        return Err(format!(
+            "dungeon {did} has squads behind a gate that does not admit the pilot's ship"
+        ));
     }
     let live = w.ext_mut::<Live>();
     live.sites.insert(k, id);
@@ -1226,8 +1241,7 @@ const GROUP_CAPSULE: i64 = 29;
 /// **Where the fight of a dungeon with an empty entry room is**, decided from
 /// the data before the pilot is sent there. `Ok(None)`: in later rooms, every
 /// gate up to the last of them leading on (`combat_site::chain`) and
-/// admitting `ch`'s ship (a capsule says nothing about the ship that will
-/// fight). `Ok(Some(fleet))`: `fleet` stands in its entry room. A dungeon with
+/// admitting `ch`'s ship ([`way_refused`]). `Ok(Some(fleet))`: `fleet` stands in its entry room. A dungeon with
 /// no spawn rows gets as much bounty of the enemy's ships as the level's
 /// reward is priced on; one whose squads nothing can fill, or an enemy with no
 /// ship to price, gets the [`POCKET_NPCS`] rats of the ring. `Err`: `ch` could
@@ -1275,33 +1289,64 @@ fn beyond_the_entry_room(
         return ring_in_the_room(w, c, entry, object);
     }
     let hops = crate::combat_site::chain(&d).ok_or("its gates do not lead through its rooms")?;
-    let last = squads
+    if last_hop(&hops, &squads).is_none() {
+        return Err("no later room holds a squad".to_owned());
+    }
+    if way_refused(w, ch, did) {
+        return Err("a gate on the way does not admit the pilot's ship".to_owned());
+    }
+    Ok(None)
+}
+
+/// The hop into the furthest room behind a gate that holds a squad.
+fn last_hop(
+    hops: &[crate::combat_site::Hop],
+    squads: &[crate::npc_gen::SlotSquad],
+) -> Option<usize> {
+    squads
         .iter()
         .filter(|s| !s.squad.members.is_empty())
         .filter_map(|s| hops.iter().position(|h| h.to == s.room))
         .max()
-        .ok_or("no later room holds a squad")?;
+}
+
+/// Whether a gate on the way to dungeon `did`'s furthest squad refuses the
+/// ship `ch` flies now. `false` where no gate leads to a squad.
+///
+/// `[A]` A capsule says nothing about the ship that will fly the mission, so
+/// no gate is judged against it. Falsified by a pilot who accepts in a capsule
+/// and then finds no hull of theirs admitted.
+fn way_refused(w: &Registry, ch: i64, did: i64) -> bool {
+    let c = w.content();
+    let (Some(t), Some(data)) = (
+        c.try_get::<crate::dungeon_data::Table>(),
+        c.try_get::<crate::npc_data::Table>(),
+    ) else {
+        return false;
+    };
+    let Some(d) = t.dungeons.get(&did) else {
+        return false;
+    };
+    let Some(hops) = crate::combat_site::chain(d) else {
+        return false;
+    };
+    let squads = crate::npc_gen::dungeon_squads(d, data, w.world().seed, &[]);
+    let Some(last) = last_hop(&hops, &squads) else {
+        return false;
+    };
     let ship = w.character(ch).map_or(0, |x| x.ship_type_id);
-    let row = w
-        .content()
+    let Some(row) = c
         .try_get::<crate::typedata::Installed>()
-        .and_then(|t| t.table().get(ship))
-        .filter(|r| r.group_id != GROUP_CAPSULE);
-    let lists = w
-        .content()
-        .try_get::<crate::dungeon_data::Table>()
-        .map(|t| &t.typelists);
-    if let (Some(row), Some(lists)) = (row, lists) {
-        for hop in &hops[..=last] {
-            let gate = d.gates.iter().find(|g| g.from_object == hop.gate_object);
-            let admit =
-                crate::combat_site::admits(lists, gate, ship, row.group_id, row.category_id);
-            if admit != crate::combat_site::Admit::Yes {
-                return Err("a gate on the way does not admit the pilot's ship".to_owned());
-            }
-        }
-    }
-    Ok(None)
+        .and_then(|x| x.table().get(ship))
+        .filter(|r| r.group_id != GROUP_CAPSULE)
+    else {
+        return false;
+    };
+    hops[..=last].iter().any(|hop| {
+        let gate = d.gates.iter().find(|g| g.from_object == hop.gate_object);
+        crate::combat_site::admits(&t.typelists, gate, ship, row.group_id, row.category_id)
+            != crate::combat_site::Admit::Yes
+    })
 }
 
 /// Whether any ship of `squads` can be put in space.
@@ -1350,6 +1395,7 @@ fn drop_pocket(w: &mut Registry, k: (i64, i64)) {
     let ring = live.pockets.remove(&k);
     live.gm_done.remove(&k);
     live.pocket_mission.remove(&k);
+    live.refused.remove(&k);
     let site = live.sites.remove(&k);
     if let Some(p) = ring {
         // A ring's NPCs still standing leave with it (a cleared one has none).
@@ -4107,6 +4153,8 @@ mod tests {
         const LIST: i64 = 999_411;
         const HULL: i64 = 990_451;
         const HULL_GROUP: i64 = 990_452;
+        /// A hull `LIST` gates admit.
+        const FITS: i64 = 990_453;
 
         fn gated(list: Option<i64>) -> Dungeon {
             let obj = |room, id, x| Object {
@@ -4147,9 +4195,12 @@ mod tests {
             let row = format!(
                 "type\t{HULL}\t{HULL_GROUP}\t6\t1\t1\t1000.0\t500.0\t1000000.0\t30.0\t0\t\t\tFixture Hull\n"
             );
+            let fits = row
+                .replace(&HULL.to_string(), &FITS.to_string())
+                .replace(&HULL_GROUP.to_string(), &(HULL_GROUP + 1).to_string());
             let types =
-                crate::typedata::Table::parse(&format!("{}{row}", crate::typedata::FIXTURE))
-                    .expect("the row parses");
+                crate::typedata::Table::parse(&format!("{}{row}{fits}", crate::typedata::FIXTURE))
+                    .expect("the rows parse");
             let mut dungeons = crate::dungeon_data::Table::fixture();
             dungeons.dungeons.insert(d.id, d);
             dungeons.typelists.insert(
@@ -4206,6 +4257,11 @@ mod tests {
             let site = site_id(&w);
             step(&mut w, 1);
             assert_eq!(w.npcs().len(), 0, "the entry room is empty");
+            let rooms = &w.ext::<crate::site_spawn::SiteSpawns>().get(site);
+            assert_eq!(
+                rooms.map(|p| p.rooms.clone()),
+                Some(std::collections::BTreeSet::from([LATER]))
+            );
             step(&mut w, 2);
             assert!(!done(&w), "an empty room is not a cleared one");
             take_gate(&mut w, site);
@@ -4228,6 +4284,43 @@ mod tests {
             act(&mut w, KILLER, Some(ACTION_ACCEPT));
             assert!(w.ext::<Live>().sites.is_empty());
             assert!(w.ext::<crate::site::Sites>().iter().next().is_none());
+            assert_eq!(w.npcs().len(), POCKET_NPCS);
+        }
+
+        /// The entry room holds a squad too: the later one still counts.
+        #[test]
+        fn a_refusing_gate_keeps_the_ring_though_the_entry_room_has_ships() {
+            let mut d = gated(Some(LIST));
+            d.spawns.push(Spawn {
+                room: ENTRY,
+                ..spawn(1, 72)
+            });
+            let mut w = hulled(d);
+            act(&mut w, KILLER, Some(ACTION_ACCEPT));
+            assert!(w.ext::<Live>().sites.is_empty());
+            assert!(w.ext::<crate::site::Sites>().iter().next().is_none());
+            assert_eq!(w.npcs().len(), POCKET_NPCS);
+        }
+
+        #[test]
+        fn a_reaccept_judges_the_gates_for_the_ship_then_flown() {
+            let mut w = hulled(gated(Some(LIST)));
+            act(&mut w, KILLER, Some(ACTION_ACCEPT));
+            assert!(w.ext::<Live>().sites.is_empty());
+            let reaccept = |w: &mut Registry, ship| {
+                act(w, KILLER, Some(ACTION_QUIT));
+                w.character_mut(ME).expect("me").ship_type_id = ship;
+                act(w, KILLER, Some(ACTION_ACCEPT));
+            };
+            reaccept(&mut w, FITS);
+            let site = site_id(&w);
+            assert_eq!(w.npcs().len(), 0, "the ring is gone");
+            // The same ship again: the same pocket.
+            reaccept(&mut w, FITS);
+            assert_eq!(site_id(&w), site);
+            reaccept(&mut w, HULL);
+            assert!(w.ext::<Live>().sites.is_empty());
+            assert!(w.ext::<crate::site::Sites>().get(site).is_none());
             assert_eq!(w.npcs().len(), POCKET_NPCS);
         }
 
