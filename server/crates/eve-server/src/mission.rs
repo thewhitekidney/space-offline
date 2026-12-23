@@ -1223,9 +1223,11 @@ const GROUP_CAPSULE: i64 = 29;
 /// the data before the pilot is sent there. `Ok(None)`: in later rooms, every
 /// gate up to the last of them leading on (`combat_site::chain`) and
 /// admitting `ch`'s ship (a capsule says nothing about the ship that will
-/// fight). `Ok(Some(fleet))`: the dungeon has no spawn rows, and `fleet`
-/// stands in its entry room, as much bounty as the level's reward is priced
-/// on. `Err`: `ch` could not finish it.
+/// fight). `Ok(Some(fleet))`: `fleet` stands in its entry room. A dungeon with
+/// no spawn rows gets as much bounty of the enemy's ships as the level's
+/// reward is priced on; one whose squads nothing can fill, or an enemy with no
+/// ship to price, gets the [`POCKET_NPCS`] rats of the ring. `Err`: `ch` could
+/// not finish it.
 fn beyond_the_entry_room(
     w: &mut Registry,
     ch: i64,
@@ -1239,39 +1241,34 @@ fn beyond_the_entry_room(
         .cloned()
         .ok_or("it is not in the catalogue")?;
     let entry = crate::site::entry_room(&d).ok_or("it has no room")?;
-    let stand_in = d.spawns.is_empty();
+    let in_entry = || d.objects.iter().filter(|o| o.room == entry);
+    let object = in_entry()
+        .find(|o| Some(o.id) == d.entry_object)
+        .or_else(|| in_entry().next())
+        .map(|o| o.id);
     let squads = {
         let data = w
             .content()
             .try_get::<crate::npc_data::Table>()
             .ok_or("no NPC data is loaded")?;
         let seed = w.world().seed;
-        if stand_in {
-            let in_entry = || d.objects.iter().filter(|o| o.room == entry);
-            let object = in_entry()
-                .find(|o| Some(o.id) == d.entry_object)
-                .or_else(|| in_entry().next())
-                .ok_or("its entry room is bare")?
-                .id;
-            let enemy = c.m.enemy_faction.ok_or("the mission names no enemy")?;
+        if d.spawns.is_empty() && d.faction != Some(crate::pochven::FACTION_TRIGLAVIAN) {
+            let (Some(object), Some(enemy)) = (object, c.m.enemy_faction) else {
+                return ring_in_the_room(w, c, entry, object);
+            };
             let budget = crate::mission_rewards::isk_base(w, c.m.level.unwrap_or(c.agent.level));
-            crate::npc_gen::stand_in_squads(&d, data, enemy, budget, (entry, object), seed)
-        } else {
-            crate::npc_gen::dungeon_squads(&d, data, seed, &[])
+            let fleet =
+                crate::npc_gen::stand_in_squads(&d, data, enemy, budget, (entry, object), seed);
+            return if any_spawns(w, &fleet) {
+                Ok(Some(fleet))
+            } else {
+                ring_in_the_room(w, c, entry, Some(object))
+            };
         }
+        crate::npc_gen::dungeon_squads(&d, data, seed, &[])
     };
-    let members: Vec<i64> = squads
-        .iter()
-        .flat_map(|s| s.squad.members.iter().copied())
-        .collect();
-    if !members
-        .into_iter()
-        .any(|t| crate::site_spawn::kind_of(w, t).is_some())
-    {
-        return Err("no ship of its squads can be spawned".to_owned());
-    }
-    if stand_in {
-        return Ok(Some(squads));
+    if !any_spawns(w, &squads) {
+        return ring_in_the_room(w, c, entry, object);
     }
     let hops = crate::combat_site::chain(&d).ok_or("its gates do not lead through its rooms")?;
     let last = squads
@@ -1301,6 +1298,39 @@ fn beyond_the_entry_room(
         }
     }
     Ok(None)
+}
+
+/// Whether any ship of `squads` can be put in space.
+fn any_spawns(w: &mut Registry, squads: &[crate::npc_gen::SlotSquad]) -> bool {
+    squads
+        .iter()
+        .flat_map(|s| &s.squad.members)
+        .any(|t| crate::site_spawn::kind_of(w, *t).is_some())
+}
+
+/// The rats of the ring ([`POCKET_NPCS`] of [`rat`]) as the one squad of the
+/// entry room, at `object`.
+fn ring_in_the_room(
+    w: &mut Registry,
+    c: &Current,
+    room: i64,
+    object: Option<i64>,
+) -> Result<Option<Vec<crate::npc_gen::SlotSquad>>, String> {
+    let object = object.ok_or("its entry room is bare")?;
+    let kind =
+        c.m.enemy_faction
+            .and_then(|e| rat(w, e))
+            .ok_or("the enemy has no ship")?;
+    Ok(Some(vec![crate::npc_gen::SlotSquad {
+        room,
+        object,
+        spawn: crate::npc_gen::NO_ROW,
+        squad: crate::npc_gen::Squad {
+            faction_id: c.m.enemy_faction,
+            members: vec![kind.type_id; POCKET_NPCS],
+            bounty: 0.0,
+        },
+    }]))
 }
 
 /// The fleet put in the entry room of mission site `site_id`, whose dungeon
@@ -3766,16 +3796,21 @@ mod tests {
         }
 
         #[test]
-        fn a_dungeon_with_no_squads_falls_back_to_the_ring() {
+        fn a_dungeon_whose_squads_nothing_fills_is_placed_with_the_ring_in_it() {
             // Spawn rows, but no faction to fill them with.
             let mut w = world_with(Dungeon {
                 faction: None,
-                ..dungeon(vec![spawn(1, 71)])
+                ..dungeon(vec![spawn(1, 71), spawn(2, 72)])
             });
             act(&mut w, KILLER, Some(ACTION_ACCEPT));
-            assert!(w.ext::<Live>().sites.is_empty());
-            assert!(w.ext::<crate::site::Sites>().iter().next().is_none());
-            assert_eq!(w.npcs().len(), POCKET_NPCS);
+            let site = site_id(&w);
+            let inst = w.ext::<crate::site::Sites>().get(site).expect("placed");
+            assert_eq!(inst.objects.len(), 2, "the room's own objects");
+            step(&mut w, 1);
+            assert_eq!(crate::site_spawn::npcs_of(&w, site).len(), POCKET_NPCS);
+            kill_all(&mut w, site, 2);
+            step(&mut w, 3);
+            assert!(done(&w));
         }
 
         #[test]

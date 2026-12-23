@@ -291,10 +291,10 @@ pub fn groups_of(
                 object: s.object,
                 ..crate::dungeon_data::Spawn::default()
             };
-            let sp = d
-                .spawns
-                .get(s.spawn)
-                .or_else(|| d.spawns.is_empty().then_some(&stand_in))?;
+            let sp = d.spawns.get(s.spawn).or_else(|| {
+                let rowless = d.spawns.is_empty() || s.spawn == crate::npc_gen::NO_ROW;
+                rowless.then_some(&stand_in)
+            })?;
             let object = d.objects.iter().find(|o| o.id == sp.object);
             let (centre, radius) = placed(sp.object).unwrap_or_else(|| {
                 let p = object.map_or([0.0; 3], |o| o.pos);

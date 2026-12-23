@@ -559,6 +559,9 @@ pub fn dungeon_squads(
         .collect()
 }
 
+/// The [`SlotSquad::spawn`] of a squad that fills no spawn row.
+pub const NO_ROW: usize = usize::MAX - 1;
+
 /// `[A]` The squads of a fleet that stands in for a dungeon with no spawn
 /// rows. Falsified by a mission that is far harder or easier than the others
 /// of its level.
