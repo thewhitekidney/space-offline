@@ -216,6 +216,13 @@ pub const REFS: &[(i64, Flow, &str)] = &[
     (175, Flow::Player, "corporation tax, daily goal rewards"),
     // SKY-1 (#81): the new sov holder's fee for a skyhook it acquires.
     (184, Flow::System, "skyhook claim fee"),
+    // The safe-sec taxes (`crate::market_fees`): 194 is a row of its own and
+    // 196 would be (the tax is inside the job's activity row here); 195 and 197 are never written, the client derives their lines from
+    // the payout's row, as with 92-94.
+    (194, Flow::System, "market security tax"),
+    (195, Flow::Player, "security tax, NPC bounties"),
+    (196, Flow::System, "industry security tax"),
+    (197, Flow::Player, "security tax, agent rewards"),
     // #205: an NPE career achievement's milestone ISK (`crate::achievements`),
     // granted by the achievement system.
     (198, Flow::System, "achievement milestone reward"),

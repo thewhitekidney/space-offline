@@ -232,7 +232,7 @@ Held in `Rules` but with no flag, `/world` setting or file to write them
 | NPC station refine | efficiency 0.5, take 5% when the station has no row of its own | [V] modal | `srv/reprocess.rs:257,265` |
 | Station repair cost | a full repair from zero health costs 10% of the item's reference price | [V] constant, [A] reading | `srv/repair.rs:17-18,36` |
 | Industry: SCC surcharge | 4% of base cost (half for ME and TE research) | [V] | `srv/industry.rs:957-960` |
-| Industry: security tax | 5% is defined but never charged: it applies only in a safe-sec system, and none is safe-sec here | [V] | `srv/industry.rs:1039,1644,2252` |
+| Industry: security tax | 5% of base cost, in a safe-sec system (security 0.95 and up) only | [V] | `srv/industry.rs` (`INDUSTRY_SECURITY_TAX_RATE`) |
 | Industry: NPC station tax, default SCC modifier | 0 and 1.0 | [I] / default | `srv/industry.rs:1054,1059` |
 | Customs office tax | read from the bundle's type data (`npcCustomsOfficeTaxRate`); changing it needs a re-extract | [V] | `srv/planet.rs:354-356` |
 | Planet import tax multiplier | 1.0 | [V] | `srv/planet.rs:4149` |

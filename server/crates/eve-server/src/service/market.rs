@@ -483,6 +483,7 @@ pub(crate) const REF_BROKER_FEE: i64 = 46;
 /// `refTransactionTax` **[V]** (`appConst`; C5 §5.1): the sales tax.
 /// `account.GetEntryTypes` must list it (coordinator hunk, `service/wallet.rs`).
 pub(crate) const REF_TRANSACTION_TAX: i64 = 54;
+use crate::market_fees::REF_MARKET_SECURITY_TAX;
 
 // ---- the market's sinks (CP9, E5, X-TRADE; C5 §5.1, R-ECON §2.6) --------------
 //
@@ -569,6 +570,12 @@ fn new_order_fee(reg: &Registry, who: i64, station_id: i64, value: f64) -> f64 {
     fees::fee_with_floor(cents(value * broker_rate_at(reg, who, station_id)))
 }
 
+/// The safe-sec tax on `value` of a new order, or of an order's growth, in
+/// the order's own `system`.
+fn security_tax(reg: &Registry, system: i64, value: f64) -> f64 {
+    fees::security_tax(reg, system, fees::MARKET_SECURITY_TAX, value)
+}
+
 /// The broker's fee on changing a resting order from `old` to `new` ISK
 /// (price x remaining), to the cent, floored (`brokerFee.GetBrokerFeeInfo`).
 fn modification_fee(reg: &Registry, who: i64, station_id: i64, old: f64, new: f64) -> f64 {
@@ -633,6 +640,30 @@ fn charge_sales_tax(
         wallet,
         -tax,
         (REF_TRANSACTION_TAX, station_owner),
+        (order_id, now),
+        true,
+    );
+}
+
+/// Charge a safe-sec `tax` already worked out, journalled as ref 194 to the
+/// station's owner, as the broker's fee **[A]**; falsified by a live journal
+/// row with another second party. Zero writes nothing.
+fn charge_security_tax(
+    reg: &mut Registry,
+    who: i64,
+    wallet: Wallet,
+    tax: f64,
+    station_id: i64,
+    order_id: i64,
+    now: i64,
+) {
+    let owner = station_owner(reg, station_id);
+    corp::pay(
+        reg,
+        who,
+        wallet,
+        -tax,
+        (REF_MARKET_SECURITY_TAX, owner),
         (order_id, now),
         true,
     );
@@ -2264,14 +2295,22 @@ fn buy(
         return Err(mkt_error("MktOrderDidNotMatch"));
     }
     let spend: f64 = plan.iter().map(|(a, q)| cents(*q as f64 * a.price)).sum();
-    let (escrow, fee) = if duration > 0 && left > 0 {
+    // The safe-sec tax is on what rests, as the broker's fee is **[A]** (the
+    // client's window shows it on the whole sum, before anything has filled);
+    // falsified by a partly filled order taxed on the whole. An immediate,
+    // cancelled or expired order pays and gets back nothing **[A]**.
+    let (escrow, fee, tax) = if duration > 0 && left > 0 {
         check_order_cap(reg, actor, 1)?;
         let escrow = cents(left as f64 * price);
-        (escrow, new_order_fee(reg, actor, place.station_id, escrow))
+        (
+            escrow,
+            new_order_fee(reg, actor, place.station_id, escrow),
+            security_tax(reg, place.solar_system_id, escrow),
+        )
     } else {
-        (0.0, 0.0)
+        (0.0, 0.0, 0.0)
     };
-    corp::ensure(reg, actor, wallet, spend + escrow, fee)?;
+    corp::ensure(reg, actor, wallet, spend + escrow, cents(fee + tax))?;
 
     // **Visibility** (X-TRADE): a resting bid's range reaches only as far as
     // the pilot's Visibility allows (`buyThisTypeWindow._GetAvailableRanges`
@@ -2427,6 +2466,7 @@ fn buy(
             (order_id, now),
             true,
         );
+        charge_security_tax(reg, actor, wallet, tax, place.station_id, order_id, now);
         reg.market.insert(order.clone());
     } else {
         // Immediate, or a resting order that filled completely on arrival:
@@ -2584,6 +2624,8 @@ struct SellPlan {
     rest: bool,
     /// The broker fee on the resting part; 0 when nothing rests.
     fee: f64,
+    /// The safe-sec tax on the resting part; 0 when nothing rests.
+    tax: f64,
     /// What the fills pay the wallet, net of sales tax, to the cent.
     proceeds: f64,
 }
@@ -2632,26 +2674,29 @@ fn plan_sell(
         left -= take;
     }
     let rest = duration > 0 && left > 0;
-    let fee = if rest {
-        new_order_fee(
-            reg,
-            actor,
-            line.place.station_id,
-            cents(left as f64 * line.price),
-        )
+    let resting = if rest {
+        cents(left as f64 * line.price)
     } else {
         0.0
     };
+    let fee = if rest {
+        new_order_fee(reg, actor, line.place.station_id, resting)
+    } else {
+        0.0
+    };
+    let tax = security_tax(reg, line.place.solar_system_id, resting);
     SellPlan {
         fills,
         left,
         rest,
         fee,
+        tax,
         proceeds: cents(proceeds),
     }
 }
 
-/// Refuse the whole call unless the wallet covers every line's broker fee
+/// Refuse the whole call unless the wallet covers every line's broker fee and
+/// safe-sec tax
 /// when it reaches that line, counting the immediate proceeds of the lines
 /// before it (never a line's own). This is the check each line made in turn
 /// before #179, run on the plans before anything moves, so a short wallet
@@ -2669,7 +2714,7 @@ fn ensure_sell_wallet(
 ) -> Result<(), ServiceError> {
     let (mut fees, mut earlier) = (0.0, 0.0);
     for p in plans {
-        fees += p.fee;
+        fees += p.fee + p.tax;
         corp::ensure(reg, actor, wallet, 0.0, cents(fees - earlier))?;
         earlier += p.proceeds;
     }
@@ -2817,6 +2862,15 @@ fn apply_sell(
             (REF_BROKER_FEE, station_owner),
             (order_id, now),
             true,
+        );
+        charge_security_tax(
+            reg,
+            actor,
+            wallet,
+            plan.tax,
+            line.place.station_id,
+            order_id,
+            now,
         );
         reg.market.insert(order.clone());
     } else {
@@ -3627,11 +3681,14 @@ fn modify_char_order(
     let old_amount = cents(order.vol_remaining as f64 * order.price);
     let new_amount = cents(order.vol_remaining as f64 * new_price);
     let fee = modification_fee(reg, actor, order.station_id, old_amount, new_amount);
+    // The safe-sec tax on what the order grows by; a price cut costs nothing
+    // (`buyThisTypeWindow.pyc`) **[V]**.
+    let tax = security_tax(reg, order.solar_system_id, cents(new_amount - old_amount));
     let wallet = Wallet::of(&order);
     if order.bid {
         let new_escrow = cents(order.vol_remaining as f64 * new_price);
         let delta = cents(new_escrow - order.escrow);
-        corp::ensure(reg, actor, wallet, delta, fee)?;
+        corp::ensure(reg, actor, wallet, delta, cents(fee + tax))?;
         corp::pay(
             reg,
             order.char_id,
@@ -3643,7 +3700,7 @@ fn modify_char_order(
         );
         reg.market.update(order_id, |o| o.escrow = new_escrow);
     } else {
-        corp::ensure(reg, actor, wallet, 0.0, fee)?;
+        corp::ensure(reg, actor, wallet, 0.0, cents(fee + tax))?;
     }
     let owner = station_owner(reg, order.station_id);
     corp::pay(
@@ -3654,6 +3711,15 @@ fn modify_char_order(
         (REF_BROKER_FEE, owner),
         (order_id, now),
         true,
+    );
+    charge_security_tax(
+        reg,
+        order.char_id,
+        wallet,
+        tax,
+        order.station_id,
+        order_id,
+        now,
     );
     let Some(row) = reg.market.update(order_id, |o| {
         o.price = new_price;
@@ -4475,6 +4541,105 @@ mod tests {
         buy(&mut reg, BOB, 5.0, 100, 0).expect("buys the rest");
         assert_eq!(units(&reg, BOB), 10, "ten and no more");
         assert!(buy(&mut reg, BOB, 5.0, 1, 0).is_err(), "never restocks");
+    }
+
+    // -- the safe-sec market tax ---------------------------------------------
+
+    use crate::market_fees::{MARKET_SECURITY_TAX, with_security};
+
+    /// [`market`] with its system at security status `sec`.
+    fn market_at(sec: f64) -> Registry {
+        with_security(market(), &[(SYSTEM, sec)])
+    }
+
+    fn taxed(value: f64) -> f64 {
+        cents(value * MARKET_SECURITY_TAX)
+    }
+
+    fn tax_rows(reg: &Registry, who: i64) -> Vec<f64> {
+        journal_rows(reg, who, REF_MARKET_SECURITY_TAX)
+    }
+
+    #[test]
+    fn a_resting_order_is_taxed_in_a_safe_sec_system_only() {
+        for (sec, safe) in [(0.96, true), (0.94, false)] {
+            let mut reg = market_at(sec);
+            let item = stack(&mut reg, ALICE, 100);
+            let (a, b) = (balance(&reg, ALICE), balance(&reg, BOB));
+            sell(&mut reg, ALICE, item, 1_000.0, 100, 1).unwrap();
+            buy(&mut reg, BOB, 500.0, 300, 1).unwrap();
+            let want = |value: f64| if safe { vec![-taxed(value)] } else { vec![] };
+            assert_eq!(tax_rows(&reg, ALICE), want(100_000.0), "{sec}");
+            assert_eq!(tax_rows(&reg, BOB), want(150_000.0), "{sec}");
+            let fee = broker_fee(100_000.0, 0);
+            let tax = if safe { taxed(100_000.0) } else { 0.0 };
+            assert_eq!(balance(&reg, ALICE), a - fee - tax);
+            let fee = broker_fee(150_000.0, 0);
+            let tax = if safe { taxed(150_000.0) } else { 0.0 };
+            assert_eq!(balance(&reg, BOB), b - 150_000.0 - fee - tax);
+        }
+    }
+
+    #[test]
+    fn an_immediate_order_pays_no_security_tax_and_a_part_fill_taxes_the_rest() {
+        let mut reg = market_at(0.96);
+        let item = stack(&mut reg, ALICE, 40);
+        sell(&mut reg, ALICE, item, 1_000.0, 40, 1).unwrap();
+        let before = tax_rows(&reg, ALICE).len();
+        buy(&mut reg, BOB, 1_000.0, 10, 0).unwrap();
+        assert!(tax_rows(&reg, BOB).is_empty(), "an immediate buy");
+        buy(&mut reg, BOB, 1_000.0, 100, 1).unwrap();
+        assert_eq!(tax_rows(&reg, BOB), [-taxed(70_000.0)], "30 filled");
+        // An immediate sell into that bid.
+        let item = stack(&mut reg, ALICE, 5);
+        sell(&mut reg, ALICE, item, 1_000.0, 5, 0).unwrap();
+        assert_eq!(tax_rows(&reg, ALICE).len(), before);
+    }
+
+    #[test]
+    fn a_wallet_short_of_the_security_tax_alone_refuses_the_whole_list() {
+        let mut reg = market_at(0.96);
+        let (first, second) = (stack(&mut reg, ALICE, 100), stack(&mut reg, ALICE, 100));
+        let fees = 2.0 * broker_fee(100_000.0, 0);
+        reg.character_mut(ALICE).unwrap().balance = fees + taxed(100_000.0);
+        let list = [
+            PyValue::List(vec![
+                sell_line(first, 1_000.0, 100),
+                sell_line(second, 1_000.0, 100),
+            ]),
+            PyValue::Bool(false),
+            PyValue::Int(1),
+            PyValue::Real(0.0),
+        ];
+        assert!(as_(&mut reg, ALICE, "PlaceMultiSellOrder", &list).is_err());
+        assert_eq!(balance(&reg, ALICE), fees + taxed(100_000.0));
+        assert_eq!(reg.market.open().count(), 0);
+        assert_eq!(units(&reg, ALICE), 200);
+        assert!(reg.journal().entries().is_empty());
+        reg.character_mut(ALICE).unwrap().balance = fees + 2.0 * taxed(100_000.0);
+        as_(&mut reg, ALICE, "PlaceMultiSellOrder", &list).unwrap();
+        assert_eq!(balance(&reg, ALICE), 0.0);
+    }
+
+    #[test]
+    fn a_raised_order_is_taxed_on_the_growth_and_a_cut_one_is_not() {
+        for (sec, safe) in [(0.96, true), (0.94, false)] {
+            let mut reg = market_at(sec);
+            buy(&mut reg, BOB, 10_000.0, 10, 1).unwrap();
+            let order_id = reg.market.open().next().expect("the order").order_id;
+            let placed = tax_rows(&reg, BOB);
+            age(&mut reg, order_id);
+            modify(&mut reg, BOB, order_id, 10_000.0, 11_000.0).unwrap();
+            let grown = tax_rows(&reg, BOB);
+            if safe {
+                assert_eq!(grown[placed.len()..], [-taxed(10_000.0)]);
+            } else {
+                assert!(grown.is_empty());
+            }
+            age(&mut reg, order_id);
+            modify(&mut reg, BOB, order_id, 11_000.0, 9_000.0).unwrap();
+            assert_eq!(tax_rows(&reg, BOB), grown, "a price cut costs nothing");
+        }
     }
 
     /// Put a stack in someone's hangar and answer its id.

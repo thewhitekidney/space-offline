@@ -2,7 +2,8 @@
 //! the client's `marketutil` computes from a character's trade skills and
 //! standings, in one place so the server's charges (`service/market.rs`) and
 //! a bot's price rule (`eve-bot`'s `pricing.rs` and `trader.rs`) can never
-//! drift apart. Nothing here reads the registry.
+//! drift apart. Only the safe-sec lookup at the end of the module reads the
+//! registry.
 //!
 //! Every formula is read from the client's own bytecode (build 3619879,
 //! `tools/dis.py`), the module and line named in each doc **[V]**:
@@ -327,6 +328,72 @@ pub fn allowed_buy_range(range: i64, visibility: i64) -> i64 {
 /// Round to the cent, as the wallet does.
 pub fn cents(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+// ---- the safe-sec taxes ------------------------------------------------------
+//
+// Four taxes of a system with security status 0.95 or more
+// (`eveuniverse/security.pyc` `securityClassSafeSec`), with the rates of
+// `security/common/const.pyc` **[V]**. The industry one is
+// `industry::INDUSTRY_SECURITY_TAX_RATE`.
+
+/// `MARKET_SECURITY_TAX_RATE`: of a new resting order's value, and of the
+/// growth of a changed one (`sellMulti.pyc`, `buyThisTypeWindow.pyc`) **[V]**.
+pub const MARKET_SECURITY_TAX: f64 = 0.05;
+/// `NPC_BOUNTY_SECURITY_TAX_RATE`: of an NPC bounty payout **[V]**.
+pub const NPC_BOUNTY_SECURITY_TAX: f64 = 0.2;
+/// `AGENT_MISSION_SECURITY_TAX_RATE`: of a mission's ISK reward and bonus,
+/// career agents excepted (`agentDialogueUtil.pyc`) **[V]**.
+pub const AGENT_MISSION_SECURITY_TAX: f64 = 0.2;
+
+/// `refMarketSecurityTax` (`appConst`) **[V]**: a journal row of its own.
+pub const REF_MARKET_SECURITY_TAX: i64 = 194;
+/// `refNpcBountySecurityTax` **[V]**: never a row; the client derives its line
+/// from the payout row's description (`transactionsUtil.pyc`).
+pub const REF_NPC_BOUNTY_SECURITY_TAX: i64 = 195;
+/// `refIndustrySecurityTax` **[V]**: a journal row of its own on the live
+/// server; here the tax is still inside the job's own row.
+pub const REF_INDUSTRY_SECURITY_TAX: i64 = 196;
+/// `refAgentMissionSecurityTax` **[V]**: derived by the client, as 195.
+pub const REF_AGENT_MISSION_SECURITY_TAX: i64 = 197;
+
+/// Whether `system` is safe sec; `false` for a system the universe table
+/// does not have.
+pub fn safe_sec(w: &crate::service::Registry, system: i64) -> bool {
+    w.content()
+        .try_get::<crate::celestial::Universe>()
+        .and_then(|u| u.security_class(system))
+        == Some(crate::celestial::SecurityClass::Safe)
+}
+
+/// The tax at `rate` on `amount` earned or ordered in `system`, to the cent:
+/// 0 outside safe sec and for no amount.
+pub fn security_tax(w: &crate::service::Registry, system: i64, rate: f64, amount: f64) -> f64 {
+    if amount > 0.0 && safe_sec(w, system) {
+        cents(amount * rate)
+    } else {
+        0.0
+    }
+}
+
+/// Invented systems for a test: `(system, security status)`.
+#[cfg(test)]
+pub(crate) fn with_security(
+    reg: crate::service::Registry,
+    systems: &[(i64, f64)],
+) -> crate::service::Registry {
+    let rows: Vec<String> = systems
+        .iter()
+        .map(|(id, sec)| {
+            format!("{id}\t19990001\t29000001\t\t\t{sec}\t\t0\t0\t0\t0\t0\t0\t\t0\t\t\tx")
+        })
+        .collect();
+    let mut content = crate::content::Content::fixture();
+    content.insert(
+        "universe",
+        crate::celestial::Universe::parse(&rows, &[], &[]).expect("the invented rows parse"),
+    );
+    reg.with_content(std::sync::Arc::new(content))
 }
 
 #[cfg(test)]
