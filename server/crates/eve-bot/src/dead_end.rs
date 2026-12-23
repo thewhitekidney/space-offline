@@ -11,12 +11,20 @@
 //! ([`LONGEST_DAYS`] at most), and it is kept with the mind's state file. The
 //! block is about the place: from another station the career is open.
 //!
+//! **When the place is the trouble** the bot moves house ([`new_base`]): with
+//! no career left open at its station, or with [`CLOSED_HERE`] of them closed
+//! there. A trader whose second trade is refused at the same dock looks at
+//! the map for another one; it does not work through every trade there is.
+//! It goes to a station within a few gates that has refused it nothing.
+//!
 //! The hours spent being refused are booked as they were, with nothing
 //! earned ([`crate::earnings::Tracker`], at the session's end too), so what
 //! the bot thinks the career pays falls to what it paid.
 
 use crate::brain::ActKind;
 use crate::career::Signals;
+use crate::travel::Map;
+use std::collections::{BTreeSet, VecDeque};
 
 /// Refused errands of one kind before the career is given up **[A]**.
 /// Falsified by careers left at a station where they earn a moment later (too
@@ -33,6 +41,11 @@ pub const PATIENCE_H: f64 = 0.5;
 pub const BLOCK_DAYS: f64 = 3.0;
 /// The longest a block lasts, game days **[A]**; falsified as [`BLOCK_DAYS`].
 pub const LONGEST_DAYS: f64 = 24.0;
+/// Careers closed at one station at a time before the bot moves **[A]**.
+/// Falsified by bots that move away from stations where their next career
+/// would have earned (too few), or that change trade over and over at one that
+/// serves none of them (too many).
+pub const CLOSED_HERE: usize = 2;
 /// Characters of a refusal kept as the block's reason.
 const WHY_CHARS: usize = 160;
 
@@ -156,6 +169,58 @@ pub fn apply(blocks: &[Block], station: Option<i64>, now: u64, signals: &mut Sig
     );
 }
 
+/// **Where to live instead** (pure): `None` while the station `from` has a
+/// career `open` and fewer than [`CLOSED_HERE`] closed, or when nothing
+/// closed there. Else a station by the map every pilot has, within
+/// [`crate::relocate::JUMPS`] gates at the travel `floor`, where nothing is
+/// closed to this bot; one of the nearest [`crate::relocate::CHOICES`] by
+/// `seed`, so that the bots of one bad station spread.
+pub fn new_base(
+    blocks: &[Block],
+    map: &Map,
+    from: i64,
+    open: bool,
+    floor: f64,
+    seed: u64,
+    now: u64,
+) -> Option<i64> {
+    let closed = |station| {
+        blocks
+            .iter()
+            .filter(|b| b.station == station && now < b.until)
+            .count()
+    };
+    let here = closed(from);
+    if here == 0 || (open && here < CLOSED_HERE) {
+        return None;
+    }
+    let start = map.system_of(from)?;
+    let mut seen = BTreeSet::from([start]);
+    let mut queue = VecDeque::from([(start, 0u32)]);
+    // Breadth first: the nearest come first.
+    let mut found = Vec::new();
+    while let Some((system, gates)) = queue.pop_front() {
+        let mut stations = map.stations_in(system);
+        stations.sort_unstable();
+        found.extend(
+            stations
+                .into_iter()
+                .filter(|&s| s != from && closed(s) == 0),
+        );
+        if found.len() >= crate::relocate::CHOICES || gates == crate::relocate::JUMPS {
+            break;
+        }
+        for next in map.neighbours(system) {
+            if map.allowed(next, floor) && seen.insert(next) {
+                queue.push_back((next, gates + 1));
+            }
+        }
+    }
+    found.truncate(crate::relocate::CHOICES);
+    let pick = seed.checked_rem(found.len() as u64)?;
+    found.get(usize::try_from(pick).ok()?).copied()
+}
+
 /// The line for the bot's decision log.
 pub fn line(b: &Block, kind: ActKind, now: u64, day: u64) -> String {
     format!(
@@ -250,6 +315,60 @@ mod tests {
         // Long after, it starts over.
         let late = second.until + 2 * lasts(u32::MAX, DAY);
         assert_eq!(close(&mut blocks, RUNNER, HERE, "", late, DAY).times, 1);
+    }
+
+    #[test]
+    fn a_station_where_nothing_works_is_left_for_the_nearest_that_refused_nothing() {
+        // Systems 1 (HERE and a second station) - 2 - 3 (low security) - 4,
+        // one station each, and gates both ways.
+        const NEXT_DOOR: i64 = HERE + 1;
+        let station = |system: i64| HERE + 10 * system;
+        let mut map = Map::new().with_station(HERE, 1).with_station(NEXT_DOOR, 1);
+        for system in 1..=4 {
+            map = map.with_security(system, if system == 3 { 0.2 } else { 0.9 });
+            if system > 1 {
+                let (a, b) = (system - 1, system);
+                map = map
+                    .with_station(station(system), system)
+                    .with_gate(a, 100 * a + b, b, 100 * b + a)
+                    .with_gate(b, 100 * b + a, a, 100 * a + b);
+            }
+        }
+        let close_all = |at: &[(&str, i64)]| {
+            let mut blocks = Vec::new();
+            for (career, station) in at {
+                close(&mut blocks, career, *station, "nothing here", 0, DAY);
+            }
+            blocks
+        };
+        let any = crate::travel::ANY_SECURITY;
+        let goes = |blocks: &[Block], open, floor, now| -> BTreeSet<i64> {
+            (0..12)
+                .filter_map(|seed| new_base(blocks, &map, HERE, open, floor, seed, now))
+                .collect()
+        };
+        let set = |v: &[i64]| v.iter().copied().collect::<BTreeSet<i64>>();
+        let one = close_all(&[(RUNNER, HERE)]);
+        assert_eq!(goes(&one, true, any, 1), set(&[]), "another trade first");
+        assert_eq!(goes(&[], false, any, 1), set(&[]), "nothing was refused");
+        let near = set(&[NEXT_DOOR, station(2), station(3)]);
+        assert_eq!(goes(&one, false, any, 1), near, "no trade is left");
+        let names = ["mission_runner", "trader", "ice_miner", "gas_huffer"];
+        let many: Vec<_> = names[..CLOSED_HERE].iter().map(|c| (*c, HERE)).collect();
+        let blocks = close_all(&many);
+        assert_eq!(
+            goes(&blocks, true, any, 1),
+            near,
+            "the place is the trouble"
+        );
+        assert_eq!(goes(&blocks, true, any, lasts(1, DAY)), set(&[]), "over");
+        // A floor keeps it out of the low system and of all behind it, and a
+        // station that refused it is no better.
+        assert_eq!(goes(&blocks, true, 0.45, 1), set(&[NEXT_DOOR, station(2)]));
+        let mut worse = many.clone();
+        worse.push((RUNNER, NEXT_DOOR));
+        let worse = close_all(&worse);
+        assert_eq!(goes(&worse, true, 0.45, 1), set(&[station(2)]));
     }
 
     /// The decision after a block takes another career at once, whatever the

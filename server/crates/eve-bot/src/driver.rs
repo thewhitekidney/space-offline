@@ -8226,8 +8226,44 @@ impl Bot {
             );
         }
         self.record_as(ActKind::Career, what, vec![], Verdict::Ok, false);
+        let open = soc
+            .table
+            .iter()
+            .any(|c| c.role.is_some() && !signals.blocked.contains(c.name));
+        self.move_house(soc, open, now);
         self.save_mind();
         Ok(())
+    }
+
+    /// **Leave a station that has nothing for this bot**
+    /// ([`crate::dead_end::new_base`]) and live at another: the way home leads
+    /// there from now on. `open`: a career is still open here. Not on loan, in
+    /// a fleet or a gang, or as a corporation's CEO, who has others to think
+    /// of. What the hangar holds stays behind, as when a bot moves to richer
+    /// ground ([`crate::relocate`]).
+    fn move_house(&mut self, soc: &Society, open: bool, now: u64) {
+        let policy = &self.memory.policy;
+        let (Some(map), Some(from)) = (policy.travel.clone(), self.home_station) else {
+            return;
+        };
+        if self.lease.is_some()
+            || self.stranded.is_some()
+            || self.obs.fleet.is_some()
+            || policy.gang.is_some()
+            || self.is_ceo()
+        {
+            return;
+        }
+        let (floor, seed) = (policy.security_floor, self.memory.seed);
+        let to = crate::dead_end::new_base(&soc.lock().blocks, &map, from, open, floor, seed, now);
+        let Some(to) = to else { return };
+        self.home_station = Some(to);
+        soc.move_home(to);
+        self.stranded = Some((to, 0));
+        self.clone_set = false;
+        let line = format!("moves from station {from} to {to}: too little works here");
+        self.decision("home", &line);
+        self.record(ActKind::Travel, line, vec![to], Verdict::Ok);
     }
 }
 
@@ -8694,6 +8730,35 @@ mod tests {
             full.set(true);
             assert_eq!(w.check(&world, &session, clock::instant()), want);
         }
+    }
+
+    /// With too little open at its station the bot takes another for its home,
+    /// and flies there; on loan it stays.
+    #[test]
+    fn a_bot_whose_station_refuses_it_moves_its_home() {
+        const HERE: i64 = 60_000_001;
+        const THERE: i64 = 60_000_002;
+        let now = clock::unix_secs();
+        let mut mind = Mind::seeded("Invented Mover", 1, FIXTURE, &Signals::default(), now);
+        for (career, _) in &crate::dead_end::ERRANDS[..crate::dead_end::CLOSED_HERE] {
+            crate::dead_end::close(&mut mind.blocks, career, HERE, "nothing", now, DAY_SECS);
+        }
+        let soc = Society::new(mind, FIXTURE, Signals::default());
+        let map = crate::travel::Map::new()
+            .with_security(1, 0.9)
+            .with_station(HERE, 1)
+            .with_station(THERE, 1);
+        let mut bot = queued_bot(false);
+        bot.memory.policy.travel = Some(Arc::new(map));
+        bot.home_station = Some(HERE);
+        bot.lease = Some(HERE);
+        bot.move_house(&soc, true, now);
+        assert_eq!(bot.home_station, Some(HERE), "on loan");
+        bot.lease = None;
+        bot.move_house(&soc, true, now);
+        assert_eq!(bot.home_station, Some(THERE));
+        assert_eq!(bot.stranded, Some((THERE, 0)), "it flies there");
+        assert_eq!(soc.lock().home, Some(THERE));
     }
 
     /// Broken off for a pause or the budget, a bot far from home docks where
