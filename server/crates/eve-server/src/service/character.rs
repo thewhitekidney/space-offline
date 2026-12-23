@@ -31,6 +31,12 @@ use crate::skill_queue::{
 };
 use crate::standings::char_standings_value;
 
+/// How many ids one `GetOrganizationInfoForCharacters` call is answered for.
+/// Local chat asks once for the members it lacks **[V]**; the number is ours,
+/// above the thousand pilots and bots one system is meant to hold **[A]**
+/// (falsified by a Local list that leaves members without a corporation).
+const MAX_ORGANIZATION_IDS: usize = 2_000;
+
 /// The services dispatched here. `Registry::dispatch` consults this to route.
 pub(crate) const SERVICES: &[&str] = &[
     "charMgr",
@@ -172,8 +178,11 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
             // character nobody knows is left out.
             "GetOrganizationInfoForCharacters" => {
                 let opt = |v: Option<i64>| v.map_or(PyValue::None, PyValue::Int);
-                let rows = args::Args::new(req)
-                    .int_list(0)
+                let mut ids = args::Args::new(req).int_list(0);
+                ids.truncate(MAX_ORGANIZATION_IDS);
+                ids.sort_unstable();
+                ids.dedup();
+                let rows = ids
                     .into_iter()
                     .filter_map(|id| {
                         let c = reg.character(id)?;
@@ -2032,6 +2041,25 @@ mod tests {
             panic!("the client calls iteritems: {answer:?}")
         };
         assert_eq!(rows.len(), 1, "a character nobody knows is left out");
+
+        let mut ask = |ids: Vec<i64>| {
+            let ids = PyValue::List(ids.into_iter().map(PyValue::Int).collect());
+            let answer = call_args(
+                &mut reg,
+                "charMgr",
+                "GetOrganizationInfoForCharacters",
+                &[ids],
+            );
+            match answer {
+                Ok(PyValue::Dict(rows)) => rows.len(),
+                other => panic!("a dict: {other:?}"),
+            }
+        };
+        assert_eq!(ask(vec![actor, actor]), 1, "one row per character");
+        let mut long = vec![424_242; MAX_ORGANIZATION_IDS];
+        long.push(actor);
+        assert_eq!(ask(long), 0, "ids past the limit are not looked up");
+
         let (PyValue::Instance { state, .. }, key) = &rows[0] else {
             panic!("an attribute bag per character: {rows:?}")
         };
