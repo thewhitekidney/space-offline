@@ -83,6 +83,8 @@ fn merge_one(
         return Err(not_here());
     };
     if source_id == dest_id
+        || crate::trade::holds(reg, source_id)
+        || crate::trade::holds(reg, dest_id)
         || source.owner_id != owner
         || dest.owner_id != owner
         || source.singleton

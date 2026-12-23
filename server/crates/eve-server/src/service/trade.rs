@@ -893,4 +893,83 @@ mod tests {
         .expect("tuple");
         assert_eq!(at(&reg, ITEM), Slot::new(ALICE, c, FLAG_HANGAR));
     }
+
+    /// Offer Alice's ore stack, through the session's `Add`.
+    fn stage_stack(reg: &mut Registry) -> i64 {
+        let container = start(reg);
+        sess(reg, ALICE, "Add", &[PyValue::Int(STACK)]).expect("offered");
+        container
+    }
+
+    fn assert_staged(reg: &Registry, container: i64) {
+        let i = reg.store().get(STACK).expect("still there");
+        assert_eq!(
+            (i.owner_id, i.location_id, i.quantity),
+            (ALICE, container, 50)
+        );
+    }
+
+    #[test]
+    fn a_staged_item_is_not_split_and_the_trade_still_completes() {
+        let mut reg = world();
+        let container = stage_stack(&mut reg);
+        let count = reg.store().items().len();
+        for (service, method) in [("invbroker", "SplitStack"), ("contractProxy", "SplitStack")] {
+            let args = [
+                PyValue::Int(container),
+                PyValue::Int(STACK),
+                PyValue::Int(20),
+                PyValue::Bool(false),
+                PyValue::Int(FLAG_HANGAR),
+            ];
+            call(&mut reg, ALICE, service, method, &args, &[]).unwrap_err();
+            assert_staged(&reg, container);
+        }
+        assert_eq!(reg.store().items().len(), count);
+        for who in [ALICE, BOB] {
+            let offer = manifest(container, [0.0, 0.0], &[STACK]);
+            sess(&mut reg, who, "MakeOffer", &[offer]).expect("accepted");
+        }
+        assert!(reg.trades.of(ALICE).is_none());
+        let i = reg.store().get(STACK).expect("swapped");
+        assert_eq!((i.owner_id, i.quantity), (BOB, 50));
+    }
+
+    #[test]
+    fn a_staged_item_is_not_trashed_and_the_cancelled_trade_returns_it() {
+        let mut reg = world();
+        let container = stage_stack(&mut reg);
+        let args = [
+            PyValue::List(vec![PyValue::Int(STACK)]),
+            PyValue::Int(container),
+        ];
+        call(&mut reg, ALICE, "invbroker", "TrashItems", &args, &[]).unwrap_err();
+        assert_staged(&reg, container);
+        sess(&mut reg, ALICE, "Abort", &[]).expect("cancelled");
+        assert_eq!(at(&reg, STACK), Slot::new(ALICE, STATION, FLAG_HANGAR));
+    }
+
+    #[test]
+    fn what_is_inside_a_staged_thing_is_held_too_until_the_trade_ends() {
+        let mut reg = world();
+        start(&mut reg);
+        let mut items = reg.store().items().to_vec();
+        items.push(item(100_000_940, ORE, ALICE, 1, true));
+        items.iter_mut().for_each(|i| {
+            if i.item_id == 100_000_940 {
+                i.location_id = ITEM;
+            }
+        });
+        reg.apply_snapshot(crate::store::Snapshot {
+            items,
+            next_item_id: 100_000_950,
+            ..crate::store::Snapshot::default()
+        });
+        assert!(!crate::trade::holds(&reg, 100_000_940));
+        sess(&mut reg, ALICE, "Add", &[PyValue::Int(ITEM)]).expect("offered");
+        assert!(crate::trade::holds(&reg, ITEM));
+        assert!(crate::trade::holds(&reg, 100_000_940));
+        sess(&mut reg, ALICE, "Abort", &[]).expect("cancelled");
+        assert!(!crate::trade::holds(&reg, 100_000_940));
+    }
 }

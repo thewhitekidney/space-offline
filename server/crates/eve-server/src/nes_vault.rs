@@ -493,7 +493,9 @@ pub fn deposit(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, Service
     let stack = reg
         .store()
         .get(item_id)
-        .filter(|i| i.owner_id == actor && i.type_id == TYPE_PLEX)
+        .filter(|i| {
+            i.owner_id == actor && i.type_id == TYPE_PLEX && !crate::trade::holds(reg, item_id)
+        })
         .map(|i| (i.quantity, i.flag_id));
     let Some((have, _)) = stack else {
         return fail(reg, "PlexDepositInvalidAmount");

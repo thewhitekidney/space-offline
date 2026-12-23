@@ -2343,7 +2343,7 @@ fn split_stack(
     let Some(item) = reg.store().get(item_id) else {
         return Err(con_error("ConCannotTradeItemSanity", vec![]));
     };
-    if item.slot() != hangar || item.singleton {
+    if item.slot() != hangar || item.singleton || crate::trade::holds(reg, item_id) {
         return Err(con_error("ConCannotTradeItemSanity", vec![]));
     }
     if qty < 1 || qty >= item.quantity {

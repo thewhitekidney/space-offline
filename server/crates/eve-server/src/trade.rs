@@ -209,6 +209,24 @@ fn unstage(reg: &mut Registry, item_id: i64) {
     reg.deltas_mut().del(KIND, &stage_key(item_id));
 }
 
+/// Whether `id` is an open trade's container, or an item in one, directly or
+/// inside a ship or container there. Such a thing stays as it is until the
+/// trade ends: every inventory call that could reach it asks this.
+pub(crate) fn holds(reg: &Registry, id: i64) -> bool {
+    let mut at = id;
+    // Deeper than anything nests.
+    for _ in 0..8 {
+        if reg.trades.open.iter().any(|t| t.container_id == at) {
+            return true;
+        }
+        let Some(item) = reg.item(at) else {
+            return false;
+        };
+        at = item.location_id;
+    }
+    false
+}
+
 /// The ids of the items now in a trade's container, sorted.
 fn staged_ids(reg: &Registry, container: i64) -> Vec<i64> {
     let mut ids: Vec<i64> = reg

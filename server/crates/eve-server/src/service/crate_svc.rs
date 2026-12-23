@@ -65,7 +65,7 @@ fn own_crate(
     let item = reg
         .store()
         .get(id)
-        .filter(|i| i.owner_id == actor)
+        .filter(|i| i.owner_id == actor && !crate::trade::holds(reg, id))
         .cloned()
         .ok_or_else(|| notify("There is no crate to open."))?;
     let row = row_of(reg, rows, item.type_id).ok_or_else(|| notify("That is not a crate."))?;

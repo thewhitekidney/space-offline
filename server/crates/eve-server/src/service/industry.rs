@@ -1422,6 +1422,7 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                     .items()
                     .iter()
                     .filter(|i| i.owner_id == actor && i.location_id == r.input_location_id)
+                    .filter(|i| !crate::trade::holds(reg, i.item_id))
                     .map(crate::industry::Stack::of)
                     .collect();
                 let pilot = crate::industry::Pilot {

@@ -2081,7 +2081,7 @@ fn split_stack(reg: &mut Registry, req: &Request<'_>) -> Result<(), ServiceError
     let stack = reg
         .store()
         .get(item_id)
-        .filter(|i| i.slot() == hangar && !i.singleton)
+        .filter(|i| i.slot() == hangar && !i.singleton && !crate::trade::holds(reg, item_id))
         .ok_or_else(not_in_hangar)?;
     if qty < 1 || qty >= stack.quantity {
         return Err(custom_notify(
@@ -2123,6 +2123,7 @@ fn trash_items(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue, Service
     let mut edits: Vec<crate::item::Edit> = Vec::new();
     for id in ids {
         let trashable = reg.store().get(id).is_some_and(|i| i.slot() == hangar)
+            && !crate::trade::holds(reg, id)
             && boarded != Some(id)
             && !reg.store().items().iter().any(|i| i.location_id == id)
             && !edits

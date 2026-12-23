@@ -858,6 +858,9 @@ pub(crate) fn stack_all(
     actor: i64,
     container: &Item,
 ) -> Result<PyValue, ServiceError> {
+    if crate::trade::holds(reg, container.item_id) {
+        return Ok(PyValue::None);
+    }
     let slot = Slot::new(actor, container.item_id, FLAG_IN_CONTAINER);
     let plan = reg.store().stack_plan(slot);
     if plan.is_empty() {
