@@ -1209,7 +1209,8 @@ pub fn own_attribute_in(content: &Content, type_id: i64, attribute_id: i64) -> O
 fn grantable_from<'t>(t: &'t Installed, needle: &str) -> Option<&'t ItemType> {
     match needle.parse::<i64>() {
         Ok(id) => t.item(id).filter(|i| {
-            t.is_published(i.type_id)
+            // Every proving filament is unpublished, the active events' too.
+            (t.is_published(i.type_id) || i.group_id == crate::proving::queue::FILAMENT_GROUP)
                 && i.group_id != crate::combat::GROUP_WRECK
                 && i.group_id != crate::skyhook_theft::GROUP_SILO
         }),
@@ -1774,6 +1775,22 @@ type\t990186003\t990772\t7\t1\t1\t1.0\t0.0\t0.0\t1.0\t0\t\t\tFixture Module
             i.item_named("Fixture Silo").is_none(),
             "never granted by name"
         );
+    }
+
+    /// A proving filament is unpublished and still granted by id (`/createitem`);
+    /// another unpublished type is not. Invented rows.
+    #[test]
+    fn an_unpublished_proving_filament_is_granted_by_id() {
+        let t = Table::parse(&format!(
+            "type\t990186005\t{f}\t17\t0\t1\t0.1\t0.0\t0.0\t1.0\t0\t\t\tFixture Filament
+type\t990186006\t990773\t17\t0\t1\t0.1\t0.0\t0.0\t1.0\t0\t\t\tFixture Hidden
+",
+            f = crate::proving::queue::FILAMENT_GROUP,
+        ))
+        .unwrap();
+        let i = Installed::build(t);
+        assert!(grantable_from(&i, "990186005").is_some());
+        assert!(grantable_from(&i, "990186006").is_none());
     }
 
     /// ABYSS-TD: a wreck is never granted, even when the bundle publishes

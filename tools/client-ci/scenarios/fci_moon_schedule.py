@@ -1876,7 +1876,7 @@ def eoci_main(EOCI_NAME):
                   and abs((chunk - start_move) - (duration - BOMBARDMENT) * SEC_TICKS) <= 2 * SEC_TICKS,
                   'span %s ticks, wanted %s' % (text(None if chunk is None else chunk - start_move),
                                                 text((duration - BOMBARDMENT) * SEC_TICKS)))
-            auto = type_attr(sess_attr('shipid'), ATTR_AUTO_FRACTURE)
+            auto = type_attr(tids[0], ATTR_AUTO_FRACTURE)
             check("naturalDecayTime - chunkAvailableTime is the client's own attribute 2698 within 2 s",
                   auto is not None and decay is not None and chunk is not None
                   and abs((decay - chunk) - auto * SEC_TICKS) <= 2 * SEC_TICKS,
@@ -1919,7 +1919,7 @@ def eoci_main(EOCI_NAME):
         # 7. the GM's advance: ready now
         n2 = len(updates)
         gm_check('/extraction advance ready', '/extraction advance ready', expect=['extraction'])
-        blue = builtin('blue')
+        import blue
         got, waited = wait_for(
             lambda: len(updates) > n2 and updates[-1][1] is not None
             and getattr_safe(updates[-1][1], 'chunkAvailableTime') is not None

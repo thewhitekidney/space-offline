@@ -1516,7 +1516,7 @@ def eoci_main(EOCI_NAME):
             except Exception:
                 bad.append((k, v))
         check('every buff is (value, expiry) with a non-zero value', not bad, text(bad)[:200])
-        blue = builtin('blue')
+        import blue
         sim = safe(lambda: blue.os.GetSimTime())
         if sim[0]:
             future = [k for k, v in got.items() if v[1] > sim[1]]

@@ -400,9 +400,11 @@ pub fn attack_turn(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
     };
     remember(m, o, system);
     // Survival first: a hostile pilot on the grid, or a hurt ship, is the
-    // hunter's own turn.
+    // hunter's own turn. A pod is no threat: one that lingers out of gun
+    // range would hold the siege up for good.
     if o.hunt.pilots.iter().any(|p| {
         p.hostile
+            && p.type_id != Some(brain::CAPSULE)
             && o.park
                 .as_ref()
                 .is_some_and(|k| k.ego.surface_to(&p.ball) <= super::NEAR)
@@ -963,6 +965,11 @@ mod tests {
         assert_eq!(m.structure_war.engaged, None);
         // Far off the grid it does not count.
         o.hunt.pilots = vec![pilot(50, 10.0 * crate::hunt::NEAR, false)];
+        assert!(attack_turn(&mut m, &o).is_some());
+        // Nor does a pod, however close.
+        let mut pod = pilot(50, 10_000.0, false);
+        pod.type_id = Some(crate::brain::CAPSULE);
+        o.hunt.pilots = vec![pod];
         assert!(attack_turn(&mut m, &o).is_some());
     }
 

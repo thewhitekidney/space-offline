@@ -1489,7 +1489,8 @@ def eoci_main(EOCI_NAME):
             if tid:
                 fil = tid
                 break
-        ok_t, group = safe(lambda: cfg_.invtypes.Get(fil).groupID)
+        import evetypes
+        ok_t, group = safe(lambda: evetypes.GetGroupID(fil))
         check('an active event names a filament type of the client',
               bool(fil) and ok_t and group == FILAMENT_GROUP,
               'filamentTypeID %s, groupID %s' % (text(fil), text(group)))
