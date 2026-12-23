@@ -12,6 +12,7 @@ same bytes and `--check` can run in the gate.
     python3 -I tools/status-page.py --audit   # compare rows with var/regress-*; clean: stamp checked-at
     python3 -I tools/status-page.py --audit --since BASE   # only rows changed since BASE fail
     python3 -I tools/status-page.py --waves   # add var/regress-wave* counts to waves.tsv
+    python3 -I tools/status-page.py --proofs var/regress-X --client-build N   # record its passes in proofs.tsv
 
 `--audit` and `--waves` read the gitignored `var/`, so only a machine with the
 regression results can run them. `--audit` reports and never edits a row: a
@@ -21,6 +22,10 @@ other row it prints a `status-page: note:` line and passes (verdict drift is for
 `tools/gate.sh --env-checks`). A clean audit stamps `# checked-at <HEAD>`
 unless `--no-stamp` is given (the gate passes it). It also fails on a scenario
 with a verdict, or a regress.list row, that no row cites; without `var/` it skips.
+
+`docs/status/proofs.tsv` holds, per scenario, the client build and the date of its newest
+recorded pass. A client-proved row shows the oldest of its scenarios' entries, so the page says
+which client the claim rests on.
 
 Issue numbers appear on the page only when `EVE_ISSUES_URL` is set (they are
 rendered as links `$EVE_ISSUES_URL/<n>`); the committed page is built without
@@ -42,6 +47,7 @@ if __name__ == "__main__":
     _sys.path.append(_sys.path.pop(0))
 
 import argparse
+import datetime
 import glob
 import importlib.util
 import math
@@ -57,6 +63,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATUS_DIR = "docs/status"
 COLUMNS = ["system", "feature", "state", "evidence", "issue", "theme", "note"]
 WAVE_COLUMNS = ["wave", "date", "sha", "rows", "green", "red", "no_verdict", "scope", "note"]
+PROOF_COLUMNS = ["scenario", "build", "date"]
 
 # What each state means, in the order the page lists them.
 STATES = {
@@ -204,6 +211,7 @@ def validate(rows: list[dict], known: set[str], themes: dict[str, str]) -> list[
 
 
 THEMES = "docs/status/themes.tsv"
+PROOFS = "docs/status/proofs.tsv"
 
 
 def plan_themes(root: str) -> dict[str, str]:
@@ -457,9 +465,66 @@ def regress_svg(waves: list[dict]) -> str:
     return svg(int(y + 24), "Client regression waves: passed, failed and no verdict per wave", body)
 
 
-def row_line(r: dict) -> str:
+def read_proofs(root: str) -> dict[str, tuple[str, str]]:
+    """scenario -> (client build, date) of its newest recorded pass; {} without the table."""
+    path = os.path.join(root, PROOFS)
+    if not os.path.exists(path):
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for r in read_table(path, PROOF_COLUMNS)[0]:
+        if not re.fullmatch(r"\d{7}", r["build"]) or not re.fullmatch(r"\d{4}-\d\d-\d\d", r["date"]):
+            raise Bad(f"{PROOFS}:{r['line']}: want a 7 digit build and a YYYY-MM-DD date")
+        if r["scenario"] in out:
+            raise Bad(f"{PROOFS}:{r['line']}: {r['scenario']} twice")
+        out[r["scenario"]] = (r["build"], r["date"])
+    return out
+
+
+def proof_of(r: dict, proofs: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
+    """What a client-proved row rests on: the oldest (build, date) among its scenarios' newest
+    recorded passes, so one fresh scenario cannot hide a stale one."""
+    if r["state"] != "client-proved":
+        return None
+    seen = [proofs[c] for c in scenarios_in(r["evidence"], {n.split("@")[0] for n in proofs}) if c in proofs]
+    return min(seen, key=lambda p: (int(p[0]), p[1])) if seen else None
+
+
+def record_proofs(root: str, run: str, build_no: str) -> int:
+    """Put the passes of one run (its regress.tsv, dated by the file) in proofs.tsv."""
+    if not re.fullmatch(r"\d{7}", build_no):
+        raise Bad("--proofs needs --client-build with the 7 digit build the run used")
+    tsv = os.path.join(run, "regress.tsv")
+    date = datetime.date.fromtimestamp(os.path.getmtime(tsv)).isoformat()
+    path = os.path.join(root, PROOFS)
+    proofs = read_proofs(root)
+    comments = read_table(path, PROOF_COLUMNS)[1] if os.path.exists(path) else []
+    passed = [name for name, code in read_verdicts(tsv).items() if code == "0"]
+    for name in passed:
+        old = proofs.get(name)
+        if old is None or (int(old[0]), old[1]) < (int(build_no), date):
+            proofs[name] = (build_no, date)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("".join(c + "\n" for c in comments) + "\t".join(PROOF_COLUMNS) + "\n")
+        f.write("".join(f"{n}\t{b}\t{d}\n" for n, (b, d) in sorted(proofs.items())))
+    return len(passed)
+
+
+def proofs_line(rows: list[dict], proofs: dict[str, tuple[str, str]]) -> str:
+    """How many client-proved rows rest on the newest build in the table; "" without one."""
+    if not proofs:
+        return ""
+    newest = max((b for b, _ in proofs.values()), key=int)
+    proved = [r for r in rows if r["state"] == "client-proved"]
+    on = sum((proof_of(r, proofs) or ("",))[0] == newest for r in proved)
+    return (f"**{on} of {len(proved)}** client-proved features have passed on client build {newest}; "
+            "the others on an older one, or before builds were recorded (each line below says which).")
+
+
+def row_line(r: dict, proofs: dict[str, tuple[str, str]] | None = None) -> str:
     mark = "x" if r["state"] in FINISHED else " "
-    bits = [f"- [{mark}] {r['feature']}: *{r['state']}*, {r['evidence']}"]
+    proof = proof_of(r, proofs or {})
+    on = f" (build {proof[0]}, {proof[1]})" if proof else ""
+    bits = [f"- [{mark}] {r['feature']}: *{r['state']}*{on}, {r['evidence']}"]
     if issue_text(r["issue"]):
         bits.append(f" ({issue_text(r['issue'])})")
     if r["note"]:
@@ -516,7 +581,9 @@ Do not edit this file or the SVGs: they are generated, and the gate fails if the
 """
 
 
-def readme(rows: list[dict], waves: list[dict], themes: dict[str, str], checked_at: str, tq_block: str = "") -> str:
+def readme(rows: list[dict], waves: list[dict], themes: dict[str, str], checked_at: str, tq_block: str = "",
+           proofs: dict[str, tuple[str, str]] | None = None) -> str:
+    proofs = proofs or {}
     h = headline(rows)
     last = waves[-1] if waves else None
     out = [
@@ -529,6 +596,8 @@ def readme(rows: list[dict], waves: list[dict], themes: dict[str, str], checked_
     if last:
         out.append("")
         out.append(f"Latest client wave: **{last['wave']}**, {last['green']} of {last['rows']} passed ({last['scope']}).")
+    if proofs_line(rows, proofs):
+        out += ["", proofs_line(rows, proofs)]
     out += [
         "",
         "![Overall: one mark per feature, proved, built, part built, missing, unknown](overall.svg)",
@@ -597,7 +666,7 @@ def readme(rows: list[dict], waves: list[dict], themes: dict[str, str], checked_
             n = sum(g.values())
             tail = f"all {n} proved" if g["proved"] == n else f"{g['proved']} of {n} proved, {n - g['proved']} open"
             out += [f"<details><summary><b>{escape(name)}</b>: {tail}</summary>", ""]
-            out += [row_line(r) for r in members]
+            out += [row_line(r, proofs) for r in members]
             out += ["", "</details>", ""]
     out += ["## Parked", ""]
     out += [
@@ -637,7 +706,7 @@ def build(root: str) -> dict[str, str]:
     found = [c.split()[-1] for c in comments if c.startswith("# checked-at ")]
     checked_at = found[0] if found else "unknown"
     return {
-        f"{STATUS_DIR}/README.md": readme(rows, waves, themes, checked_at, tq_block(root)),
+        f"{STATUS_DIR}/README.md": readme(rows, waves, themes, checked_at, tq_block(root), read_proofs(root)),
         f"{STATUS_DIR}/overall.svg": overall_svg(rows),
         f"{STATUS_DIR}/systems.svg": systems_svg(rows),
         f"{STATUS_DIR}/left.svg": left_svg(rows, themes),
@@ -864,8 +933,12 @@ def main(argv: list[str] | None = None, root: str = ROOT) -> int:
     p.add_argument("--since", metavar="BASE",
                    help="with --audit: a finding from var/ verdicts fails only for a row changed since BASE")
     p.add_argument("--no-stamp", action="store_true", help="with --audit: report only, never rewrite a file")
+    p.add_argument("--proofs", metavar="DIR", help="record the passes of DIR/regress.tsv in proofs.tsv")
+    p.add_argument("--client-build", default="", help="with --proofs: the client build the run used")
     args = p.parse_args(argv)
     try:
+        if args.proofs:
+            print(f"status-page: {record_proofs(root, args.proofs, args.client_build)} passes recorded")
         if args.waves:
             print(f"status-page: {update_waves(root, args.var)} waves in waves.tsv")
         files = build(root)

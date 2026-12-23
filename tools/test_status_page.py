@@ -58,6 +58,53 @@ WAVES = [
 ]
 
 
+class TestProofs(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        os.makedirs(os.path.join(self.root, sp.STATUS_DIR))
+
+    def run_of(self, name, *verdicts, day=1):
+        d = os.path.join(self.root, name)
+        os.makedirs(d)
+        path = os.path.join(d, "regress.tsv")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join(f"{n}\t{code}\n" for n, code in verdicts))
+        os.utime(path, (day * 86400 + 43200,) * 2)
+        return d
+
+    def test_only_passes_are_recorded_and_the_newest_build_wins(self):
+        sp.record_proofs(self.root, self.run_of("a", ("fci_alpha", 0), ("fci_beta", 1), ("fci_gamma", 0), day=9), "1000001")
+        sp.record_proofs(self.root, self.run_of("b", ("fci_alpha", 0), ("fci_gamma", 1), day=5), "1000002")
+        sp.record_proofs(self.root, self.run_of("c", ("fci_alpha", 0), day=20), "1000001")
+        self.assertEqual(sp.read_proofs(self.root),
+                         {"fci_alpha": ("1000002", "1970-01-06"), "fci_gamma": ("1000001", "1970-01-10")})
+
+    def test_a_row_shows_the_oldest_of_its_scenarios(self):
+        proofs = {"fci_alpha": ("1000002", "2000-02-01"), "fci_beta": ("1000001", "2000-01-01")}
+        both = row(evidence="fci_alpha W2, fci_beta W1")
+        self.assertIn("*client-proved* (build 1000001, 2000-01-01), fci_alpha", sp.row_line(both, proofs))
+        self.assertIn("*client-proved*, fci_gamma", sp.row_line(row(evidence="fci_gamma W2"), proofs))
+        open_row = row(state="built-unproved", evidence="fci_alpha red", theme="3.1")
+        self.assertNotIn("(build", sp.row_line(open_row, proofs))
+
+    def test_the_headline_counts_rows_proved_on_the_newest_build(self):
+        proofs = {"fci_alpha": ("1000002", "2000-02-01"), "fci_beta": ("1000001", "2000-01-01")}
+        rows = [row("One"), row("Two", evidence="fci_beta"), row("Three", evidence="fci_gamma")]
+        self.assertIn("**1 of 3** client-proved features have passed on client build 1000002", sp.proofs_line(rows, proofs))
+        self.assertEqual(sp.proofs_line(rows, {}), "")
+
+    def test_a_malformed_build_is_refused(self):
+        run = self.run_of("a", ("fci_alpha", 0))
+        with self.assertRaises(sp.Bad):
+            sp.record_proofs(self.root, run, "latest")
+        with open(os.path.join(self.root, sp.PROOFS), "w", encoding="utf-8") as f:
+            f.write("scenario\tbuild\tdate\nfci_alpha\tnew\t2000-01-01\n")
+        with self.assertRaises(sp.Bad):
+            sp.read_proofs(self.root)
+
+
 class Counting(unittest.TestCase):
     def test_parked_rows_stay_out_of_the_percentages(self):
         h = sp.headline(sample())
