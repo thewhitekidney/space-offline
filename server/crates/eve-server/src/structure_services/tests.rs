@@ -409,6 +409,10 @@ fn a_module_forced_offline_tells_the_pilot_at_the_controls() {
     let _ = reg.take_pending();
     force_offline(&mut reg, SID, m, 2).expect("already offline");
     assert!(!names(&mut reg).contains(&"OnModuleAttributeChanges"));
+    // Online again: the pilot is told of that change too.
+    set(&mut reg, BOSS, m, true).expect("online again");
+    let sent = names(&mut reg);
+    assert!(sent.contains(&"OnModuleAttributeChanges"), "{sent:?}");
 }
 
 #[test]

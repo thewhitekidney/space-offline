@@ -843,25 +843,7 @@ pub fn force_offline(
     let Some(s) = structure::get(reg.deltas(), sid) else {
         return Err(notify("That structure does not exist."));
     };
-    let was_online = fitted_one(reg, &s, module_id)?.online;
-    let answer = change_online(MODULE_SERVICES, reg, &s, module_id, false, now)?;
-    // The pilot at the controls did not ask for this, so his client's dogma
-    // still has the module online: it stops the online effect on this
-    // attribute change alone (`crate::overheat`, a burnt-out module, sends the
-    // same) and refuses to online the module again without it.
-    if was_online && let Some(pilot) = crate::structure_dock::control::pilot_of(reg, sid) {
-        reg.push(crate::overheat::Changes {
-            to: pilot,
-            time: now,
-            changes: vec![crate::overheat::Change {
-                item_id: module_id,
-                attribute_id: crate::modules::ATTR_IS_ONLINE,
-                new_value: 0.0,
-                old_value: 1.0,
-            }],
-        });
-    }
-    Ok(answer)
+    change_online(MODULE_SERVICES, reg, &s, module_id, false, now)
 }
 
 /// The online checks that follow the control and the module (A20, A6, A7):
@@ -1011,11 +993,32 @@ fn change_online(
 }
 
 /// The online effect (16) to the pilot at the controls, as a ship's module
-/// gets it **[V]** (`OnGodmaShipEffect`, with the structure as the ship).
+/// gets it **[V]** (`OnGodmaShipEffect`, with the structure as the ship), and
+/// the `isOnline` attribute's change.
+///
+/// The client keeps the state twice **[V]**. Its dogma location starts or
+/// stops the online effect itself when the pilot asks, and on the attribute
+/// change when the server does (the fuel ran out); it passes over a value it
+/// already has (`clientDogmaLocation.OnModuleAttributeChanges`). `godma`'s
+/// `isOnline` moves on the attribute change alone
+/// (`godma.ApplyAttributeChange`), so without it a module put online again
+/// after the fuel ran out still read offline there.
 fn push_online(reg: &mut Registry, sid: i64, module_id: i64, on: bool, now: i64) {
-    if let Some(pilot) = crate::structure_dock::control::pilot_of(reg, sid) {
-        reg.push(crate::modules::online_push(pilot, sid, module_id, on, now));
-    }
+    let Some(pilot) = crate::structure_dock::control::pilot_of(reg, sid) else {
+        return;
+    };
+    reg.push(crate::modules::online_push(pilot, sid, module_id, on, now));
+    let (new_value, old_value) = if on { (1.0, 0.0) } else { (0.0, 1.0) };
+    reg.push(crate::overheat::Changes {
+        to: pilot,
+        time: now,
+        changes: vec![crate::overheat::Change {
+            item_id: module_id,
+            attribute_id: crate::modules::ATTR_IS_ONLINE,
+            new_value,
+            old_value,
+        }],
+    });
 }
 
 /// Unfit `module_id` from `sid`: the controls, the role, fitted here; taken
