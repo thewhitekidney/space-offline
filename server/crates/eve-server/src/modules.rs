@@ -1297,8 +1297,7 @@ pub fn active_fx_all(w: &Registry) -> Vec<SpecialFx> {
     out.extend(crate::npc_ewar::running_fx(w, now));
     for d in w.modules().drones().iter() {
         if let Some(t) = d.firing {
-            let mining = crate::drones::is_miner(w.content(), d.kind.type_id);
-            out.push(crate::drones::gun_fx(Vec::new(), d, t, true, mining));
+            out.push(crate::drones::gun_fx(Vec::new(), d, t, true));
         }
     }
     // A late arrival's `effectStates` row carries no `graphicInfo`, and the beam's

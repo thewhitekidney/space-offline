@@ -429,6 +429,12 @@ pub fn chance_of(
 ) -> f64 {
     let module_pct =
         module_value(w, ship_id, module_id, type_id, ATTR_ACCESS_DIFFICULTY_BONUS).unwrap_or(0.0);
+    chance_for(w, character_id, module_pct)
+}
+
+/// [`chance`] for this pilot with a tool that adds `module_pct`: a salvager,
+/// or a salvage drone.
+pub(crate) fn chance_for(w: &Registry, character_id: i64, module_pct: f64) -> f64 {
     let per_level =
         crate::typedata::attribute_in(w.content(), SKILL_SALVAGING, ATTR_SKILL_PER_LEVEL)
             .unwrap_or(SKILL_PCT_FALLBACK);
@@ -494,12 +500,7 @@ pub fn check_activation(
             vec![("type", modules::type_arg(wreck.type_id))],
         ));
     }
-    let (size, race) = salvage_table(w).class_of(wreck.type_id);
-    let need = worst_case_m3(
-        salvage_table(w).yields_for(size, race),
-        most_draws(size),
-        |t| crate::item::find_in(w.content(), t).map(|i| i.volume),
-    );
+    let need = room_needed(w, wreck.type_id);
     let free = crate::mining::cargo_free(w, ship_id, ship_type_id);
     if free < need {
         return Err(modules::user_error(
@@ -511,6 +512,16 @@ pub fn check_activation(
         ));
     }
     Ok(())
+}
+
+/// The most cargo, m3, that salvaging a wreck of `wreck_type` can yield.
+pub(crate) fn room_needed(w: &Registry, wreck_type: i64) -> f64 {
+    let (size, race) = salvage_table(w).class_of(wreck_type);
+    worst_case_m3(
+        salvage_table(w).yields_for(size, race),
+        most_draws(size),
+        |t| crate::item::find_in(w.content(), t).map(|i| i.volume),
+    )
 }
 
 fn salvage_table(w: &Registry) -> &Table {
@@ -582,29 +593,77 @@ fn salvage_cycle(w: &mut Registry, c: &Cycle) {
         );
         return;
     }
-    if w.store().contents_of(wreck_id).next().is_some() {
-        modules::stop(
+    let p = chance_of(w, c.character_id, c.ship_id, c.module_id, c.type_id);
+    let _ = match work_wreck(w, c.character_id, c.ship_id, wreck_id, c.module_id, p, c.at) {
+        Worked::Gone => modules::stop(w, c.module_id, c.at, None),
+        Worked::Loot => modules::stop(
             w,
             c.module_id,
             c.at,
             Some(type_error("SalvagingPointlessLoot", wreck.type_id)),
-        );
-        return;
-    }
-    let mut s = seed::stream(
-        w.world().seed,
-        seed::Kind::Loot,
-        &[STREAM_TAG, wreck_id as u64, c.module_id as u64, c.at as u64],
-    );
-    let p = chance_of(w, c.character_id, c.ship_id, c.module_id, c.type_id);
-    if !s.chance(p) {
-        modules::stop(
+        ),
+        Worked::Failed => modules::stop(
             w,
             c.module_id,
             c.at,
             Some(module_error("SalvagingFailure", vec![])),
-        );
-        return;
+        ),
+        Worked::Done { hollow, lost } => {
+            let key = if hollow {
+                "SalvagingSuccessHollow"
+            } else if lost > 0 {
+                "SalvagingSuccessOverloaded"
+            } else {
+                "SalvagingSuccess"
+            };
+            modules::stop(w, c.module_id, c.at, Some(type_error(key, wreck.type_id)))
+        }
+    };
+}
+
+/// What one salvage attempt came to ([`work_wreck`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Worked {
+    /// No such wreck any more.
+    Gone,
+    /// Its loot is still in it.
+    Loot,
+    /// The roll failed; the wreck stays.
+    Failed,
+    /// Salvaged, and the wreck is gone. `hollow`: it yielded nothing;
+    /// `lost`: units the hold had no room for.
+    Done { hollow: bool, lost: i64 },
+}
+
+/// **One salvage attempt** on `wreck_id` by `owner`'s ship, after the
+/// caller's own range checks: the roll, the yield into the cargo hold, the
+/// theft rule and the wreck's removal. `source_id` is the salvager module or
+/// salvage drone (it seeds the roll); `p` is [`chance_for`]'s.
+pub(crate) fn work_wreck(
+    w: &mut Registry,
+    owner: i64,
+    ship_id: i64,
+    wreck_id: i64,
+    source_id: i64,
+    p: f64,
+    at: i64,
+) -> Worked {
+    let Some(wreck) = w.combat().wreck(wreck_id).copied() else {
+        return Worked::Gone;
+    };
+    let Some(ship_type_id) = w.character(owner).map(|ch| ch.ship_type_id) else {
+        return Worked::Gone;
+    };
+    if w.store().contents_of(wreck_id).next().is_some() {
+        return Worked::Loot;
+    }
+    let mut s = seed::stream(
+        w.world().seed,
+        seed::Kind::Loot,
+        &[STREAM_TAG, wreck_id as u64, source_id as u64, at as u64],
+    );
+    if !s.chance(p) {
+        return Worked::Failed;
     }
     let (size, race) = salvage_table(w).class_of(wreck.type_id);
     let n = draws(size, &mut s);
@@ -614,36 +673,29 @@ fn salvage_cycle(w: &mut Registry, c: &Cycle) {
             crate::item::find_in(content, t).is_some()
         })
     };
-    let (kept, lost) = into_cargo(w, c.character_id, c.ship_id, ship_type_id, &stacks);
+    let (kept, lost) = into_cargo(w, owner, ship_id, ship_type_id, &stacks);
     // Theft before the wreck goes: its owner is on the record.
-    if !crate::combat::has_loot_right(w, c.character_id, &wreck) {
+    if !crate::combat::has_loot_right(w, owner, &wreck) {
         crate::crimewatch::theft_from(
             w,
-            c.character_id,
+            owner,
             Some(wreck.owner_id),
             wreck.solar_system_id,
             crate::pyutil::filetime_now(),
         );
     }
-    crate::outln!(
-        "[salvage] {} salvaged wreck {wreck_id}: {kept} units kept, {lost} lost",
-        c.character_id
-    );
+    crate::outln!("[salvage] {owner} salvaged wreck {wreck_id}: {kept} units kept, {lost} lost");
     crate::daily_goals::credit(
         w,
-        c.character_id,
+        owner,
         crate::daily_goals::Act::Salvage,
         crate::pyutil::filetime_now(),
     );
-    remove(w, wreck_id, c.at, Some(c.module_id));
-    let key = if stacks.is_empty() {
-        "SalvagingSuccessHollow"
-    } else if lost > 0 {
-        "SalvagingSuccessOverloaded"
-    } else {
-        "SalvagingSuccess"
-    };
-    modules::stop(w, c.module_id, c.at, Some(type_error(key, wreck.type_id)));
+    remove(w, wreck_id, at, Some(source_id));
+    Worked::Done {
+        hollow: stacks.is_empty(),
+        lost,
+    }
 }
 
 /// Put `stacks` in the cargo hold, as much as it takes: `(kept, lost)` in

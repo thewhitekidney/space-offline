@@ -234,7 +234,6 @@ pub fn stats(
         .then_some(v)
     };
     let mut out = *base;
-    let mining = crate::drones::is_miner(w.content(), base.type_id);
 
     // Effect 1730 (module header): the skill's own bonus, for the drones
     // that require that skill.
@@ -265,7 +264,12 @@ pub fn stats(
     if let Some(v) = c(crate::drones::attr::ENTITY_FLY_RANGE) {
         out.orbit_range = v;
     }
-    if !mining && let Some(v) = c(crate::drones::attr::SPEED).filter(|v| *v > 0.0) {
+    if let Some(v) = base.role.power_attribute().and_then(c) {
+        out.power = v;
+    }
+    if base.role == crate::drones::Role::Combat
+        && let Some(v) = c(crate::drones::attr::SPEED).filter(|v| *v > 0.0)
+    {
         out.weapon_period_ms = v as i64;
     }
     if let Some(v) = c(typedata::attr::SHIELD_CAPACITY) {

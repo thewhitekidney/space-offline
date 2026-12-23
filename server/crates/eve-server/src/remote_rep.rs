@@ -278,7 +278,7 @@ pub fn activation_refusal(
 // ---------------------------------------------------------------------------
 
 /// A target's attribute: its own sheet's, else its type's.
-fn target_attr(w: &Registry, d: &dyn Data, ship: i64, attribute: i64) -> Option<f64> {
+pub(crate) fn target_attr(w: &Registry, d: &dyn Data, ship: i64, attribute: i64) -> Option<f64> {
     d.ship_attr(w, ship, attribute).or_else(|| {
         let p = w.roster().by_ship(ship)?;
         let ty = w.pilot(p.character_id)?.ship_type_id;

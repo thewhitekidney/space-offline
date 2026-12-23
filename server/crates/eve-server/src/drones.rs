@@ -40,7 +40,7 @@
 //! ([`sweep_orphans`]).
 
 use crate::content::Content;
-use crate::damage::{BlueTime, Damage, Shot};
+use crate::damage::{BlueTime, Damage, Layer, Shot};
 use crate::destiny::hull::Hull;
 use crate::destiny::{self, Action, Mode};
 use crate::drone_skills::{self, Settings};
@@ -54,6 +54,8 @@ use eve_marshal::PyValue;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod utility;
 
 /// `const.flagDroneBay` (`inventorycommon/const`) **[V]**; also
 /// `invCtrl.ShipDroneBay.locationFlag` (`invControllers.py:809`) **[V]**.
@@ -110,6 +112,8 @@ pub const ENTITY_DEPARTING2: i64 = 5;
 pub const ENTITY_ENGAGE: i64 = 10;
 /// `appConst.entityMining` **[V]** (`eve/common/lib/appConst.pyc:1432`).
 pub const ENTITY_MINING: i64 = 2;
+/// `appConst.entitySalvaging` **[V]** (`appConst.pyc:1437`).
+pub const ENTITY_SALVAGING: i64 = 18;
 
 /// Blue time is 10,000 ticks to the millisecond.
 const BLUE_PER_MS: i64 = 10_000;
@@ -154,16 +158,71 @@ pub fn bay_in(content: &Content, ship_type_id: i64) -> Option<Bay> {
     };
     (bay.capacity > 0.0 || bay.bandwidth > 0.0).then_some(bay)
 }
-/// One kind of combat drone: its hull, its gun, how it flies.
+/// What a drone does, from its type's default effect ([`Role::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Combat,
+    Mining,
+    /// A maintenance bot, and the layer it repairs.
+    Repair(Layer),
+    Salvage,
+}
+
+impl Role {
+    /// `None` for an effect this server does not fly.
+    pub fn of(default_effect: Option<i64>) -> Option<Role> {
+        Some(match default_effect? {
+            EFFECT_TARGET_ATTACK => Role::Combat,
+            EFFECT_MINING => Role::Mining,
+            EFFECT_REPAIR_ARMOR => Role::Repair(Layer::Armour),
+            EFFECT_REPAIR_SHIELD => Role::Repair(Layer::Shield),
+            EFFECT_REPAIR_HULL => Role::Repair(Layer::Hull),
+            EFFECT_SALVAGE => Role::Salvage,
+            _ => return None,
+        })
+    }
+
+    /// The attribute that says how much one cycle does, for the roles that
+    /// are neither a gun nor a mining beam.
+    pub fn power_attribute(self) -> Option<i64> {
+        use crate::remote_rep::attr as rep;
+        match self {
+            Role::Repair(Layer::Armour) => Some(rep::ARMOR_AMOUNT),
+            Role::Repair(Layer::Shield) => Some(rep::SHIELD_BONUS),
+            Role::Repair(Layer::Hull) => Some(rep::STRUCTURE_AMOUNT),
+            Role::Salvage => Some(crate::salvage::ATTR_ACCESS_DIFFICULTY_BONUS),
+            Role::Combat | Role::Mining => None,
+        }
+    }
+
+    /// The effect's `guid` in `dogmaeffects` **[V-data]** and whether it is
+    /// offensive. That the client draws a repair or salvage drone's beam
+    /// from these is **[I]**.
+    fn fx(self) -> (&'static str, bool) {
+        match self {
+            Role::Combat => (WEAPON_GUID, true),
+            Role::Mining => (MINING_GUID, false),
+            Role::Repair(Layer::Shield) => ("effects.ShieldTransfer", false),
+            Role::Repair(_) => ("effects.RemoteArmorRepairDrone", false),
+            Role::Salvage => ("effects.Salvaging", false),
+        }
+    }
+}
+
+/// One kind of drone: its hull, what it does, how it flies.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DroneType {
     pub type_id: i64,
     pub name: &'static str,
+    pub role: Role,
+    /// [`Role::power_attribute`]'s value: hit points per cycle, or a
+    /// salvage drone's chance bonus in percent. 0 for guns and miners.
+    pub power: f64,
     /// Attribute 1272 `droneBandwidthUsed`.
     pub bandwidth: f64,
     pub hull: Hull,
-    /// Attribute 51 `speed`: the gun's cycle, in milliseconds -- effect 10's
-    /// `durationAttributeID` **[V-data]**.
+    /// The cycle, in milliseconds: attribute 51 `speed` for a gun (effect
+    /// 10's `durationAttributeID` **[V-data]**), 73 `duration` otherwise.
     pub weapon_period_ms: i64,
     /// Attributes 114/116/117/118, on the drone itself.
     pub damage: Damage,
@@ -252,6 +311,8 @@ const fn light_hull(
 pub const HOBGOBLIN_I: DroneType = DroneType {
     type_id: 2454,
     name: "Hobgoblin I",
+    role: Role::Combat,
+    power: 0.0,
     bandwidth: 5.0,
     hull: light_hull(2454, 3000.0, 2800.0, 50.0, 90.0, 200.0),
     weapon_period_ms: 4000,
@@ -274,6 +335,8 @@ pub const HOBGOBLIN_I: DroneType = DroneType {
 pub const ACOLYTE_I: DroneType = DroneType {
     type_id: 2203,
     name: "Acolyte I",
+    role: Role::Combat,
+    power: 0.0,
     bandwidth: 5.0,
     hull: light_hull(2203, 3000.0, 3850.0, 40.0, 190.0, 170.0),
     weapon_period_ms: 4000,
@@ -296,6 +359,8 @@ pub const ACOLYTE_I: DroneType = DroneType {
 pub const HORNET_I: DroneType = DroneType {
     type_id: 2464,
     name: "Hornet I",
+    role: Role::Combat,
+    power: 0.0,
     bandwidth: 5.0,
     hull: light_hull(2464, 3500.0, 3150.0, 180.0, 70.0, 150.0),
     weapon_period_ms: 4000,
@@ -318,6 +383,8 @@ pub const HORNET_I: DroneType = DroneType {
 pub const WARRIOR_I: DroneType = DroneType {
     type_id: 2486,
     name: "Warrior I",
+    role: Role::Combat,
+    power: 0.0,
     bandwidth: 5.0,
     hull: light_hull(2486, 4000.0, 4200.0, 100.0, 90.0, 130.0),
     weapon_period_ms: 4000,
@@ -366,10 +433,16 @@ pub mod attr {
 }
 
 /// `targetAttack`, effect 10 **[V]**: a combat drone's default effect (the
-/// gun [`WEAPON_GUID`] draws). A drone type whose default effect is neither
-/// this nor [`EFFECT_MINING`] (an ewar drone, a salvager) is not one this
-/// server can fly.
+/// gun [`WEAPON_GUID`] draws). A drone type whose default effect
+/// [`Role::of`] does not know (an ewar drone) is not one this server can fly.
 pub const EFFECT_TARGET_ATTACK: i64 = 10;
+
+/// The maintenance bots' default effects and the salvage drone's
+/// **[V-data]**: cycle 73, range 54.
+pub const EFFECT_REPAIR_ARMOR: i64 = 6_687;
+pub const EFFECT_REPAIR_SHIELD: i64 = 6_688;
+pub const EFFECT_REPAIR_HULL: i64 = 6_689;
+pub const EFFECT_SALVAGE: i64 = 5_163;
 
 /// `mining`, effect 17 **[V-data]**: a mining drone's default effect
 /// (`crate::mining::EFFECT_MINING`). Its cycle is `durationAttributeID` 73,
@@ -384,9 +457,9 @@ pub const ATTR_DURATION: i64 = 73;
 /// the beam a mining drone's `OnSpecialFX` names.
 pub const MINING_GUID: &str = "effects.Mining";
 
-/// `[A]` The cruise fraction of a drone whose type has no
-/// `entityCruiseSpeed` (508 defaults to 0 [V-data], and no mining drone
-/// carries it): without one an orbit would be flown at no speed at all.
+/// `[A]` The cruise fraction of a non-combat drone whose type has no
+/// `entityCruiseSpeed` (508 defaults to 0 [V-data], and neither a mining nor
+/// a salvage drone carries it): without one an orbit would be flown at no speed at all.
 /// Falsified by mining drones that visibly race round their rock.
 pub const CRUISE_FRACTION_DEFAULT: f64 = 0.5;
 
@@ -402,21 +475,17 @@ pub fn is_miner(content: &Content, type_id: i64) -> bool {
 }
 
 /// One drone type, from the loaded type data (CP58e, ruling 3): a
-/// category-18 type whose default effect is [`EFFECT_TARGET_ATTACK`] or
-/// [`EFFECT_MINING`], every number read off its own attributes (with the
+/// category-18 type whose default effect [`Role::of`] knows, every number read off its own attributes (with the
 /// attribute defaults the table carries). `None` for anything else.
 ///
-/// **A mining drone** (SOC-B10) is the same record: its "gun" period is
-/// its cycle ([`ATTR_DURATION`]), its optimal its `maxRange`, and its
-/// damage the zero its row carries; [`is_miner`] tells the two apart.
+/// **Every other role** is the same record: its "gun" period is its cycle
+/// ([`ATTR_DURATION`]), its optimal its `maxRange`, and its damage the zero
+/// its row carries; [`DroneType::role`] tells them apart.
 pub fn find_in(content: &Content, type_id: i64) -> Option<DroneType> {
     let installed = typedata::installed_in(content);
     let table = installed.table();
     let row = table.get(type_id)?;
-    if row.category_id != typedata::CATEGORY_DRONE
-        || !(row.default_effect == Some(EFFECT_MINING)
-            || row.default_effect == Some(EFFECT_TARGET_ATTACK))
-    {
+    if row.category_id != typedata::CATEGORY_DRONE || Role::of(row.default_effect).is_none() {
         return None;
     }
     let name = installed.item(type_id).map_or("", |i| i.name);
@@ -427,16 +496,19 @@ pub fn find_in(content: &Content, type_id: i64) -> Option<DroneType> {
 /// set, #224). `row` has passed `find_in`'s gate.
 fn drone_type_by(row: &typedata::TypeRow, name: &'static str, a: impl Fn(i64) -> f64) -> DroneType {
     let type_id = row.type_id;
-    let mining = row.default_effect == Some(EFFECT_MINING);
+    let role = Role::of(row.default_effect).unwrap_or(Role::Combat);
+    let combat = role == Role::Combat;
     let cruise = a(attr::ENTITY_CRUISE_SPEED);
     use crate::damage::attr as dmg;
     let max_velocity = a(typedata::attr::MAX_VELOCITY);
     DroneType {
         type_id,
         name,
+        role,
+        power: role.power_attribute().map_or(0.0, &a),
         bandwidth: a(attr::DRONE_BANDWIDTH_USED),
         hull: row_hull_by(row, &a),
-        weapon_period_ms: a(if mining { ATTR_DURATION } else { attr::SPEED }) as i64,
+        weapon_period_ms: a(if combat { attr::SPEED } else { ATTR_DURATION }) as i64,
         damage: Damage {
             em: a(dmg::EM_DAMAGE),
             explosive: a(dmg::EXPLOSIVE_DAMAGE),
@@ -448,7 +520,7 @@ fn drone_type_by(row: &typedata::TypeRow, name: &'static str, a: impl Fn(i64) ->
         orbit_range: orbit_range_of(a(attr::ENTITY_FLY_RANGE)),
         cruise_fraction: if max_velocity <= 0.0 {
             0.0
-        } else if mining && cruise <= 0.0 {
+        } else if !combat && cruise <= 0.0 {
             CRUISE_FRACTION_DEFAULT
         } else {
             cruise / max_velocity
@@ -595,8 +667,25 @@ pub enum Order {
     Engage(i64),
     /// Mine this rock, cycle after cycle (`CmdMineRepeatedly`, SOC-B10).
     Mine(i64),
+    /// Repair this ball, cycle after cycle (`CmdEngage` on a maintenance
+    /// bot).
+    Repair(i64),
+    /// Salvage (`CmdSalvage`). `auto` picks wreck after wreck; else the
+    /// order ends with the one named.
+    Salvage { wreck: Option<i64>, auto: bool },
     /// Come back aboard.
     ReturnBay,
+}
+
+impl Order {
+    /// The ball this order is about, if it names one.
+    pub fn ball(self) -> Option<i64> {
+        match self {
+            Order::Engage(t) | Order::Mine(t) | Order::Repair(t) => Some(t),
+            Order::Salvage { wreck, .. } => wreck,
+            Order::Idle | Order::ReturnBay => None,
+        }
+    }
 }
 
 /// **A standing escort order** (`CmdAssist`, `CmdGuard`): follow this
@@ -657,8 +746,12 @@ pub struct Drone {
     pub activity: i64,
     pub activity_target: Option<i64>,
     /// Since when its controller has not been in its system (docked,
-    /// jumped, died): the clock [`ABANDON_AFTER`] runs on (K-DRONE).
+    /// jumped, died), or since it was abandoned: the clock
+    /// [`ABANDON_AFTER`] runs on (K-DRONE).
     pub lost_since: Option<BlueTime>,
+    /// Let go by `CmdAbandonDrone`: nobody controls it until
+    /// `CmdReconnectToDrones`.
+    pub abandoned: bool,
     /// The standing escort order, if any.
     pub escort: Option<Escort>,
     /// The escort the owner was last told (`OnDroneActivityChange`).
@@ -688,6 +781,7 @@ impl Drone {
             activity: ENTITY_IDLE,
             activity_target: None,
             lost_since: None,
+            abandoned: false,
             escort: None,
             told_escort: None,
         }
@@ -764,7 +858,7 @@ impl Drones {
     pub fn controlled_by(&self, ship_id: i64) -> impl Iterator<Item = &Drone> {
         self.live
             .values()
-            .filter(move |d| d.controller_id == ship_id)
+            .filter(move |d| d.controller_id == ship_id && !d.abandoned)
     }
 }
 
@@ -951,12 +1045,20 @@ impl Push for ActivityChange {
     }
 }
 
-/// Every drone row in a system, for the bootstrap's `droneState`.
+/// Every drone row in a system, for the bootstrap's `droneState`. A drone
+/// its owner does not control (abandoned, or left by a ship they are no
+/// longer in) has no row, so the owner's client can offer to reconnect it
+/// (`droneFunctions.ReconnectToDrones:247-250` skips the drones it lists)
+/// **[V]**.
 pub fn rows_in(w: &Registry, solar_system_id: i64) -> Vec<DroneRow> {
     w.modules()
         .drones()
         .iter()
-        .filter(|d| d.solar_system_id == solar_system_id)
+        .filter(|d| d.solar_system_id == solar_system_id && !d.abandoned)
+        .filter(|d| {
+            w.character(d.owner_id)
+                .is_some_and(|c| c.ship_id == d.controller_id)
+        })
         .map(|d| d.row(d.owner_id))
         .collect()
 }
@@ -1027,25 +1129,25 @@ fn audience(w: &Registry, system: i64) -> Vec<i64> {
 /// up as `shipBall.modules.get(self.moduleID)` (`turrets.py:96`) -- the NPC's
 /// trap, the same answer.
 ///
-/// A mining drone's beam (SOC-B10) is the same push with effect 17's
-/// [`MINING_GUID`], not offensive **[A]** (the effect row's
-/// `isOffensive` is 0 [V-data]; that the client draws a drone's mining
-/// beam from this push is not read).
+/// A mining drone's beam (SOC-B10) and the other roles' are the same push
+/// with their effect's `guid` ([`Role::fx`]), not offensive **[A]** (the
+/// effect rows' `isOffensive` is 0 [V-data]; that the client draws a drone's
+/// mining beam from this push is not read).
 pub(crate) fn gun_fx(
     to: Vec<i64>,
     d: &Drone,
     target: i64,
     start: bool,
-    mining: bool,
 ) -> crate::modules::SpecialFx {
+    let (guid, is_offensive) = d.kind.role.fx();
     crate::modules::SpecialFx {
         to,
         ship_id: d.id,
         module_id: d.id,
         type_id: d.kind.type_id,
         target_id: Some(target),
-        guid: if mining { MINING_GUID } else { WEAPON_GUID },
-        is_offensive: !mining,
+        guid,
+        is_offensive,
         start,
         duration_ms: d.kind.weapon_period_ms,
         repeat: 1000,
@@ -1055,8 +1157,7 @@ pub(crate) fn gun_fx(
 fn fx(w: &mut Registry, via: Via, d: &Drone, target: i64, start: bool) {
     let to = audience(w, d.solar_system_id);
     if !to.is_empty() {
-        let mining = is_miner(w.content(), d.kind.type_id);
-        send(w, via, gun_fx(to, d, target, start, mining));
+        send(w, via, gun_fx(to, d, target, start));
     }
 }
 
@@ -1218,7 +1319,10 @@ pub fn decide(drone: &Drone, view: &View) -> (Drone, Vec<Intent>) {
     }
     // **The leash**: a target the pilot could not have ordered the drone
     // onto (beyond the control range from the ship) is let go.
-    if let (Order::Engage(_), Some(at)) = (d.order, view.target)
+    if matches!(
+        d.order,
+        Order::Engage(_) | Order::Repair(_) | Order::Salvage { .. }
+    ) && let Some(at) = view.target
         && crate::space_state::distance(home, at) - view.target_radius > view.control_range
     {
         gun_off(&mut d, &mut out);
@@ -1236,13 +1340,15 @@ pub fn decide(drone: &Drone, view: &View) -> (Drone, Vec<Intent>) {
         engaged(&mut d, t.id, t.at, view, &mut out);
         return (d, out);
     }
-    match (d.order, view.target) {
-        (Order::Engage(t) | Order::Mine(t), Some(at)) => {
-            engaged(&mut d, t, at, view, &mut out);
-            return (d, out);
+    if let (Some(t), Some(at)) = (d.order.ball(), view.target) {
+        engaged(&mut d, t, at, view, &mut out);
+        return (d, out);
+    }
+    match d.order {
+        Order::Engage(_) | Order::Mine(_) | Order::Repair(_) | Order::Salvage { .. } => {
+            d.order = Order::Idle;
         }
-        (Order::Engage(_) | Order::Mine(_), None) => d.order = Order::Idle,
-        (Order::ReturnBay, _) => {
+        Order::ReturnBay => {
             gun_off(&mut d, &mut out);
             if d.phase != Phase::Return {
                 out.push(Intent::Follow {
@@ -1257,7 +1363,7 @@ pub fn decide(drone: &Drone, view: &View) -> (Drone, Vec<Intent>) {
             }
             return (d, out);
         }
-        (Order::Idle, _) => {}
+        Order::Idle => {}
     }
     gun_off(&mut d, &mut out);
     if d.phase != Phase::Home {
@@ -1288,9 +1394,15 @@ fn state(d: &Drone, activity: i64, target: Option<i64>, out: &mut Vec<Intent>) {
 /// a [`crate::mining::drone_cycle`]. A mining cycle's ore comes at its
 /// **end** (the laser's rule, `crate::mining`), so the first lands one
 /// period after the beam starts, not at once as a volley does.
+///
+/// **Repair and salvage are the same flight** and, like mining, land at the
+/// end of the cycle **[A]** (falsifier: a repair drone whose first repair
+/// shows as it arrives). A repair drone shows "engaging" on the way and
+/// "fighting" while it works **[A]** (falsifier: the drone window of the
+/// live server showing anything else).
 fn engaged(d: &mut Drone, t: i64, at: [f64; 3], view: &View, out: &mut Vec<Intent>) {
     let k = d.kind;
-    let mining = matches!(d.order, Order::Mine(_));
+    let gun = matches!(d.order, Order::Engage(_));
     let dist = crate::space_state::distance(view.me, at) - view.target_radius;
     let want = if dist > k.optimal {
         Phase::Approach
@@ -1317,10 +1429,10 @@ fn engaged(d: &mut Drone, t: i64, at: [f64; 3], view: &View, out: &mut Vec<Inten
     if d.firing.is_none() && dist <= k.optimal {
         out.push(Intent::FireStart(t));
         d.firing = Some(t);
-        d.next_shot_at = if mining {
-            view.now.saturating_add(k.weapon_period().max(1))
-        } else {
+        d.next_shot_at = if gun {
             view.now
+        } else {
+            view.now.saturating_add(k.weapon_period().max(1))
         };
     } else if d.firing.is_some() && dist > k.optimal {
         gun_off(d, out);
@@ -1341,12 +1453,11 @@ fn engaged(d: &mut Drone, t: i64, at: [f64; 3], view: &View, out: &mut Vec<Inten
             d.next_shot_at += (behind / period + 1) * period;
         }
     }
-    let activity = if mining {
-        ENTITY_MINING
-    } else if d.firing.is_some() {
-        ENTITY_COMBAT
-    } else {
-        ENTITY_ENGAGE
+    let activity = match d.order {
+        Order::Mine(_) => ENTITY_MINING,
+        Order::Salvage { .. } => ENTITY_SALVAGING,
+        _ if d.firing.is_some() => ENTITY_COMBAT,
+        _ => ENTITY_ENGAGE,
     };
     state(d, activity, Some(t), out);
 }
@@ -1408,6 +1519,15 @@ fn tick_system(w: &mut Registry, system: i64, now: BlueTime) {
         let Some(mut drone) = w.modules().drones().get(id).copied() else {
             continue;
         };
+        if drone.abandoned {
+            let since = drone.lost_since.unwrap_or(now);
+            if now.saturating_sub(since) >= ABANDON_AFTER {
+                abandon(w, id);
+            } else if let Some(slot) = w.modules_mut().drones_mut().get_mut(id) {
+                slot.lost_since = Some(since);
+            }
+            continue;
+        }
         reaim(w, &drone);
         let home = position_in(w, drone.controller_id, drone.solar_system_id);
         // **A controller that is not here** (docked, jumped, died, logged
@@ -1476,8 +1596,11 @@ fn tick_system(w: &mut Registry, system: i64, now: BlueTime) {
                 }
             }
         }
+        if home.is_some() {
+            utility::retarget_salvage(w, &mut drone);
+        }
         let settings = w.modules().drones().settings_of(drone.owner_id);
-        let aggressive = settings.aggressive && !is_miner(w.content(), drone.kind.type_id);
+        let aggressive = settings.aggressive && drone.kind.role == Role::Combat;
         let threat = match (home, aggressive && drone.order == Order::Idle) {
             (Some(home), true) => {
                 let list = threats.entry(drone.controller_id).or_insert_with(|| {
@@ -1511,7 +1634,10 @@ fn tick_system(w: &mut Registry, system: i64, now: BlueTime) {
             view.orbit = orbit;
             view.control_range = reach;
         }
-        if matches!(drone.order, Order::Engage(_)) {
+        if matches!(
+            drone.order,
+            Order::Engage(_) | Order::Repair(_) | Order::Salvage { .. }
+        ) {
             view.control_range = *ranges.entry(drone.controller_id).or_insert_with(|| {
                 drone_skills::control_range(w, drone.owner_id, drone.controller_id)
             });
@@ -1558,8 +1684,8 @@ fn tick_system(w: &mut Registry, system: i64, now: BlueTime) {
 /// target on every read, which for a drone 15 km out is a teleport the
 /// clients never see.
 fn reaim(w: &mut Registry, d: &Drone) {
-    let toward = match (d.phase, d.order) {
-        (Phase::Approach, Order::Engage(t) | Order::Mine(t)) => t,
+    let toward = match (d.phase, d.order.ball()) {
+        (Phase::Approach, Some(t)) => t,
         (Phase::Return, _) => d.controller_id,
         _ => return,
     };
@@ -1617,6 +1743,8 @@ fn view_of(w: &Registry, d: &Drone, now: BlueTime) -> Option<View> {
         Order::Mine(t) => {
             rock_in(w, t, d.solar_system_id).map_or((None, 0.0), |r| (Some(r.position), r.radius))
         }
+        Order::Repair(t) => (utility::repair_target(w, d, t), 0.0),
+        Order::Salvage { wreck: Some(t), .. } => (utility::salvage_target(w, d, t), 0.0),
         _ => (None, 0.0),
     };
     Some(View {
@@ -1691,15 +1819,23 @@ fn apply(w: &mut Registry, d: &Drone, intent: Intent, now: BlueTime, actions: &m
             return;
         }
         Intent::Shoot { target, at } => {
-            if matches!(d.order, Order::Mine(_)) {
-                mine_cycle(w, d, target, at);
-            } else {
-                shoot(w, d, target, at, now);
+            match d.order {
+                Order::Mine(_) => mine_cycle(w, d, target, at),
+                Order::Repair(_) => utility::repair_cycle(w, d, target, now),
+                Order::Salvage { .. } => utility::salvage_cycle(w, d, target, at),
+                _ => shoot(w, d, target, at, now),
             }
             return;
         }
         Intent::State { activity, target } => {
-            tell_state(w, Via::Clock, id, activity, target);
+            // A cycle that ended the order has told the state itself.
+            if w.modules()
+                .drones()
+                .get(id)
+                .is_some_and(|r| r.order == d.order)
+            {
+                tell_state(w, Via::Clock, id, activity, target);
+            }
             return;
         }
         Intent::Scoop => return,
@@ -2133,9 +2269,7 @@ pub fn launch(w: &mut Registry, actor: Option<i64>, items: &[(i64, i64)]) -> PyV
     for &(item_id, qty) in items {
         let mut out = Vec::new();
         for _ in 0..qty.max(1) {
-            let out_now: Vec<&Drone> = w.modules().drones().controlled_by(ship_id).collect();
-            let count = out_now.len() as i64;
-            let used: f64 = out_now.iter().map(|d| d.kind.bandwidth).sum();
+            let count = w.modules().drones().controlled_by(ship_id).count();
             let Some(item) = w
                 .store()
                 .get(item_id)
@@ -2164,46 +2298,8 @@ pub fn launch(w: &mut Registry, actor: Option<i64>, items: &[(i64, i64)]) -> PyV
                 )));
                 break;
             }
-            if limit <= 0 {
-                out.push(refusal(
-                    "NoDroneManagementAbilities",
-                    vec![(
-                        "typeID",
-                        crate::modules::type_arg_for(
-                            "NoDroneManagementAbilities",
-                            "typeID",
-                            kind.type_id,
-                        ),
-                    )],
-                ));
-                break;
-            }
-            if count >= limit {
-                out.push(refusal(
-                    "NoDroneManagementAbilitiesLeft",
-                    vec![
-                        (
-                            "item",
-                            crate::modules::type_arg_for(
-                                "NoDroneManagementAbilitiesLeft",
-                                "item",
-                                kind.type_id,
-                            ),
-                        ),
-                        ("limit", PyValue::Int(limit)),
-                    ],
-                ));
-                break;
-            }
-            if used + kind.bandwidth > bandwidth + 1e-9 {
-                out.push(refusal(
-                    "MaxBandwidthExceeded",
-                    vec![
-                        ("bandwidthNeeded", PyValue::Real(kind.bandwidth)),
-                        ("droneBandwidthUsed", PyValue::Real(used)),
-                        ("droneName", crate::modules::type_arg(kind.type_id)),
-                    ],
-                ));
+            if let Some(refused) = no_room_for(w, ship_id, &kind, limit, bandwidth) {
+                out.push(refused);
                 break;
             }
             // Launched with this pilot's skills and this hull's bonuses
@@ -2269,6 +2365,56 @@ pub fn launch(w: &mut Registry, actor: Option<i64>, items: &[(i64, i64)]) -> PyV
     PyValue::Dict(answer)
 }
 
+/// Why one more drone of `kind` cannot be under `ship_id`'s control: past
+/// the Drones skill's count or past the hull's bandwidth ([`launch`]'s
+/// keys), else `None`.
+fn no_room_for(
+    w: &Registry,
+    ship_id: i64,
+    kind: &DroneType,
+    limit: i64,
+    bandwidth: f64,
+) -> Option<PyValue> {
+    let out_now = w.modules().drones().controlled_by(ship_id);
+    let (count, used) = out_now.fold((0i64, 0.0), |(n, sum), d| (n + 1, sum + d.kind.bandwidth));
+    if limit <= 0 {
+        return Some(refusal(
+            "NoDroneManagementAbilities",
+            vec![(
+                "typeID",
+                crate::modules::type_arg_for("NoDroneManagementAbilities", "typeID", kind.type_id),
+            )],
+        ));
+    }
+    if count >= limit {
+        return Some(refusal(
+            "NoDroneManagementAbilitiesLeft",
+            vec![
+                (
+                    "item",
+                    crate::modules::type_arg_for(
+                        "NoDroneManagementAbilitiesLeft",
+                        "item",
+                        kind.type_id,
+                    ),
+                ),
+                ("limit", PyValue::Int(limit)),
+            ],
+        ));
+    }
+    if used + kind.bandwidth > bandwidth + 1e-9 {
+        return Some(refusal(
+            "MaxBandwidthExceeded",
+            vec![
+                ("bandwidthNeeded", PyValue::Real(kind.bandwidth)),
+                ("droneBandwidthUsed", PyValue::Real(used)),
+                ("droneName", crate::modules::type_arg(kind.type_id)),
+            ],
+        ));
+    }
+    None
+}
+
 /// The news of a launch, in the order the client needs it: the balls (with
 /// their slims), then each drone's state to its owner -- so the window that
 /// reloads on the item move finds them in `stateByDroneID` -- and the item
@@ -2324,7 +2470,7 @@ fn commandable(w: &Registry, actor: i64, drone_id: i64) -> Result<Drone, PyValue
         .drones()
         .get(drone_id)
         .copied()
-        .filter(|d| d.owner_id == actor && Some(d.controller_id) == ship)
+        .filter(|d| d.owner_id == actor && Some(d.controller_id) == ship && !d.abandoned)
         .ok_or_else(|| refusal_text("That drone is not under your control."))
 }
 
@@ -2356,25 +2502,7 @@ pub fn engage(w: &mut Registry, actor: Option<i64>, ids: &[i64], target: i64) ->
     w.advance_character(actor);
     let ship = w.roster().get(actor).copied();
     let target_at = ship.and_then(|s| position_in(w, target, s.solar_system_id));
-    // CW-1: an attack the pilot's safety forbids, every drone refused in the
-    // client's own words (`crate::crimewatch::attack_refusal`).
-    let drone_type = ids
-        .first()
-        .and_then(|id| w.modules().drones().get(*id))
-        .map(|d| d.kind.type_id);
-    if let Some(r) = crate::crimewatch::attack_refusal(
-        w,
-        actor,
-        drone_type,
-        target,
-        crate::pyutil::filetime_now(),
-    ) {
-        return errors(
-            ids.iter()
-                .map(|id| (*id, refusal(r.key, r.args.clone())))
-                .collect(),
-        );
-    }
+    let now = crate::pyutil::filetime_now();
     let mut refused = Vec::new();
     for &id in ids {
         let d = match commandable(w, actor, id) {
@@ -2384,17 +2512,44 @@ pub fn engage(w: &mut Registry, actor: Option<i64>, ids: &[i64], target: i64) ->
                 continue;
             }
         };
+        let repairs = matches!(d.kind.role, Role::Repair(_));
+        // CW-1: an attack, or for a maintenance bot an act of help, that the
+        // pilot's safety forbids is refused in the client's own words.
+        let forbidden = match d.kind.role {
+            Role::Combat => {
+                crate::crimewatch::attack_refusal(w, actor, Some(d.kind.type_id), target, now)
+            }
+            Role::Repair(_) => {
+                crate::crimewatch::assist_refusal(w, actor, Some(d.kind.type_id), target, now)
+            }
+            Role::Mining | Role::Salvage => None,
+        };
+        if let Some(r) = forbidden {
+            refused.push((id, refusal(r.key, r.args)));
+            continue;
+        }
         let (Some(s), Some(at)) = (ship, target_at) else {
             refused.push((id, refusal_text("Your drones cannot see that target.")));
             continue;
         };
-        if target == d.controller_id || target == id {
+        if target == id || (target == d.controller_id && !repairs) {
             refused.push((id, refusal_text("Drones do not attack their own ship.")));
             continue;
         }
-        if is_miner(w.content(), d.kind.type_id) {
-            refused.push((id, refusal_text("Mining drones do not attack.")));
-            continue;
+        match d.kind.role {
+            Role::Mining => {
+                refused.push((id, refusal_text("Mining drones do not attack.")));
+                continue;
+            }
+            Role::Salvage => {
+                refused.push((id, refusal_text("Salvage drones do not attack.")));
+                continue;
+            }
+            Role::Repair(_) if utility::repair_target(w, &d, target).is_none() => {
+                refused.push((id, refusal_text("Your drones cannot repair that target.")));
+                continue;
+            }
+            Role::Combat | Role::Repair(_) => {}
         }
         // Surface to surface for a target with a radius (a structure's can be
         // tens of kilometres): the gap guns use (`surface_gap`) **[I]**; falsifier:
@@ -2417,10 +2572,15 @@ pub fn engage(w: &mut Registry, actor: Option<i64>, ids: &[i64], target: i64) ->
         if let Some(r) = w.modules_mut().drones_mut().get_mut(id) {
             // A new target is a new flight: whatever the engines were doing
             // was about another ball, so the next tick orders afresh.
-            if r.order != Order::Engage(target) {
+            let order = if repairs {
+                Order::Repair(target)
+            } else {
+                Order::Engage(target)
+            };
+            if r.order != order {
                 r.phase = Phase::Stopped;
             }
-            r.order = Order::Engage(target);
+            r.order = order;
             r.escort = None;
         }
         tell_escort(w, Via::Answer, id);
@@ -2637,8 +2797,12 @@ pub fn escort(
             refused.push((id, e.clone()));
             continue;
         }
-        if is_miner(w.content(), d.kind.type_id) {
+        if d.kind.role == Role::Mining {
             refused.push((id, refusal_text("Mining drones do not attack.")));
+            continue;
+        }
+        if d.kind.role != Role::Combat {
+            refused.push((id, refusal_text("That drone does not attack.")));
             continue;
         }
         let wanted = Escort {
@@ -2670,8 +2834,7 @@ pub fn escort(
     errors(refused)
 }
 
-/// The drone commands this server does not do (`CmdSalvage`, `CmdUnanchor`,
-/// `CmdAbandonDrone`): the client reads the answer with `len(ret)`
+/// The drone command this server does not do (`CmdUnanchor`): the client reads the answer with `len(ret)`
 /// (`droneFunctions.HandleMultipleCallError`), so `None` raises in the
 /// window; each drone the pilot owns is refused in plain words instead.
 pub fn unsupported(w: &Registry, actor: Option<i64>, ids: &[i64]) -> PyValue {
@@ -2709,7 +2872,7 @@ fn escort_pick(
     home: [f64; 3],
     reach: f64,
 ) -> Option<Threat> {
-    if is_miner(w.content(), d.kind.type_id) {
+    if d.kind.role != Role::Combat {
         return None;
     }
     let from = w.roster().get(d.id).map_or(home, |p| p.motion.position);
@@ -3055,7 +3218,15 @@ fn abandon(w: &mut Registry, id: i64) {
         .get(d.controller_id)
         .is_some_and(|s| s.owner_id == d.owner_id);
     let station = w.character(d.owner_id).and_then(|c| c.station_id);
-    let edit = match (ship_alive, station) {
+    // Abandoning is never how an item is lost: an abandoned drone goes home
+    // whatever became of the ship, and waits in space while there is no home.
+    if d.abandoned && station.is_none() {
+        if let Some(slot) = w.modules_mut().drones_mut().get_mut(id) {
+            slot.lost_since = None;
+        }
+        return;
+    }
+    let edit = match (ship_alive || d.abandoned, station) {
         (true, Some(station)) => Edit::Move {
             item_id: id,
             to: Slot::new(d.owner_id, station, crate::model::FLAG_HANGAR),
@@ -3157,7 +3328,7 @@ pub fn restat_many(w: &mut Registry, ships: &std::collections::BTreeSet<i64>) {
         .modules()
         .drones()
         .iter()
-        .filter(|d| ships.contains(&d.controller_id))
+        .filter(|d| ships.contains(&d.controller_id) && !d.abandoned)
         .map(|d| (d.id, d.controller_id))
         .collect();
     for (id, ship_id) in ids {
@@ -3246,12 +3417,11 @@ fn resonances_of(w: &Registry, d: &Drone) -> Option<[Damage; 3]> {
 /// 92-95`) **[V]**, which carries every drone command.
 pub const SERVICES: &[&str] = &["entity"];
 
-/// `entity`'s methods. `CmdAssist` and `CmdGuard` are [`escort`]; `CmdSalvage`,
-/// `CmdUnanchor` and `CmdAbandonDrone` answer a refusal per drone
-/// ([`unsupported`]) and `CmdReconnectToDrones` answers `{}` (nothing to
-/// reconnect to: a drone is never left in space), because the client reads
-/// each answer with `len()` and `.iteritems()` and `None` raises
-/// (`droneFunctions.py:18-25,255-260`).
+/// `entity`'s methods. `CmdAssist` and `CmdGuard` are [`escort`];
+/// `CmdUnanchor` answers a refusal per drone ([`unsupported`]). Every one
+/// answers a dict, because the client reads the answer with `len()` or
+/// `.iteritems()` and `None` raises (`droneFunctions.py:23-41,269-271`)
+/// **[V]**.
 pub fn dispatch(w: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceError> {
     match req.method {
         "CmdEngage" => {
@@ -3287,7 +3457,14 @@ pub fn dispatch(w: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceE
             };
             Ok(escort(w, req.actor, who, &ids, req.method == "CmdGuard"))
         }
-        "CmdSalvage" | "CmdUnanchor" => {
+        "CmdSalvage" => {
+            let ids = Args::new(req)
+                .ids(0)
+                .ok_or_else(|| Args::new(req).expected("(droneIDs, targetID)"))?;
+            // `None` without an active target (`droneFunctions.py:180-183`).
+            Ok(utility::salvage(w, req.actor, &ids, Args::new(req).int(1)))
+        }
+        "CmdUnanchor" => {
             let ids = Args::new(req)
                 .ids(0)
                 .ok_or_else(|| Args::new(req).expected("(droneIDs, targetID)"))?;
@@ -3297,9 +3474,14 @@ pub fn dispatch(w: &mut Registry, req: &Request<'_>) -> Result<PyValue, ServiceE
             let ids = Args::new(req)
                 .ids(0)
                 .ok_or_else(|| Args::new(req).expected("(droneIDs,)"))?;
-            Ok(unsupported(w, req.actor, &ids))
+            Ok(utility::let_go(w, req.actor, &ids))
         }
-        "CmdReconnectToDrones" => Ok(PyValue::Dict(vec![])),
+        "CmdReconnectToDrones" => {
+            let ids = Args::new(req)
+                .ids(0)
+                .ok_or_else(|| Args::new(req).expected("(droneIDs,)"))?;
+            Ok(utility::reconnect(w, req.actor, &ids))
+        }
         "CmdReturnHome" => {
             let ids = Args::new(req)
                 .ids(0)
@@ -4522,7 +4704,7 @@ modifier\t990581104\tcharID\tItemModifier\t458\t459\t2\t\t\n"
 
     // -- the wire -----------------------------------------------------------
 
-    fn request<'a>(
+    pub(super) fn request<'a>(
         service: &'a str,
         method: &'a str,
         args: &'a [PyValue],
@@ -5466,13 +5648,10 @@ modifier\t990581104\tcharID\tItemModifier\t458\t459\t2\t\t\n"
                 .unwrap_or_else(|e| panic!("{method}: {e:?}"));
             assert!(matches!(answer, PyValue::Dict(_)), "{method}: {answer:?}");
         }
-        // The three that do nothing say so, once per drone.
-        for method in ["CmdSalvage", "CmdUnanchor", "CmdAbandonDrone"] {
-            let args = if method == "CmdAbandonDrone" {
-                vec![list.clone()]
-            } else {
-                vec![list.clone(), PyValue::Int(777)]
-            };
+        // The one that does nothing and salvaging with a gun drone say so,
+        // once per drone.
+        for method in ["CmdSalvage", "CmdUnanchor"] {
+            let args = [list.clone(), PyValue::Int(777)];
             let PyValue::Dict(d) =
                 dispatch(&mut reg, &request("entity", method, &args, Some(ALICE)))
                     .expect("answered")
@@ -5648,3 +5827,5 @@ modifier\t990581104\tcharID\tItemModifier\t458\t459\t2\t\t\n"
 mod mutated_tests;
 #[cfg(test)]
 mod restat_tests;
+#[cfg(test)]
+mod utility_tests;
