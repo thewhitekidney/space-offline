@@ -37,8 +37,9 @@
 //!
 //! # What a bot cannot do yet
 //!
-//! It cannot flee a fight in J-space (leaving takes a scan and a warp), so
-//! it stands and fights ([`inside`]); it does not budget wormhole mass; and
+//! It cannot flee the Sleepers (leaving takes a scan and a warp), so it stands
+//! and fights ([`inside`]); from players it runs while there is a way out
+//! ([`crate::threat`]); it does not budget wormhole mass; and
 //! the guard-cleared board is per process.
 //!
 //! Every rule and number here is **[A] policy**, each with its falsifier.
@@ -469,7 +470,15 @@ fn inside(m: &mut Memory, o: &Observation) -> Vec<Act> {
         m.homing = None;
         m.raid.fought = true;
     }
-    let acts = (site_runner::ROLE.in_space)(m, o);
+    let acts = if fighting && o.failed(ActKind::Raid) >= GIVE_UP_AFTER {
+        // No way out was found: that is no reason to hold fire, and the
+        // fight's rules take a spent errand for a reason to go home.
+        let mut o = o.clone();
+        o.failures.remove(&ActKind::Raid);
+        (site_runner::ROLE.in_space)(m, &o)
+    } else {
+        (site_runner::ROLE.in_space)(m, o)
+    };
     if fighting {
         m.homing = None;
         return acts;

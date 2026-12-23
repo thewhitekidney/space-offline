@@ -93,8 +93,9 @@ pub struct Guard {
     pub rng: u64,
     /// The least [`Cause`] that stops the script.
     from: Cause,
-    /// Ships whose fire is known already and stops nothing.
-    known: BTreeSet<i64>,
+    /// Ships whose fire on this one is known already and stops nothing, and
+    /// when each was last heard.
+    known: BTreeMap<i64, Instant>,
     seen: react::State,
 }
 
@@ -108,19 +109,23 @@ impl Guard {
             think,
             rng: rng | 1,
             from: Cause::Mate,
-            known: BTreeSet::new(),
+            known: BTreeMap::new(),
             seen: react::State::default(),
         }
     }
 
     /// **A fighter's eye, in flight**: only a gun or a hold on its own ship
-    /// stops it, whoever the shooter is to it, and not one that was on it
-    /// when it chose to fly on.
-    pub fn fighter(mut self) -> Guard {
+    /// stops it, whoever the shooter is to it, and not one that was on `ship`
+    /// at `now`, when it chose to fly on, until that one falls silent.
+    pub fn fighter(mut self, ship: Option<i64>, now: Instant) -> Guard {
         self.from = Cause::Shot;
         self.judge.relations = None;
         self.judge.bots.clear();
-        self.known = std::mem::take(&mut self.fire).into_keys().collect();
+        self.known = std::mem::take(&mut self.fire)
+            .into_iter()
+            .filter(|&(_, (target, at))| Some(target) == ship && fresh(at, now))
+            .map(|(shooter, (_, at))| (shooter, at))
+            .collect();
         self
     }
 
@@ -131,12 +136,15 @@ impl Guard {
                 Some(threat::Fx::Uncloak(s)) => {
                     self.decloaked.insert(s, now);
                 }
-                Some(threat::Fx::Fire { shooter, .. }) if self.known.contains(&shooter) => {}
-                Some(threat::Fx::Fire { shooter, target }) => {
-                    self.fire.insert(shooter, (target, now));
-                }
+                Some(threat::Fx::Fire { shooter, target }) => match self.known.get_mut(&shooter) {
+                    Some(at) if fresh(*at, now) => *at = now,
+                    _ => {
+                        self.fire.insert(shooter, (target, now));
+                    }
+                },
                 Some(threat::Fx::Ceased(s)) => {
                     self.fire.remove(&s);
+                    self.known.remove(&s);
                 }
                 None => {}
             },
@@ -150,8 +158,7 @@ impl Guard {
         if self.fire.is_empty() && self.decloaked.is_empty() && self.lockers.is_empty() {
             return None;
         }
-        self.fire
-            .retain(|_, (_, at)| now.saturating_duration_since(*at) < threat::FIRE_STALE);
+        self.fire.retain(|_, (_, at)| fresh(*at, now));
         self.decloaked
             .retain(|_, at| now.saturating_duration_since(*at) < threat::DECLOAK_FRESH);
         let mut foes = threat::foes(
@@ -180,6 +187,11 @@ impl Guard {
         }
         Some(foes)
     }
+}
+
+/// Whether a gun last heard `at` still counts as firing.
+fn fresh(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) < threat::FIRE_STALE
 }
 
 /// `up`, asked at most once `every`; "no" in between, and at the first ask.
@@ -425,7 +437,7 @@ mod tests {
         j.bots.insert(ALICE);
         let mut g = Guard::new(j, None, 7);
         g.fire.insert(OLD, (SHIP, now));
-        let mut w = Watch::default().guard(Some(g.fighter()));
+        let mut w = Watch::default().guard(Some(g.fighter(Some(SHIP), now)));
         w.on_push("OnTarget", &locked(), &s, now);
         w.on_push("OnSpecialFX", &shots(OLD), &s, now);
         assert_eq!(w.check(&world, &s, now), None, "a lock, and an old gun");
@@ -437,6 +449,50 @@ mod tests {
                 cause: Cause::Shot,
             }]))
         );
+    }
+
+    /// Only a gun that is on the fighter's own ship as it leaves is an old one.
+    #[test]
+    fn a_gun_that_was_elsewhere_or_silent_is_a_new_one_to_a_fighter() {
+        let world = grid(&[
+            (SHIP, Some(ME), STARTER, 0.0),
+            (OTHER, Some(ALICE), STARTER, 5_000.0),
+        ]);
+        let (s, now) = (session(false), Instant::now());
+        let later = now + threat::FIRE_STALE;
+        let fx = |start: i64| {
+            [
+                PyValue::Int(OTHER),
+                PyValue::Int(5),
+                PyValue::Int(6),
+                PyValue::Int(SHIP),
+                PyValue::None,
+                crate::bstr("effects.Laser"),
+                PyValue::Int(1),
+                PyValue::Int(start),
+            ]
+        };
+        for (what, target, ceased, heard, stops) in [
+            ("on it all along", SHIP, false, now, false),
+            ("at another ship", OTHER + 1, false, now, true),
+            ("stopped, then again", SHIP, true, now, true),
+            ("silent for long", SHIP, false, later, true),
+        ] {
+            let mut g = Guard::new(judge(STARTER), None, 7);
+            g.fire.insert(OTHER, (target, now));
+            let mut w = Watch::default().guard(Some(g.fighter(Some(SHIP), now)));
+            if ceased {
+                w.on_push("OnSpecialFX", &fx(0), &s, now);
+            }
+            w.on_push("OnSpecialFX", &fx(1), &s, heard);
+            assert_eq!(w.check(&world, &s, heard).is_some(), stops, "{what}");
+        }
+        // Heard long before it left.
+        let mut g = Guard::new(judge(STARTER), None, 7);
+        g.fire.insert(OTHER, (SHIP, now));
+        let mut w = Watch::default().guard(Some(g.fighter(Some(SHIP), later)));
+        w.on_push("OnSpecialFX", &fx(1), &s, later);
+        assert!(w.check(&world, &s, later).is_some());
     }
 
     #[test]

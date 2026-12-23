@@ -35,7 +35,7 @@
 //! the owner), and any policy with [`crate::brain::Policy::threat`] off
 //! ([`crate::brain::Policy::fast`]).
 
-use crate::brain::{Act, Homing, Memory, Observation, Place};
+use crate::brain::{Act, ActKind, GIVE_UP_AFTER, Homing, Memory, Observation, Place};
 use crate::park::World;
 use eve_marshal::PyValue;
 use std::collections::{BTreeMap, BTreeSet};
@@ -153,7 +153,8 @@ pub struct Alert {
     pub said: bool,
     /// The corp-mate line was said (CHATTER-3), once per alert.
     pub said_mate: bool,
-    /// When it docked, and the window's end from then.
+    /// When it docked, and the window's end from then. In wormhole space,
+    /// which has no dock, the window runs from the last sight of a foe.
     pub docked_at: Option<Instant>,
     pub until: Option<Instant>,
     /// The window was extended once.
@@ -488,6 +489,9 @@ fn in_space(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
         }
         alarm(m, &o.threat.foes);
     }
+    if quiet_again(m, o) {
+        return None;
+    }
     let alert = m.threat.alert.as_mut()?;
     let on_me = alert.cause >= Cause::Decloak;
     // CHATTER-3: a corp mate being shot is worth a line too, once.
@@ -523,6 +527,11 @@ fn in_space(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
             _ => alert.call = Call::Pending,
         }
     }
+    if cornered(m, o) {
+        stop_running(m);
+        return None;
+    }
+    let alert = m.threat.alert.as_ref()?;
     let why = format!(
         "threat: {} by {} pilot(s) in the park",
         alert.cause.word(),
@@ -534,6 +543,50 @@ fn in_space(m: &mut Memory, o: &Observation) -> Option<Vec<Act>> {
     }
     m.claim = None;
     Some(crate::brain::go_home(m, o, park))
+}
+
+/// **An alert in wormhole space ends by itself**: there is no dock to lie low
+/// at, so its window runs from the last sight of a foe, and then the pilot
+/// goes back to work. `true` once it is over.
+fn quiet_again(m: &mut Memory, o: &Observation) -> bool {
+    let Some(cause) = m.threat.alert.as_ref().map(|a| a.cause) else {
+        return false;
+    };
+    let until = if o.j_space && o.threat.foes.is_empty() {
+        match m.threat.alert.as_ref().and_then(|a| a.until) {
+            Some(t) => Some(t),
+            None => Some(o.now + window(cause, m.draw(), o.threat.risk, o.threat.greed)),
+        }
+    } else {
+        None
+    };
+    if until.is_some_and(|t| o.now >= t) {
+        m.threat.alert = None;
+        stop_running(m);
+        return true;
+    }
+    if let Some(alert) = &mut m.threat.alert {
+        alert.until = until;
+    }
+    false
+}
+
+/// **No way out of wormhole space now**: held by a scrambler, or every try at
+/// the hole has failed. The role then has the turn, guns and all.
+fn cornered(m: &Memory, o: &Observation) -> bool {
+    let out = if m.policy.role.civilian {
+        ActKind::Dive
+    } else {
+        ActKind::Raid
+    };
+    o.j_space && (o.scram.scrambled || o.failed(out) >= GIVE_UP_AFTER)
+}
+
+/// The alert no longer sends the ship home.
+fn stop_running(m: &mut Memory) {
+    if m.homing == Some(Homing::Threat) {
+        m.homing = None;
+    }
 }
 
 fn say(m: &mut Memory, o: &Observation, attacker: Option<i64>) -> Option<String> {
@@ -802,6 +855,90 @@ pub(crate) mod tests {
         // The next turn is the call and the flight.
         let acts = turn(&mut m, &o);
         assert!(matches!(acts[..], [Act::WarpToItem { .. }]), "{acts:?}");
+    }
+
+    const SLEEPER: i64 = BELT + 1;
+
+    /// An armed raider in wormhole space, in a fight with a rat.
+    fn raiding(foes: Vec<Foe>) -> (Memory, Observation) {
+        let mut m = playing();
+        m.policy.role = &crate::wh_raid::ROLE;
+        let mut o = space(foes);
+        o.j_space = true;
+        o.locked = [SLEEPER].into();
+        o.lock_range = 20_000.0;
+        o.guns = vec![brain::GunInfo {
+            item_id: 100_000_103,
+            type_id: crate::escort::GUN,
+            flag_id: 27,
+            online: true,
+            active: false,
+            target: None,
+            rounds: Some(100),
+            capacity: 100,
+            range: 10_000.0,
+            reload: Duration::ZERO,
+            kind: brain::GunKind::Weapon,
+            reach: 0.0,
+        }];
+        if let Some(p) = &mut o.park {
+            p.station = None;
+            p.ego_tether = Some(SLEEPER);
+            p.hostiles.push(Hostile {
+                ball: ball(SLEEPER, 3_000.0),
+                type_id: 1,
+                name: "Invented Sleeper".to_owned(),
+                shooting: Some(SHIP),
+            });
+        }
+        (m, o)
+    }
+
+    const LEAVES: [Act; 1] = [Act::Raid(crate::wh_raid::Op::Out)];
+
+    #[test]
+    fn a_raider_with_no_way_out_of_wormhole_space_fights_on() {
+        type Set = fn(&mut Observation);
+        let cornered: [(&str, Set); 2] = [
+            ("scrambled", |o| o.scram.scrambled = true),
+            ("out of tries", |o| {
+                o.failures.insert(ActKind::Raid, GIVE_UP_AFTER);
+            }),
+        ];
+        for (what, set) in cornered {
+            let (mut m, mut o) = raiding(vec![lock(ALICE)]);
+            assert_eq!(act(&mut m, &o).as_deref(), Some(&LEAVES[..]), "{what}");
+            set(&mut o);
+            assert_eq!(act(&mut m, &o), None, "{what}: the role's turn");
+            assert_eq!(m.homing, None, "{what}");
+            assert!(m.threat.alert.is_some(), "{what}: still on its guard");
+            // The whole brain: the guns are on the rat.
+            let acts = turn(&mut m, &o);
+            let fires = |a: &Act| matches!(a, Act::Fire { target, .. } if *target == SLEEPER);
+            assert!(acts.iter().any(fires), "{what}: {acts:?}");
+        }
+    }
+
+    #[test]
+    fn an_alert_in_wormhole_space_ends_when_no_foe_has_been_seen_for_its_window() {
+        let (mut m, mut o) = raiding(vec![lock(ALICE)]);
+        act(&mut m, &o);
+        o.threat.foes.clear();
+        assert_eq!(act(&mut m, &o).as_deref(), Some(&LEAVES[..]));
+        let until = |m: &Memory| m.threat.alert.as_ref().and_then(|a| a.until);
+        let first = until(&m).expect("a window");
+        // Seen again: the window starts over.
+        o.now += Duration::from_secs(1);
+        o.threat.foes = vec![lock(ALICE)];
+        act(&mut m, &o);
+        assert_eq!(until(&m), None);
+        o.threat.foes.clear();
+        act(&mut m, &o);
+        let end = until(&m).expect("a new window");
+        assert!(first > o.now && end > o.now);
+        o.now = end;
+        assert_eq!(act(&mut m, &o), None);
+        assert_eq!((m.threat.alert.as_ref(), m.homing), (None, None));
     }
 
     #[test]

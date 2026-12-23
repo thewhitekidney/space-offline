@@ -4360,9 +4360,11 @@ impl Bot {
         let mut watch = self.handle.words(
             class,
             move || run_for.is_some_and(|d| clock::wall_since(started) >= d),
-            crate::watch::paced(Duration::from_secs(crate::budget::POLL_S), move || {
-                crate::budget::over(&name, busy)
-            }),
+            sheds(
+                self.memory.homing,
+                Duration::from_secs(crate::budget::POLL_S),
+                move || crate::budget::over(&name, busy),
+            ),
         );
         let policy = &self.memory.policy;
         if matches!(class, Watched::Trip | Watched::Flight) {
@@ -4386,7 +4388,11 @@ impl Bot {
                     g.fire = self.track.player_fire.clone();
                     g.decloaked = self.track.decloaked.clone();
                     g.lockers = self.track.lockers.clone();
-                    if runs { g } else { g.fighter() }
+                    if runs {
+                        g
+                    } else {
+                        g.fighter(conn.session().ship_id(), clock::instant())
+                    }
                 });
         conn.set_watch(Some(watch.guard(guard)));
     }
@@ -4413,15 +4419,20 @@ impl Bot {
             Some(Interrupt::Paused) => self.head_in(),
             Some(Interrupt::Stop | Interrupt::Order(_)) | None => return why,
         }
-        // Wherever the script had got to, home is where the bot works: once
-        // it is safe (or logged on again) it flies back there.
+        self.strand(conn.session().station_id());
+        why
+    }
+
+    /// **Broken off somewhere**: wherever the bot had got to, home is where
+    /// it works, and once it is safe (or resumed, or logged on again) it flies
+    /// back there.
+    fn strand(&mut self, docked_at: Option<i64>) {
         if let Some(home) = self.work_station()
-            && conn.session().station_id() != Some(home)
+            && docked_at != Some(home)
             && self.stranded.is_none()
         {
             self.stranded = Some((home, 0));
         }
-        why
     }
 
     /// **Does the way home wait?** Not while something else comes first: a
@@ -4473,6 +4484,7 @@ impl Bot {
             && !fights
         {
             self.head_in();
+            self.strand(None);
         }
     }
 
@@ -8230,7 +8242,7 @@ impl Bot {
             .table
             .iter()
             .any(|c| c.role.is_some() && !signals.blocked.contains(c.name));
-        self.move_house(soc, open, now);
+        self.move_house(soc, open, now, &market.refs, |from| ties(conn, from))?;
         self.save_mind();
         Ok(())
     }
@@ -8239,24 +8251,38 @@ impl Bot {
     /// ([`crate::dead_end::new_base`]) and live at another: the way home leads
     /// there from now on. `open`: a career is still open here. Not on loan, in
     /// a fleet or a gang, or as a corporation's CEO, who has others to think
-    /// of. What the hangar holds stays behind, as when a bot moves to richer
-    /// ground ([`crate::relocate`]).
-    fn move_house(&mut self, soc: &Society, open: bool, now: u64) {
+    /// of. Nor while something holds it there: what its hangar has
+    /// ([`crate::dead_end::holds`], at `prices`) or, asked last, `ties` to the
+    /// station ([`ties`]). It has to be docked there to know.
+    fn move_house(
+        &mut self,
+        soc: &Society,
+        open: bool,
+        now: u64,
+        prices: &BTreeMap<i64, f64>,
+        ties: impl FnOnce(i64) -> Result<bool>,
+    ) -> Result<()> {
         let policy = &self.memory.policy;
         let (Some(map), Some(from)) = (policy.travel.clone(), self.home_station) else {
-            return;
+            return Ok(());
         };
-        if self.lease.is_some()
+        let flown = self.obs.ship.map(|s| s.ship_id);
+        if self.obs.place != (Place::Docked { station: from })
+            || crate::dead_end::holds(&self.obs.hangar, flown, prices)
+            || self.lease.is_some()
             || self.stranded.is_some()
             || self.obs.fleet.is_some()
             || policy.gang.is_some()
             || self.is_ceo()
         {
-            return;
+            return Ok(());
         }
         let (floor, seed) = (policy.security_floor, self.memory.seed);
         let to = crate::dead_end::new_base(&soc.lock().blocks, &map, from, open, floor, seed, now);
-        let Some(to) = to else { return };
+        let Some(to) = to else { return Ok(()) };
+        if ties(from)? {
+            return Ok(());
+        }
         self.home_station = Some(to);
         soc.move_home(to);
         self.stranded = Some((to, 0));
@@ -8264,6 +8290,37 @@ impl Bot {
         let line = format!("moves from station {from} to {to}: too little works here");
         self.decision("home", &line);
         self.record(ActKind::Travel, line, vec![to], Verdict::Ok);
+        Ok(())
+    }
+}
+
+/// **The online budget's word to a watch** ([`crate::watch::paced`]): none for
+/// a bot on its way to log off (`homing`), whom it would only stop on that way
+/// over and over.
+fn sheds(
+    homing: Option<Homing>,
+    every: Duration,
+    over: impl Fn() -> bool + 'static,
+) -> impl Fn() -> bool + 'static {
+    let over = crate::watch::paced(every, over);
+    move || homing != Some(Homing::LogOff) && over()
+}
+
+/// **Whether the pilot has business at `station`**: an order on its market or
+/// a job in its workshops. An answer that does not come counts as some.
+fn ties(conn: &mut Conn, station: i64) -> Result<bool> {
+    let orders = match conn.my_orders() {
+        Ok(rows) => rows.iter().any(|o| o.station_id == station),
+        Err(Error::Refused(_) | Error::NotSent(_)) => true,
+        Err(e) => return Err(e),
+    };
+    if orders {
+        return Ok(true);
+    }
+    match conn.industry_jobs() {
+        Ok(rows) => Ok(rows.iter().any(|j| j.station_id == station)),
+        Err(Error::Refused(_) | Error::NotSent(_)) => Ok(true),
+        Err(e) => Err(e),
     }
 }
 
@@ -8732,8 +8789,28 @@ mod tests {
         }
     }
 
+    /// The budget stops a trip once, and not the way to log off it caused.
+    #[test]
+    fn the_budget_does_not_cut_the_way_to_log_off() {
+        use crate::watch::Interrupt;
+        let session = crate::session::SessionView::default();
+        let world = crate::park::World::default();
+        for (homing, want) in [
+            (None, Some(Interrupt::Budget)),
+            (Some(Homing::LogOff), None),
+        ] {
+            // Over the budget all along; the pace hides it from the first ask.
+            let every = Duration::from_millis(200);
+            let shed = sheds(homing, every, || true);
+            let h = queued_bot(false).handle;
+            let mut w = h.words(Watched::Trip, || false, shed);
+            std::thread::sleep(every * 2);
+            assert_eq!(w.check(&world, &session, clock::instant()), want);
+        }
+    }
+
     /// With too little open at its station the bot takes another for its home,
-    /// and flies there; on loan it stays.
+    /// and flies there; on loan it stays, and while it has things there.
     #[test]
     fn a_bot_whose_station_refuses_it_moves_its_home() {
         const HERE: i64 = 60_000_001;
@@ -8751,11 +8828,36 @@ mod tests {
         let mut bot = queued_bot(false);
         bot.memory.policy.travel = Some(Arc::new(map));
         bot.home_station = Some(HERE);
+        bot.obs.place = Place::Docked { station: HERE };
+        let moves = |bot: &mut Bot, tied: bool| {
+            let done = bot.move_house(&soc, true, now, &BTreeMap::new(), |from| {
+                assert_eq!(from, HERE);
+                Ok(tied)
+            });
+            assert!(done.is_ok());
+            bot.home_station != Some(HERE)
+        };
         bot.lease = Some(HERE);
-        bot.move_house(&soc, true, now);
-        assert_eq!(bot.home_station, Some(HERE), "on loan");
+        assert!(!moves(&mut bot, false), "on loan");
         bot.lease = None;
-        bot.move_house(&soc, true, now);
+        assert!(!moves(&mut bot, true), "an order or a job there");
+        bot.obs.hangar = vec![crate::ItemRow {
+            item_id: 100_000_001,
+            type_id: 990_000_001,
+            owner_id: 90_000_001,
+            location_id: HERE,
+            flag_id: 4,
+            quantity: -1,
+            group_id: 25,
+            category_id: crate::acquire::CATEGORY_SHIP,
+            singleton: true,
+        }];
+        assert!(!moves(&mut bot, false), "a stored hull");
+        bot.obs.hangar.clear();
+        bot.obs.place = Place::Docked { station: THERE };
+        assert!(!moves(&mut bot, false), "it cannot see its hangar");
+        bot.obs.place = Place::Docked { station: HERE };
+        assert!(moves(&mut bot, false));
         assert_eq!(bot.home_station, Some(THERE));
         assert_eq!(bot.stranded, Some((THERE, 0)), "it flies there");
         assert_eq!(soc.lock().home, Some(THERE));
@@ -8765,12 +8867,15 @@ mod tests {
     /// it can and does not fly home first; resumed, it does.
     #[test]
     fn a_pause_and_the_budget_come_before_the_way_home() {
+        const HOME: i64 = 60_000_001;
         let mut bot = queued_bot(false);
+        bot.home_station = Some(HOME);
         assert!(!waits_in_space(&mut bot));
         bot.handle.pause();
         assert!(waits_in_space(&mut bot));
         bot.heed_pause();
         assert_eq!(bot.memory.homing, Some(Homing::Called), "it docks for it");
+        assert_eq!(bot.stranded, Some((HOME, 0)), "and flies home later");
         bot.handle.resume();
         assert!(!waits_in_space(&mut bot));
         bot.memory.homing = Some(Homing::LogOff);

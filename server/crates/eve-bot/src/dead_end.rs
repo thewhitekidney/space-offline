@@ -15,7 +15,9 @@
 //! no career left open at its station, or with [`CLOSED_HERE`] of them closed
 //! there. A trader whose second trade is refused at the same dock looks at
 //! the map for another one; it does not work through every trade there is.
-//! It goes to a station within a few gates that has refused it nothing.
+//! It goes to a station within a few gates that has refused it nothing, once
+//! nothing holds it to the old one ([`holds`]): a stored hull, goods worth
+//! something, an order on the market or a job in the workshops.
 //!
 //! The hours spent being refused are booked as they were, with nothing
 //! earned ([`crate::earnings::Tracker`], at the session's end too), so what
@@ -24,7 +26,8 @@
 use crate::brain::ActKind;
 use crate::career::Signals;
 use crate::travel::Map;
-use std::collections::{BTreeSet, VecDeque};
+use crate::verbs::ItemRow;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Refused errands of one kind before the career is given up **[A]**.
 /// Falsified by careers left at a station where they earn a moment later (too
@@ -46,6 +49,10 @@ pub const LONGEST_DAYS: f64 = 24.0;
 /// would have earned (too few), or that change trade over and over at one that
 /// serves none of them (too many).
 pub const CLOSED_HERE: usize = 2;
+/// ISK of goods in the hangar a bot leaves behind when it moves **[A]**.
+/// Falsified by bots that stay for scraps where nothing works (too low), or
+/// that buy again at the new station what they left at the old (too high).
+pub const LEFT_BEHIND_ISK: f64 = 1_000_000.0;
 /// Characters of a refusal kept as the block's reason.
 const WHY_CHARS: usize = 160;
 
@@ -221,6 +228,29 @@ pub fn new_base(
     found.get(usize::try_from(pick).ok()?).copied()
 }
 
+/// **Does the hangar hold a bot to its station?** (pure) A hull other than
+/// the one it flies (`flown`), a corvette or a capsule does, and so do goods
+/// worth more than [`LEFT_BEHIND_ISK`] at `prices`. Goods without a price
+/// count as worth it.
+pub fn holds(hangar: &[ItemRow], flown: Option<i64>, prices: &BTreeMap<i64, f64>) -> bool {
+    let mut worth = 0.0;
+    for r in hangar.iter().filter(|r| Some(r.item_id) != flown) {
+        if r.category_id == crate::acquire::CATEGORY_SHIP {
+            if r.group_id != eve_server::starter_ship::GROUP_CORVETTE
+                && r.type_id != crate::brain::CAPSULE
+            {
+                return true;
+            }
+            continue;
+        }
+        let Some(price) = prices.get(&r.type_id) else {
+            return true;
+        };
+        worth += price * r.quantity.max(1) as f64;
+    }
+    worth > LEFT_BEHIND_ISK
+}
+
 /// The line for the bot's decision log.
 pub fn line(b: &Block, kind: ActKind, now: u64, day: u64) -> String {
     format!(
@@ -351,7 +381,9 @@ mod tests {
         let one = close_all(&[(RUNNER, HERE)]);
         assert_eq!(goes(&one, true, any, 1), set(&[]), "another trade first");
         assert_eq!(goes(&[], false, any, 1), set(&[]), "nothing was refused");
-        let near = set(&[NEXT_DOOR, station(2), station(3)]);
+        // The nearest first, and no more than CHOICES of them.
+        let nearest = |v: &[i64]| set(&v[..v.len().min(crate::relocate::CHOICES)]);
+        let near = nearest(&[NEXT_DOOR, station(2), station(3), station(4)]);
         assert_eq!(goes(&one, false, any, 1), near, "no trade is left");
         let names = ["mission_runner", "trader", "ice_miner", "gas_huffer"];
         let many: Vec<_> = names[..CLOSED_HERE].iter().map(|c| (*c, HERE)).collect();
@@ -364,11 +396,52 @@ mod tests {
         assert_eq!(goes(&blocks, true, any, lasts(1, DAY)), set(&[]), "over");
         // A floor keeps it out of the low system and of all behind it, and a
         // station that refused it is no better.
-        assert_eq!(goes(&blocks, true, 0.45, 1), set(&[NEXT_DOOR, station(2)]));
+        assert_eq!(
+            goes(&blocks, true, 0.45, 1),
+            nearest(&[NEXT_DOOR, station(2)])
+        );
         let mut worse = many.clone();
         worse.push((RUNNER, NEXT_DOOR));
         let worse = close_all(&worse);
-        assert_eq!(goes(&worse, true, 0.45, 1), set(&[station(2)]));
+        assert_eq!(goes(&worse, true, 0.45, 1), nearest(&[station(2)]));
+    }
+
+    #[test]
+    fn a_stored_hull_or_goods_of_value_hold_a_bot_to_its_station() {
+        const FLOWN: i64 = 100_000_001;
+        const ORE: i64 = 990_000_001;
+        const ODD: i64 = 990_000_002;
+        let ship = crate::acquire::CATEGORY_SHIP;
+        let row = |item_id, type_id, group_id, category_id, quantity| ItemRow {
+            item_id,
+            type_id,
+            owner_id: 90_000_001,
+            location_id: HERE,
+            flag_id: 4,
+            quantity,
+            group_id,
+            category_id,
+            singleton: category_id == ship,
+        };
+        let hull = |item, group| row(item, 990_000_003, group, ship, -1);
+        let corvette = eve_server::starter_ship::GROUP_CORVETTE;
+        let prices = BTreeMap::from([(ORE, LEFT_BEHIND_ISK / 10.0)]);
+        for (what, rows, want) in [
+            ("nothing", vec![], false),
+            ("the ship it flies", vec![hull(FLOWN, 25)], false),
+            ("a stored hull", vec![hull(FLOWN + 1, 25)], true),
+            ("a corvette", vec![hull(FLOWN + 1, corvette)], false),
+            (
+                "a capsule",
+                vec![row(FLOWN + 1, crate::brain::CAPSULE, 29, ship, -1)],
+                false,
+            ),
+            ("a little ore", vec![row(1, ORE, 1, 25, 9)], false),
+            ("much ore", vec![row(1, ORE, 1, 25, 11)], true),
+            ("no known price", vec![row(1, ODD, 1, 25, 1)], true),
+        ] {
+            assert_eq!(holds(&rows, Some(FLOWN), &prices), want, "{what}");
+        }
     }
 
     /// The decision after a block takes another career at once, whatever the
