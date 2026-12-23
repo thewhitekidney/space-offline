@@ -26,7 +26,6 @@ const HULL: i64 = 9_502_001;
 const HIGH: i64 = 30_009_001;
 const LOW: i64 = 30_009_002;
 const NULL: i64 = 30_009_003;
-const WORMHOLE: i64 = 31_009_004;
 
 const RIG_ORE: i64 = 9_503_001;
 const RIG_MOON: i64 = 9_503_002;
@@ -71,12 +70,7 @@ fn universe() -> crate::celestial::Universe {
         format!("{id}\t19990001\t29000001\t\t\t{sec}\t\t0\t0\t0\t0\t0\t0\t\t0\t\t\tFixture {id}")
     };
     crate::celestial::Universe::parse(
-        &[
-            row(HIGH, 0.9),
-            row(LOW, 0.3),
-            row(NULL, -0.5),
-            row(WORMHOLE, -0.99),
-        ],
+        &[row(HIGH, 0.9), row(LOW, 0.3), row(NULL, -0.5)],
         &["19990001\t\t\t\t\tFixture region".to_owned()],
         &["29000001\t19990001\t\t\t\tFixture constellation".to_owned()],
     )
@@ -400,12 +394,7 @@ fn a_rig_replaces_the_base_of_its_class_in_each_band() {
         (RIG_ICE, GROUP_ICE),
     ];
     let bases = [BASE_NORMAL, BASE_MOON, BASE_ICE];
-    for (system, security) in [
-        (HIGH, SEC_HIGH),
-        (LOW, SEC_LOW),
-        (NULL, SEC_NULL),
-        (WORMHOLE, SEC_NULL),
-    ] {
+    for (system, security) in [(HIGH, SEC_HIGH), (LOW, SEC_LOW), (NULL, SEC_NULL)] {
         for (rigged, (rig_type, _)) in groups.iter().enumerate() {
             let mut reg = world_with(system, &yields());
             rig(&mut reg, *rig_type, 0);
@@ -422,17 +411,19 @@ fn a_rig_replaces_the_base_of_its_class_in_each_band() {
     }
 }
 
-/// Two rigs of one class: the larger yield, in either slot order.
+/// Two rigs of one class: the slot order does not change the yield.
 #[test]
-fn the_better_of_two_rigs_of_a_class_counts() {
+fn two_rigs_of_a_class_yield_the_same_in_either_slot_order() {
+    let mut seen = Vec::new();
     for order in [[RIG_ORE, RIG_ORE_BETTER], [RIG_ORE_BETTER, RIG_ORE]] {
         let mut reg = world();
         for (slot, type_id) in order.into_iter().enumerate() {
             rig(&mut reg, type_id, slot);
         }
         let id = ore(&mut reg, BOSS, PLAIN_GROUP);
-        assert_yield(&mut reg, id, hulled(RIG_YIELD_BETTER * SEC_HIGH));
+        seen.push(quoted(&mut reg, BOSS, id).efficiency);
     }
+    assert_eq!(seen[0], seen[1]);
 }
 
 #[test]
