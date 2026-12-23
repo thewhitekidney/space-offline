@@ -76,8 +76,12 @@
 //!   pilot's entry, because an entry is compared with the password as it is
 //!   now. A secure container asks for its general password to **list,
 //!   add to, stack and take from**; the config password (audit-log
-//!   containers) is stored and checked for `SetPassword` only, and the
-//!   audit log itself is not served **[A]**.
+//!   containers) is stored and checked for `SetPassword` and
+//!   `ALSCConfigSet`; the audit log itself is not kept, so it reads empty
+//!   **[A]**.
+//! - **An audit-log container's settings** (`ALSCConfigGet`/`Set`: which
+//!   actions ask for a password, whether added items are locked) are stored
+//!   beside its passwords and handed back. They are not enforced yet.
 //! - **Repackaging** a container moves its contents to the hangar (the
 //!   `repackagingSvc` arm already does) and does not clear its password,
 //!   because it keeps its id; **[A]** retail clears it. A fresh assemble
@@ -103,6 +107,15 @@ pub const FLAG_IN_CONTAINER: i64 = crate::hacking_loot::FLAG_IN_CAN;
 /// `const.SCCPasswordTypeGeneral` and `...Config` [V] (`appConst.py`).
 pub const PASSWORD_GENERAL: i64 = 1;
 pub const PASSWORD_CONFIG: i64 = 2;
+
+/// The third row of a container under [`KIND`]: an audit-log container's
+/// settings word, not a password. No client password type has this number.
+const ROW_SETTINGS: i64 = 3;
+
+/// Every bit the settings dialog can send [V] (`appConst.py:85-89`): a
+/// password to open (1), lock (2), unlock (4) and view the log (8), and lock
+/// what is added (16).
+const SETTINGS_MASK: i64 = 0x1f;
 
 /// `groupSecureCargoContainer` and `groupAuditLogSecureContainer` [V]: the
 /// two groups that take a password (`baseCheckers.IsSecureContainer`).
@@ -350,6 +363,39 @@ fn retrieve_password(
         .map_or(PyValue::None, PyValue::Unicode))
 }
 
+/// An audit-log container's settings word; 0 until its owner sets one.
+fn settings_of(reg: &Registry, container: i64) -> i64 {
+    password_of(reg, container, ROW_SETTINGS)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `ALSCConfigSet(newconfig)`: the owner's to call, and with a configuration
+/// password set only once that is entered **[A]** (falsified by a retail
+/// container whose owner changes its settings without being asked).
+fn set_settings(
+    reg: &mut Registry,
+    actor: i64,
+    c: &Item,
+    args: Args<'_>,
+) -> Result<PyValue, ServiceError> {
+    if c.owner_id != actor {
+        return Err(raise("PermissionDenied"));
+    }
+    let word = args.need_int(0)?;
+    if c.group_id != GROUP_AUDIT_LOG || word & !SETTINGS_MASK != 0 {
+        return Err(notify("That container has no such setting."));
+    }
+    let asks = password_of(reg, c.item_id, PASSWORD_CONFIG);
+    if asks.is_some() && entered(reg, actor, c.item_id, PASSWORD_CONFIG) != asks.as_deref() {
+        return Err(raise("SCConfigPasswordRequired"));
+    }
+    prune(reg);
+    reg.deltas_mut()
+        .put(KIND, key(c.item_id, ROW_SETTINGS), vec![word.to_string()]);
+    Ok(PyValue::None)
+}
+
 /// Drop the password rows of containers that are gone, or no longer
 /// assembled.
 fn prune(reg: &mut Registry) {
@@ -372,7 +418,7 @@ fn prune(reg: &mut Registry) {
 
 /// Forget every password row of a container id: it was just assembled.
 fn forget(reg: &mut Registry, id: i64) {
-    for which in [PASSWORD_GENERAL, PASSWORD_CONFIG] {
+    for which in [PASSWORD_GENERAL, PASSWORD_CONFIG, ROW_SETTINGS] {
         if password_of(reg, id, which).is_some() {
             reg.deltas_mut().del(KIND, &key(id, which));
         }
@@ -732,9 +778,13 @@ fn container_call(
         "SetPassword" => Some(set_password(reg, actor, container, Args::new(req))),
         "EnterPassword" => Some(Ok(enter_password(reg, actor, container, Args::new(req)))),
         "RetrievePassword" => Some(retrieve_password(reg, actor, container, Args::new(req))),
-        // The audit-log container's configuration word: no lock-on-add, no
-        // password needed for any action **[A]**.
-        "ALSCConfigGet" => Some(Ok(PyValue::Int(0))),
+        // `menuFunctions.ConfigureALSC`: the dialog reads the word, and sends
+        // it back when the pilot changed it.
+        "ALSCConfigGet" => Some(Ok(PyValue::Int(settings_of(reg, container.item_id)))),
+        "ALSCConfigSet" => Some(set_settings(reg, actor, container, Args::new(req))),
+        // `AuditLogSecureContainerLogViewer` takes `len()` of the answer. No
+        // log is kept, so it is empty.
+        "ALSCLogGet" => Some(gate(reg, actor, container).map(|()| PyValue::List(Vec::new()))),
         // Asked while the window is drawn; it is information, not contents.
         "GetCapacity" => Some(Ok(crate::pyutil::keyval(vec![
             ("capacity", PyValue::Real(capacity(reg, container))),

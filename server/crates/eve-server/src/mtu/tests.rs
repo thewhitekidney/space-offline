@@ -1057,3 +1057,26 @@ fn npcclear_wrecks_spares_a_launched_container_and_an_anchored_unit() {
     assert!(reg.combat().wreck(disruptor).is_some(), "the unit stays");
     assert!(reg.item(disruptor).is_some());
 }
+
+/// The info window's `GetContainerExpiryDate`: the row's date, and a number
+/// (not `None`) for something without one.
+#[test]
+fn a_unit_in_space_tells_when_it_goes() {
+    let mut reg = world();
+    let id = deployed(&mut reg, DEPOT);
+    let row = row_of(&reg, id).expect("a row");
+    let ask = |reg: &mut Registry, id: i64| {
+        let args = [PyValue::Int(id)];
+        call(
+            reg,
+            ALICE,
+            "beyonce",
+            "GetContainerExpiryDate",
+            &args,
+            &[],
+            None,
+        )
+    };
+    assert_eq!(ask(&mut reg, id).unwrap(), PyValue::Int(row.decay_at));
+    assert!(matches!(ask(&mut reg, 424_242).unwrap(), PyValue::Int(_)));
+}

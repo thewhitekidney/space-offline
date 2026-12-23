@@ -166,6 +166,27 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
             // builds never ask it. **[A]** those three keys are all it needs;
             // falsified by an AttributeError on that path in a 3857798
             // client's log.
+            // Local chat's fallback for members it has no corporation for
+            // (`local_chat/channel_controller.py:248`): a dict it walks with
+            // `iteritems`, three attributes read off each value **[V]**. A
+            // character nobody knows is left out.
+            "GetOrganizationInfoForCharacters" => {
+                let opt = |v: Option<i64>| v.map_or(PyValue::None, PyValue::Int);
+                let rows = args::Args::new(req)
+                    .int_list(0)
+                    .into_iter()
+                    .filter_map(|id| {
+                        let c = reg.character(id)?;
+                        let info = keyval(vec![
+                            ("corporationID", PyValue::Int(c.corporation_id)),
+                            ("allianceID", opt(c.alliance_id)),
+                            ("warFactionID", opt(super::facwar_mgr::war_faction(reg, id))),
+                        ]);
+                        Some((info, PyValue::Int(id)))
+                    })
+                    .collect();
+                Ok(PyValue::Dict(rows))
+            }
             "GetPublicInfo" | "GetCurrentOrganizationInfo" => {
                 // The argument, falling back to the actor. A non-integer
                 // argument is treated as absent rather than refused: the
@@ -1995,6 +2016,34 @@ mod tests {
     /// `GetPublicInfo3` is a **one-element sequence**, because the client
     /// subscripts `info[0]`.
     ///
+    #[test]
+    fn organization_info_for_characters_is_a_dict_of_the_known_ones() {
+        let mut reg = Registry::new(SandboxConfig::default());
+        let actor = actor(&reg).expect("the fixture has a character");
+        let ids = PyValue::List(vec![PyValue::Int(actor), PyValue::Int(424_242)]);
+        let answer = call_args(
+            &mut reg,
+            "charMgr",
+            "GetOrganizationInfoForCharacters",
+            &[ids],
+        )
+        .expect("answers");
+        let PyValue::Dict(rows) = &answer else {
+            panic!("the client calls iteritems: {answer:?}")
+        };
+        assert_eq!(rows.len(), 1, "a character nobody knows is left out");
+        let (PyValue::Instance { state, .. }, key) = &rows[0] else {
+            panic!("an attribute bag per character: {rows:?}")
+        };
+        assert_eq!(key, &PyValue::Int(actor));
+        for name in ["corporationID", "allianceID", "warFactionID"] {
+            assert!(
+                crate::pyutil::dict_get(state, name.as_bytes()).is_some(),
+                "{name} is read unguarded"
+            );
+        }
+    }
+
     /// And the row carries `militiaFactionID`, which `:216` reads as a plain
     /// `LOAD_ATTR` -- the trap in this shape. The property is "every
     /// attribute the window reads unguarded is present", not "the row has

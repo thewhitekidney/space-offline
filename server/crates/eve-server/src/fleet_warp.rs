@@ -28,10 +28,11 @@
 //! - never the member being warped to (`'char'`).
 //!
 //! **A fleet warp to the commander himself is a regroup** [A]: the
-//! commander does not move ([`is_to_self`]) and the fleet warps to him. The
-//! client's own `beyonce.CmdFleetRegroup()` (`fleetSvc.py:916` [V]) is not
-//! answered here; falsified by a client whose "Warp Fleet to Member" on
-//! oneself is refused or moves the commander.
+//! commander does not move ([`is_to_self`]) and the fleet warps to him;
+//! falsified by a client whose "Warp Fleet to Member" on oneself is refused or
+//! moves the commander. The fleet window's own Regroup button sends
+//! `beyonce.CmdFleetRegroup()` (`fleetSvc.py:914` [V]): [`regroup`], the same
+//! warp, but for the members who accept regroups.
 //!
 //! Registration is one hunk in `service/space.rs`'s `CmdWarpToStuff` arm
 //! (coordinator diff): the warp itself stays private to that module and is
@@ -71,6 +72,11 @@ pub fn is_to_self(req: &Request<'_>, subject: &[u8]) -> bool {
 /// **Who follows `commander`'s fleet warp**, by seat (module header). Pure;
 /// the commander is never in the answer. Sorted by character id.
 pub fn followers(fleet: &Fleet, commander: i64) -> Vec<i64> {
+    led(fleet, commander, |m| m.opt_outs.accepts_fleet_warp)
+}
+
+/// The members `commander`'s seat leads who also `accept`.
+fn led(fleet: &Fleet, commander: i64, accept: impl Fn(&Member) -> bool) -> Vec<i64> {
     let Some(me) = fleet.members.get(&commander) else {
         return Vec::new();
     };
@@ -89,7 +95,7 @@ pub fn followers(fleet: &Fleet, commander: i64) -> Vec<i64> {
         .members
         .values()
         .filter(|m| m.char_id != commander)
-        .filter(|m| m.opt_outs.accepts_fleet_warp)
+        .filter(|m| accept(m))
         .filter(|m| in_scope(m))
         .map(|m| m.char_id)
         .collect()
@@ -165,6 +171,47 @@ pub fn follow_if(
     sent
 }
 
+/// **`CmdFleetRegroup()`**: every member the caller's seat leads, who accepts
+/// regroups and is in space in his system, warps to him; he stays. `warp` is
+/// `service::space::warp` to a character, for one pilot's request. Returns
+/// how many were sent.
+pub fn regroup(
+    reg: &mut Registry,
+    req: &Request<'_>,
+    mut warp: impl FnMut(
+        &mut Registry,
+        &Request<'_>,
+        &PyValue,
+    ) -> Option<crate::movement_guard::Refusal>,
+) -> usize {
+    let Some(commander) = req.actor else {
+        return 0;
+    };
+    let Some(system) = reg.roster().get(commander).map(|p| p.solar_system_id) else {
+        return 0;
+    };
+    let Some(fleet) = reg.fleets().fleet_of(commander) else {
+        return 0;
+    };
+    let mut who = led(fleet, commander, |m| m.opt_outs.accepts_fleet_regroups);
+    who.retain(|&c| {
+        reg.roster()
+            .get(c)
+            .is_some_and(|p| p.solar_system_id == system)
+    });
+    let to = PyValue::Int(commander);
+    who.into_iter()
+        .filter(|&member| {
+            let one = Request {
+                actor: Some(member),
+                bind_params: None,
+                ..req.clone()
+            };
+            warp(reg, &one, &to).is_none()
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +255,62 @@ mod tests {
             .expect("opted out");
         let fleet = f.fleet(id).expect("a fleet");
         assert_eq!(followers(fleet, BOSS), vec![ANN, CAT]);
+    }
+
+    /// `CmdFleetRegroup`: the members who accept regroups and are here warp to
+    /// the caller, each as himself; the caller and the others stay.
+    #[test]
+    fn a_regroup_calls_the_members_who_are_here_and_accept_it() {
+        use crate::model::{Character, SandboxConfig};
+        use crate::space_state::{Motion, Presence};
+        let pilots = [(BOSS, 1), (ANN, 1), (BEN, 1), (CAT, 2)];
+        let mut reg = Registry::new(SandboxConfig {
+            characters: pilots
+                .iter()
+                .map(|&(id, _)| Character {
+                    character_id: id,
+                    ship_id: id + 1_000,
+                    ..Character::default()
+                })
+                .collect(),
+            ..SandboxConfig::default()
+        });
+        for (id, system) in pilots {
+            reg.roster_mut().arrive(Presence::arriving(
+                id,
+                id + 1_000,
+                system,
+                Motion::arrived([0.0; 3], [0.0; 3]),
+            ));
+        }
+        let (mut fleets, id) = fleet();
+        // Opted out of fleet warps: that is another box, Ann still regroups.
+        fleets
+            .set_opt_out(ANN, id, "SetTakesFleetWarp", false)
+            .expect("set");
+        fleets
+            .set_opt_out(BEN, id, "SetAcceptsRegroupValue", false)
+            .expect("set");
+        *reg.fleets_mut() = fleets;
+        let mut run = |caller: i64| {
+            let mut sent = Vec::new();
+            let r = Request {
+                service: "beyonce",
+                method: "CmdFleetRegroup",
+                args: &[],
+                kwargs: &[],
+                bind_params: None,
+                actor: Some(caller),
+            };
+            regroup(&mut reg, &r, |_, one, to| {
+                sent.push((one.actor, to.clone()));
+                None
+            });
+            sent
+        };
+        assert_eq!(run(BOSS), vec![(Some(ANN), PyValue::Int(BOSS))]);
+        assert!(run(ANN).is_empty(), "a plain member calls nobody");
+        assert!(run(9).is_empty(), "nor does a stranger");
     }
 
     #[test]

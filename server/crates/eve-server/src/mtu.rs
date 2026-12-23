@@ -465,6 +465,15 @@ fn row_of(reg: &Registry, id: i64) -> Option<Row> {
         .and_then(|v| parse_row(v))
 }
 
+/// `beyonce.GetContainerExpiryDate(itemID)`: when a unit or container in
+/// space goes, as a FILETIME. The info window subtracts the clock from the
+/// answer with no guard (`infosvc.py:1301`) [V], so something with no row
+/// here answers `now`, which it draws as no days left **[A]** (falsified by a
+/// retail info window that shows days for such an object).
+pub fn expiry(reg: &Registry, id: i64, now: BlueTime) -> BlueTime {
+    row_of(reg, id).map_or(now, |r| r.decay_at)
+}
+
 /// Forget a unit's row (it was scooped or is gone).
 pub fn forget(reg: &mut Registry, id: i64) {
     if row_of(reg, id).is_some() {

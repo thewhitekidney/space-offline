@@ -1,6 +1,6 @@
 # Status of the reimplementation
 
-**60% proved** (232 of 387) · **96% built** (371 of 387) · 1 parked, not counted.
+**59% proved** (232 of 390) · **96% built** (374 of 390) · 1 parked, not counted.
 
 Latest client wave: **11**, 135 of 136 passed (full).
 
@@ -190,6 +190,9 @@ Latest client wave: **11**, 135 of 136 passed (full).
 
 ### 3.9 Corp and social depth
 
+- [ ] The fleet window's Regroup button brings the members who accept regroups to the commander: *built-unproved*, fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; test a_regroup_calls_the_members_who_are_here_and_accept_it; no client run yet
+- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
+- [ ] Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members: *built-unproved*, mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters; unit tests; no client run yet
 - [ ] Recruitment adverts and corp finder: *partial*, fci_corp_ads (regress-w30a, two clients): A posts an advert, B finds it in the corp finder and applies, A sees the application; corp_rec.rs; the bot side is built-unproved (#152: bot CEOs post an advert while their corp has room and remove it when full; corpless bots search the finder and apply to an advertising bot corp, else the old pick; eve-bot corp_ads.rs, corpmind.rs Plan::Adverts/Plan::Find; open offers count toward a full corp; tests/bots/corp_ads.rs drives tend and find over a socket, including an open offer taking the advert down; society-report counts adverts and finder applications); no soak has shown it yet. The panels no longer fail
 - [ ] Voting: *partial*, fci_corp_votes (regress-w28a, two clients): a Director proposes, two shareholders vote by snapshot weight, a repeat vote and a member's proposal are refused; corp_votes.rs (expiry and result unit-tested); a won CEO vote whose yes holds more than half the issued shares hands over the CEO seat ([A] quorum; corp_votes.rs take_due/ceo_quorum_met, service/corp_votes.rs settle, unit tests; fci_corp_votes step 6 green 11-15: a GM /vote close ends the vote inside the run and the seat changes hands); a won kick vote is a sanctioned action the CEO puts in effect: fci_corp_votes step 7 (CreateVote, vote, /vote close, GetCorpSanctionedActions, ActivateSanctionedAction expels the member, a second Activate refused) green 11-16 through CreateVote (A 32/32, B 36/36); the expelled pilot's own sight of the open case is not proved; a won share-issue vote the CEO puts in effect raises the issued shares and credits them to the corporation's own holding ([A] new shares go to the corp itself; corp_shares.rs create, service/corp_votes.rs activate_sanctioned, unit tests, built-unproved); the CEO quorum counts only shares that can vote, issued less the corp's own holding ([A]; corp_votes.rs ceo_quorum_met); a share vote naming under one share is refused at creation; blueprint lock or unlock refused until built. Research report r-corp-social says keep it last
 
@@ -218,7 +221,7 @@ Latest client wave: **11**, 135 of 136 passed (full).
 | Market and wallet | 24 | 11 | 0 | 0 | 0 |
 | Bots | 11 | 49 | 2 | 0 | 1 |
 | Industry and mining | 17 | 5 | 0 | 1 | 0 |
-| Corp and social | 18 | 1 | 2 | 0 | 0 |
+| Corp and social | 18 | 4 | 2 | 0 | 0 |
 | Fleet | 11 | 0 | 0 | 0 | 0 |
 | Sovereignty | 7 | 6 | 1 | 0 | 0 |
 | Upwell structures | 13 | 4 | 2 | 1 | 0 |
@@ -548,7 +551,7 @@ Closed by default; each line says how much of the system is proved.
 
 </details>
 
-<details><summary><b>Corp and social</b>: 18 of 21 proved, 3 open</summary>
+<details><summary><b>Corp and social</b>: 18 of 24 proved, 6 open</summary>
 
 - [x] Found a corp and an alliance: *client-proved* (build 3670638, 2026-11-07), fci_corp_alliance W10
 - [x] Corporation assets window: *client-proved* (build 3670638, 2026-11-07), fci_corp_assets W10
@@ -556,6 +559,9 @@ Closed by default; each line says how much of the system is proved.
 - [x] Corp bulletins: *client-proved* (build 3670638, 2026-11-07), fci_settings_bulletins W10
 - [x] Share links: *client-proved* (build 3670638, 2026-11-07), fci_share_links W10
 - [x] Local chat and private conversations: *client-proved* (build 3857798, 2026-12-23), fci_chat_two W10
+- [ ] The fleet window's Regroup button brings the members who accept regroups to the commander: *built-unproved*, fleet_warp.rs regroup, service/space.rs CmdFleetRegroup; test a_regroup_calls_the_members_who_are_here_and_accept_it; no client run yet
+- [ ] An audit-log container keeps the settings its owner picks: *built-unproved*, containers.rs settings_of, set_settings (ALSCConfigGet, ALSCConfigSet); its log reads empty (ALSCLogGet); test an_audit_container_keeps_its_settings; no client run yet. the settings are stored, not enforced; no log is kept
+- [ ] Calls that broke a window are answered: a container's expiry date in space, corporations for Local chat members: *built-unproved*, mtu.rs expiry (GetContainerExpiryDate), service/character.rs GetOrganizationInfoForCharacters; unit tests; no client run yet
 - [x] Contacts and standings shown: *client-proved* (build 3670638, 2026-11-07), fci_r_rel_3 W10, fci_rel_fix W10
 - [x] Mail from bots parsed and shown: *client-proved* (build 3670638, 2026-11-07), fci_doc_6 W10, fci_r_rel_4 W10
 - [x] Coalitions and wars set by bot alliances: *client-proved* (build 3670638, 2026-11-07), fci_r_rel_5 W10

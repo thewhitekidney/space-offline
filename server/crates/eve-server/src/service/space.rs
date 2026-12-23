@@ -306,6 +306,22 @@ pub(crate) fn dispatch(reg: &mut Registry, req: &Request<'_>) -> Result<PyValue,
                     }
                 }
             }
+            // The fleet window's Regroup button (`fleetSvc.Regroup`), no
+            // arguments, the answer dropped: the fleet warps to the
+            // commander, who stays.
+            "CmdFleetRegroup" => {
+                crate::fleet_warp::regroup(reg, req, |reg, one, to| {
+                    let subject = crate::space_state::WARP_SUBJECT_CHAR.to_vec();
+                    warp(reg, one, subject, Some(to), 0.0)
+                });
+                Ok(PyValue::None)
+            }
+            // The info window of a container anchored in space (`infosvc`).
+            "GetContainerExpiryDate" => {
+                let id = Args::new(req).need_int(0)?;
+                let now = crate::pyutil::filetime_now();
+                Ok(PyValue::Int(crate::mtu::expiry(reg, id, now)))
+            }
             "CmdWarpToStuffAutopilot" => {
                 // Raised like the right-click warp's (W16 CP57); the
                 // autopilot catches it itself (`autopilot.py:587`).

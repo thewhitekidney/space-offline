@@ -1016,3 +1016,77 @@ fn assembling_needs_an_integer_item_id() {
     .unwrap_err();
     assert!(matches!(e, ServiceError::BadArguments { .. }), "{e:?}");
 }
+
+fn on_box(
+    reg: &mut Registry,
+    who: i64,
+    id: i64,
+    method: &str,
+    args: &[PyValue],
+) -> Result<PyValue, ServiceError> {
+    call(
+        reg,
+        who,
+        "invbroker::inventory",
+        method,
+        args,
+        &[],
+        Some(&inv(id)),
+    )
+}
+
+/// The settings dialog reads back what its owner chose; nobody else, no
+/// unknown bit, and with a configuration password set only who entered it.
+#[test]
+fn an_audit_container_keeps_its_settings() {
+    let mut reg = world();
+    let id = assembled(&mut reg, AUDITS);
+    let get = |reg: &mut Registry| on_box(reg, ALICE, id, "ALSCConfigGet", &[]).unwrap();
+    assert_eq!(get(&mut reg), PyValue::Int(0));
+    let chosen = [PyValue::Int(1 | 16)];
+    on_box(&mut reg, ALICE, id, "ALSCConfigSet", &chosen).expect("the owner's");
+    assert_eq!(get(&mut reg), PyValue::Int(1 | 16));
+
+    assert!(on_box(&mut reg, BOB, id, "ALSCConfigSet", &[PyValue::Int(0)]).is_err());
+    assert!(
+        on_box(
+            &mut reg,
+            ALICE,
+            id,
+            "ALSCConfigSet",
+            &[PyValue::Int(1 << 9)]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        get(&mut reg),
+        PyValue::Int(1 | 16),
+        "a refusal stores nothing"
+    );
+
+    set_pw(&mut reg, ALICE, id, PASSWORD_CONFIG, None, "hunter").unwrap();
+    on_box(&mut reg, ALICE, id, "ALSCConfigSet", &[PyValue::Int(4)]).expect("just entered");
+    reg.ext_mut::<Entered>().0.clear(); // a restart
+    assert!(on_box(&mut reg, ALICE, id, "ALSCConfigSet", &[PyValue::Int(0)]).is_err());
+    assert_eq!(get(&mut reg), PyValue::Int(4));
+
+    forget(&mut reg, id);
+    assert_eq!(
+        get(&mut reg),
+        PyValue::Int(0),
+        "a new container starts plain"
+    );
+}
+
+#[test]
+fn only_an_audit_container_takes_settings_and_its_log_is_a_list() {
+    let mut reg = world();
+    let plain = assembled(&mut reg, SECURES);
+    assert!(on_box(&mut reg, ALICE, plain, "ALSCConfigSet", &[PyValue::Int(1)]).is_err());
+    let audit = assembled(&mut reg, AUDITS);
+    assert_eq!(
+        on_box(&mut reg, ALICE, audit, "ALSCLogGet", &[]).unwrap(),
+        PyValue::List(Vec::new()),
+        "the viewer takes its len()"
+    );
+}
